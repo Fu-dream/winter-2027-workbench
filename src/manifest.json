@@ -1,0 +1,15 @@
+{
+  "name": "2027 寒假 50 天与年度竞赛执行工作台",
+  "short_name": "2027寒假执行台",
+  "lang": "zh-CN",
+  "id": "/",
+  "scope": "/",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0a1213",
+  "theme_color": "#0a1213",
+  "icons": [
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}

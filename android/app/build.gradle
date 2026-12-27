@@ -1,0 +1,135 @@
+plugins {
+    id 'com.android.application'
+}
+
+def webRootDir = rootProject.projectDir.parentFile
+def generatedWebAssetsDir = layout.buildDirectory.dir("generated/webAssets")
+def generatedIconResDir = layout.buildDirectory.dir("generated/iconRes")
+
+// Single-source-of-truth: sync ONLY allowlisted public web assets into APK (zero personal data/tokens!)
+tasks.register("syncWebAssets") {
+    inputs.file(new File(webRootDir, "index.html"))
+    inputs.dir(new File(webRootDir, "src"))
+    outputs.dir(generatedWebAssetsDir)
+    doLast {
+        def outWww = new File(generatedWebAssetsDir.get().asFile, "www")
+        delete(outWww)
+        outWww.mkdirs()
+
+        project.copy {
+            from(webRootDir)
+            into(outWww)
+            include(
+                "index.html",
+                "src/styles.css",
+                "src/data.js",
+                "src/store.js",
+                "src/app.js",
+                "src/manifest.json",
+                "src/favicon.ico",
+                "src/icon-192.png",
+                "src/icon-512.png",
+                "src/plans/route-b-140h.js",
+                "src/assets/bg/*.webp"
+            )
+            exclude("src/plans/custom.js")
+        }
+
+        // Mandatory pre-APK privacy gate
+        def leakRe = ~/https:\/\/[a-z0-9-]+\.(feishu\.cn|larksuite\.com)\/(base|app)\/[A-Za-z0-9]+|https:\/\/open\.(feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/[A-Za-z0-9-]+|\b(tbl|bascn|reczz)[A-Za-z0-9]{8,}\b|\b(oc_|ou_|cli_)[A-Za-z0-9]{8,}\b|[A-Z]:\\Users\\/
+        project.fileTree(outWww).matching {
+            include("**/*.html", "**/*.css", "**/*.js", "**/*.json")
+        }.each { File f ->
+            def content = f.getText("UTF-8")
+            if (leakRe.matcher(content).find()) {
+                throw new GradleException("Privacy gate blocked APK build: sensitive pattern found in ${f.name}")
+            }
+        }
+    }
+}
+
+// Reuse existing mascot master PNGs as Android launcher icons (zero duplicated binaries in android/)
+tasks.register("syncAppIcons") {
+    inputs.file(new File(webRootDir, "src/icon-512.png"))
+    inputs.file(new File(webRootDir, "src/icon-192.png"))
+    outputs.dir(generatedIconResDir)
+    doLast {
+        def resOut = generatedIconResDir.get().asFile
+        delete(resOut)
+        def xxhdpi = new File(resOut, "mipmap-xxxhdpi")
+        def xhdpi = new File(resOut, "mipmap-xhdpi")
+        xxhdpi.mkdirs()
+        xhdpi.mkdirs()
+        def src512 = new File(webRootDir, "src/icon-512.png")
+        def src192 = new File(webRootDir, "src/icon-192.png")
+        project.copy { from(src512); into(xxhdpi); rename { "ic_launcher.png" } }
+        project.copy { from(src512); into(xxhdpi); rename { "ic_launcher_round.png" } }
+        project.copy { from(src192); into(xhdpi); rename { "ic_launcher.png" } }
+        project.copy { from(src192); into(xhdpi); rename { "ic_launcher_round.png" } }
+    }
+}
+
+android {
+    namespace 'io.github.winter2027.workbench'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "io.github.winter2027.workbench"
+        minSdk 24
+        targetSdk 34
+        versionCode (project.findProperty("versionCode")?.toString()?.toInteger() ?: 1)
+        versionName (project.findProperty("versionName")?.toString() ?: "1.0.0")
+    }
+
+    sourceSets {
+        main {
+            assets.srcDir(generatedWebAssetsDir)
+            res.srcDir(generatedIconResDir)
+        }
+    }
+
+    def ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+    def hasReleaseKeystore = ksPath != null && !ksPath.trim().isEmpty() && new File(ksPath).exists()
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            release {
+                storeFile file(ksPath)
+                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            // Fallback to standard debug signing so forks without secrets still build installable APKs
+            signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+afterEvaluate {
+    tasks.matching { t ->
+        t.name =~ /^(preBuild|merge.*Assets|merge.*Resources|map.*SourceSetPaths|generate.*Resources|package.*Resources|create.*CompatibleScreenManifests|extractDeepLinks.*|lint.*)/
+    }.configureEach {
+        dependsOn("syncWebAssets", "syncAppIcons")
+    }
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.12.1'
+}

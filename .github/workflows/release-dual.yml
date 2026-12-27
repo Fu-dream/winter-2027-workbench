@@ -1,0 +1,193 @@
+name: Dual Release (Android APK + Web PWA)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: '同时发布到 GitHub Releases（附带 APK 下载）'
+        type: boolean
+        default: false
+      release_tag:
+        description: '手动发版版本号（如 v1.0.0，留空则按构建号命名）'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "dual-release-${{ github.ref }}"
+  cancel-in-progress: false
+
+jobs:
+  privacy-gate:
+    name: Zero-Leak Privacy Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify no personal files or Feishu secrets exist in repo
+        shell: bash
+        run: |
+          set -euo pipefail
+          for forbidden in "data/state.json" "data/state.backup.json" "data/feishu-config.json" "data/eda-topics" "HANDOFF.md" "src/plans/custom.js" ".env"; do
+            if [ -e "$forbidden" ]; then
+              echo "::error::Forbidden personal file tracked in repo: $forbidden"
+              exit 1
+            fi
+          done
+
+          LEAK_RE='https://[a-z0-9-]+\.(feishu\.cn|larksuite\.com)/(base|app)/[A-Za-z0-9]+|https://open\.(feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[A-Za-z0-9-]+|\b(tbl|bascn|reczz)[A-Za-z0-9]{8,}\b|\b(oc_|ou_|cli_)[A-Za-z0-9]{8,}\b|[A-Z]:\\Users\\'
+          if grep -rnE --exclude-dir=.git --exclude-dir=dist --exclude-dir=tools \
+              --exclude='*.png' --exclude='*.webp' --exclude='*.ico' --exclude='*.jpg' --exclude='*.zip' \
+              "$LEAK_RE" .; then
+            echo "::error::Sensitive Feishu token/ID/URL or personal Windows path detected!"
+            exit 1
+          fi
+          echo "Privacy gate passed (0 personal files, 0 leaked tokens/paths)."
+
+  deploy-pages:
+    name: Deploy Universal PWA (GitHub Pages)
+    needs: privacy-gate
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Stage strict allowlisted static PWA assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _site/src/plans _site/src/assets/bg
+          cp index.html sw.js _site/
+          cp src/styles.css src/data.js src/store.js src/app.js src/manifest.json src/favicon.ico src/icon-192.png src/icon-512.png _site/src/
+          cp src/plans/route-b-140h.js _site/src/plans/
+          cp src/assets/bg/*.webp _site/src/assets/bg/
+          touch _site/.nojekyll
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: '_site'
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  build-android-apk:
+    name: Build Android APK (Native WebView + Feishu Bridge)
+    needs: privacy-gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Decode optional Release Keystore (if configured in Repo Secrets)
+        id: keystore
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${KS_B64:-}" ]; then
+            echo "$KS_B64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+            echo "path=$RUNNER_TEMP/release.jks" >> "$GITHUB_OUTPUT"
+            echo "Release keystore configured from GitHub Secrets."
+          else
+            echo "path=" >> "$GITHUB_OUTPUT"
+            echo "No release keystore secret set; using standard fallback signing."
+          fi
+
+      - name: Compute version metadata
+        id: ver
+        shell: bash
+        run: |
+          TAG=""
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          fi
+          VER_NAME="${TAG#v}"
+          if [ -z "$VER_NAME" ]; then
+            VER_NAME="1.0.${{ github.run_number }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "name=$VER_NAME" >> "$GITHUB_OUTPUT"
+          echo "code=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble Android APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          gradle assembleRelease --no-daemon \
+            -PversionCode=${{ steps.ver.outputs.code }} \
+            -PversionName=${{ steps.ver.outputs.name }}
+
+      - name: Rename APK for direct phone installation
+        id: apk
+        shell: bash
+        run: |
+          mkdir -p dist-apk
+          SRC_APK="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$SRC_APK" ]; then
+            SRC_APK="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          fi
+          OUT_NAME="Winter2027Workbench-v${{ steps.ver.outputs.name }}.apk"
+          cp "$SRC_APK" "dist-apk/$OUT_NAME"
+          ls -lh "dist-apk/$OUT_NAME"
+          echo "file=dist-apk/$OUT_NAME" >> "$GITHUB_OUTPUT"
+          echo "name=$OUT_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK build artifact (every push)
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk-v${{ steps.ver.outputs.name }}
+          path: ${{ steps.apk.outputs.file }}
+          retention-days: 30
+
+      - name: Publish GitHub Release with APK (on v* tag or manual Release)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag || format('v{0}', steps.ver.outputs.name) }}
+          name: "2027 寒假执行台 ${{ steps.ver.outputs.tag || format('v{0}', steps.ver.outputs.name) }}"
+          body: |
+            ### 移动端安装方式
+            - **Android 手机**：直接下载本 Release 附件 **`${{ steps.apk.outputs.name }}`** 安装（内置猫耳星娘应用图标、3 套高清离线中国画卷、4G/5G 原生直推飞书队友群 Webhook，免配云中转）。
+            - **iPhone / 跨端浏览器**：打开本仓库 GitHub Pages 网址，点击「添加到主屏幕」即可安装离线 PWA（4G/5G 推飞书可按 `cloud/README.md` 挂免费云中转）。
+          files: ${{ steps.apk.outputs.file }}

@@ -1,0 +1,9 @@
+# Copy to cloud/wrangler.toml (gitignored) only if deploying via Wrangler CLI.
+# NEVER put real secrets in this file — use `wrangler secret put` or Cloudflare Dashboard Secrets!
+name = "winter-2027-feishu-relay"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Optional: lock CORS to your exact Pages domain, e.g. "https://yourname.github.io"
+ALLOWED_ORIGIN = ""

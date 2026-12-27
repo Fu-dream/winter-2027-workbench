@@ -1,0 +1,52 @@
+# Personal runtime state & backups (NEVER commit)
+data/state.json
+data/state.backup.json
+data/state*.json
+data/.tmp_*
+
+# Private EDA papers, projects and local manifest
+data/eda-topics/
+*workbench_backup_*.json
+
+# Personal Feishu bindings & local secrets (use *.example.json / .env.example instead)
+data/feishu-config.json
+data/*.local.json
+cloud/wrangler.toml
+cloud/.dev.vars
+.env
+.env.*
+!.env.example
+
+# Temporary snapshots, exports & personal handoff notes
+*.ndjson
+*.manifest.json
+*.tmp
+*.bak
+HANDOFF.md
+
+# Local custom plan override (optional)
+src/plans/custom.js
+
+# Build outputs, distribution zips & machine-specific shortcuts
+dist/
+_site/
+*.lnk
+*.exe
+
+# Android Gradle local cache, outputs & release signing keystores (NEVER commit keystores!)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/*.jks
+android/*.keystore
+android/app/*.jks
+android/app/*.keystore
+
+# Third-party CLI binary & docs (users install official lark-cli locally only if personal Base sync is needed)
+tools/lark-cli/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini

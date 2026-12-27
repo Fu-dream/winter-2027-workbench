@@ -1,0 +1,37 @@
+{
+  "_comment": "复制为 data/feishu-config.json 或运行「配置飞书连接.bat」自动生成。真实 data/feishu-config.json 已被 .gitignore 忽略，Webhook 密钥请通过用户级环境变量维护。",
+  "baseToken": "",
+  "baseUrl": "",
+  "appToken": "",
+  "appUrl": "",
+  "tables": {
+    "logs": "",
+    "mistakes": "",
+    "weeks": "",
+    "tasks": "",
+    "exams": "",
+    "annual": ""
+  },
+  "recordIds": {
+    "tasks": {},
+    "exams": {}
+  },
+  "team": {
+    "memberName": "",
+    "groupName": "",
+    "chatId": "",
+    "pushChannel": "webhook",
+    "baseToken": "",
+    "baseUrl": "",
+    "tableId": "",
+    "lastPushAt": "",
+    "lastTablePushAt": ""
+  },
+  "chatId": "",
+  "chatName": "",
+  "defaultPushChannel": "webhook",
+  "lastPushAt": "",
+  "lastPullAt": "",
+  "lastSyncAt": "",
+  "lastReconcileAt": ""
+}

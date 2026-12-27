@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>2027 寒假 50 天与年度竞赛执行工作台 · 路线 B 修订版</title>
+  <link rel="icon" type="image/x-icon" href="./src/favicon.ico">
+  <link rel="icon" type="image/png" sizes="192x192" href="./src/icon-192.png">
+  <link rel="apple-touch-icon" href="./src/icon-192.png">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="寒假执行台">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="./src/manifest.json">
+  <meta name="theme-color" content="#0b161c">
+  <script>try{var a=JSON.parse(localStorage.getItem("winter2027_appearance_v1")||"{}");var t=a.theme==="moye"||a.theme==="xuanzhi"?a.theme:"qinglv";var r=document.documentElement;r.dataset.theme=t;if(a.customBg){r.dataset.tone=a.customTone==="light"?"light":"dark";r.style.setProperty("--bg-image",'url("'+a.customBg+'")');}if(typeof a.blur==="number")r.style.setProperty("--glass-blur",a.blur+"px");if(typeof a.scrim==="number")r.style.setProperty("--scrim-alpha",String(a.scrim));var m=document.querySelector('meta[name="theme-color"]');if(m)m.content=(t==="xuanzhi"&&!a.customBg)||a.customTone==="light"?"#f4efe3":(t==="moye"?"#120f14":"#0b161c");}catch(e){}</script>
+  <link rel="stylesheet" href="./src/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Mobile top header -->
+    <header class="mobile-header">
+      <button id="btn-menu" class="icon-btn" type="button" aria-label="展开导航" aria-controls="sidebar" aria-expanded="false">☰</button>
+      <div class="mobile-title">
+        <img class="mobile-brand-avatar" src="./src/icon-192.png" alt="" width="24" height="24">
+        <span>W27 · <span id="mobile-view-title">今日执行</span></span>
+      </div>
+      <div class="mobile-header-right">
+        <button id="btn-mobile-theme" class="icon-btn theme-icon-btn" type="button" aria-label="画卷主题与磨砂设置" title="画卷主题与自定义壁纸">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m4 16 5-5 4 4 3-3 4 4"/><circle cx="15.5" cy="9" r="1.5"/></svg>
+        </button>
+        <span id="mobile-storage-pill" class="storage-pill">本地缓存</span>
+      </div>
+    </header>
+
+    <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+
+    <!-- Left Linear-style sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="主导航">
+      <div class="sidebar-top">
+        <div class="brand">
+          <img class="brand-mark" src="./src/icon-192.png" alt="2027 寒假执行台" width="34" height="34">
+          <div class="brand-text">
+            <div class="brand-name">2027 寒假执行台 <span class="song-seal song-seal-xs" aria-hidden="true">丙午</span></div>
+            <div class="brand-sub">路线 B 修订版 · 140h</div>
+          </div>
+          <button id="btn-close-menu" type="button" class="icon-btn" aria-label="收起导航">✕</button>
+        </div>
+
+        <div id="sidebar-countdown" class="countdown-box"></div>
+        <button id="sidebar-focus-pill" class="sidebar-focus-pill" type="button" hidden></button>
+
+        <nav class="nav-list" id="nav-list">
+          <button class="nav-item active" data-view="today" type="button">
+            <span class="nav-key">1</span>
+            <span class="nav-label">今日执行</span>
+            <span class="nav-meta" id="nav-meta-today">D1</span>
+          </button>
+          <button class="nav-item" data-view="schedule" type="button">
+            <span class="nav-key">2</span>
+            <span class="nav-label">50 天周计划</span>
+            <span class="nav-meta" id="nav-meta-schedule">0/140h</span>
+          </button>
+          <button class="nav-item" data-view="exams" type="button">
+            <span class="nav-key">3</span>
+            <span class="nav-label">考场与模考</span>
+            <span class="nav-meta" id="nav-meta-exams">0/7</span>
+          </button>
+          <button class="nav-item" data-view="v2" type="button">
+            <span class="nav-key">4</span>
+            <span class="nav-label">V2.0 预研</span>
+            <span class="nav-meta" id="nav-meta-v2">≤6h</span>
+          </button>
+          <button class="nav-item" data-view="roadmap" type="button">
+            <span class="nav-key">5</span>
+            <span class="nav-label">全年与红线</span>
+            <span class="nav-meta" id="nav-meta-roadmap">GPA</span>
+          </button>
+          <button class="nav-item" data-view="feishu" type="button">
+            <span class="nav-key">6</span>
+            <span class="nav-label">飞书联动</span>
+            <span class="nav-meta" id="nav-meta-feishu">A+B</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-section">
+          <div class="sidebar-sec-title">140h 主线进度</div>
+          <div id="sidebar-tracks" class="sidebar-tracks"></div>
+        </div>
+
+        <div id="sidebar-fuse-card" class="sidebar-fuse"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="storage-status" id="storage-status" role="status">
+          <span class="status-dot"></span>
+          <span class="status-text">检测存储模式…</span>
+        </div>
+        <div class="sidebar-actions">
+          <button id="btn-export" class="btn btn-secondary btn-xs act-half" type="button">导出备份</button>
+          <button id="btn-import" class="btn btn-secondary btn-xs act-half" type="button">导入恢复</button>
+          <button id="btn-theme-toggle" class="btn btn-secondary btn-xs act-third" type="button" title="切换中式画卷、自定义壁纸与磨砂调节">画卷主题</button>
+          <button id="btn-shortcuts" class="btn btn-ghost btn-xs act-third desktop-only" type="button" title="快捷键速查 (?)">快捷键</button>
+          <button id="btn-reset" class="btn btn-ghost btn-xs act-third" type="button" title="重置所有记录">重置</button>
+          <button id="btn-shutdown-app" class="btn btn-ghost btn-xs act-full" type="button" title="保存并停止本地后台服务" hidden>关闭应用</button>
+        </div>
+        <input id="file-import" type="file" accept=".json,application/json" hidden>
+        <input id="file-wallpaper" type="file" accept="image/*" hidden>
+      </div>
+    </aside>
+
+    <!-- Main scrollable workspace -->
+    <main class="main-content" id="main-content" tabindex="-1">
+      <div id="view-root" class="view-root"></div>
+    </main>
+
+    <!-- Phone bottom navigation bar (<=768px, outside #view-root so re-renders never flicker) -->
+    <nav id="mobile-nav" class="mobile-nav" aria-label="常用操作">
+      <button type="button" data-mobile="today">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3.5" y="5" width="17" height="16" rx="3"/><path d="M8 3v4m8-4v4M4 10h16m-11 5 2 2 4-4"/></svg>
+        今日
+      </button>
+      <button type="button" data-mobile="tasks">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m3 6 1.8 1.8L8 4.5M12 6h9m-18 6 1.8 1.8L8 10.5M12 12h9m-18 6 1.8 1.8L8 16.5M12 18h9"/></svg>
+        任务
+      </button>
+      <button type="button" data-mobile="exams">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm7 0v6h6M8 13h7m-7 4h5"/></svg>
+        考场
+      </button>
+      <button type="button" data-mobile="mistakes">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5v-13A2.5 2.5 0 0 1 6.5 3ZM4 18.5A2.5 2.5 0 0 1 6.5 16H20M10 7l5 5m0-5-5 5"/></svg>
+        错题
+      </button>
+      <button type="button" data-mobile="feishu">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 10a8.25 8.25 0 0 0-14.6-3L3 10m0-5v5h5M4 14a8.25 8.25 0 0 0 14.6 3l2.4-3m0 5v-5h-5"/></svg>
+        飞书
+      </button>
+      <button type="button" data-mobile="more" aria-controls="sidebar" aria-expanded="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="5" cy="12" r="1.35"/><circle cx="12" cy="12" r="1.35"/><circle cx="19" cy="12" r="1.35"/></svg>
+        更多
+      </button>
+    </nav>
+  </div>
+
+  <!-- Toast notification -->
+  <div id="toast-container" class="toast-container" role="status" aria-live="polite" aria-relevant="additions"></div>
+
+  <!-- Modal dialog -->
+  <div id="modal-root" class="modal-root" hidden>
+    <div class="modal-backdrop" data-modal-close="true"></div>
+    <div class="modal-panel" role="dialog" tabindex="-1" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-header">
+        <h3 id="modal-title">确认操作</h3>
+        <button class="icon-btn" type="button" data-modal-close="true" aria-label="关闭">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-error" role="alert" hidden></div>
+      <div id="modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <script defer src="./src/plans/route-b-140h.js"></script>
+  <script defer src="./src/data.js"></script>
+  <script defer src="./src/store.js"></script>
+  <script defer src="./src/app.js"></script>
+  <script id="sw-register">
+    if ("serviceWorker" in navigator && !window.WinterNative && location.hostname !== "appassets.androidplatform.net" && (location.protocol === "https:" || location.hostname === "127.0.0.1" || location.hostname === "localhost")) {
+      window.addEventListener("load", function () { navigator.serviceWorker.register("./sw.js").catch(function () {}); });
+    }
+  </script>
+</body>
+</html>
