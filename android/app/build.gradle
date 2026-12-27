@@ -36,7 +36,13 @@ tasks.register("syncWebAssets") {
         }
 
         // Mandatory pre-APK privacy gate
-        def leakRe = ~/https:\/\/[a-z0-9-]+\.(feishu\.cn|larksuite\.com)\/(base|app)\/[A-Za-z0-9]+|https:\/\/open\.(feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/[A-Za-z0-9-]+|\b(tbl|bascn|reczz)[A-Za-z0-9]{8,}\b|\b(oc_|ou_|cli_)[A-Za-z0-9]{8,}\b|[A-Z]:\\Users\\/
+        def leakRe = java.util.regex.Pattern.compile(
+            'https://[a-z0-9-]+\\.(feishu\\.cn|larksuite\\.com)/(base|app)/[A-Za-z0-9]+' +
+            '|https://open\\.(feishu\\.cn|larksuite\\.com)/open-apis/bot/v2/hook/[A-Za-z0-9-]+' +
+            '|\\b(tbl|bascn|reczz)[A-Za-z0-9]{8,}\\b' +
+            '|\\b(oc_|ou_|cli_)[A-Za-z0-9]{8,}\\b' +
+            '|[A-Z]:\\\\Users\\\\'
+        )
         project.fileTree(outWww).matching {
             include("**/*.html", "**/*.css", "**/*.js", "**/*.json")
         }.each { File f ->
@@ -124,7 +130,7 @@ android {
 
 afterEvaluate {
     tasks.matching { t ->
-        t.name =~ /^(preBuild|merge.*Assets|merge.*Resources|map.*SourceSetPaths|generate.*Resources|package.*Resources|create.*CompatibleScreenManifests|extractDeepLinks.*|lint.*)/
+        t.name ==~ '^(preBuild|merge.*Assets|merge.*Resources|map.*SourceSetPaths|generate.*Resources|package.*Resources|create.*CompatibleScreenManifests|extractDeepLinks.*|lint.*)$'
     }.configureEach {
         dependsOn("syncWebAssets", "syncAppIcons")
     }
