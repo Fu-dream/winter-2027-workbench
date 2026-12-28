@@ -7,11 +7,13 @@
 $ErrorActionPreference = "Stop"
 $RootDir = (Resolve-Path $PSScriptRoot).Path
 $DataDir = Join-Path $RootDir "data"
+$UserPlansDir = Join-Path $DataDir "user-plans-v1"
 $TopicsDir = Join-Path $DataDir "eda-topics"
 $StateFile = Join-Path $DataDir "state.json"
 $BackupFile = Join-Path $DataDir "state.backup.json"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $MaxPostBytes = 2097152 # 2 MB
+$PlanWriteMutex = New-Object System.Threading.Mutex($false)
 
 if (-not (Test-Path $DataDir)) {
     New-Item -ItemType Directory -Path $DataDir | Out-Null
@@ -162,6 +164,390 @@ function Read-RequestBodySafe($Request) {
     return $text
 }
 
+function Get-FileContentRevision([string]$FilePath) {
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return "" }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($FilePath)
+        $hash = $sha.ComputeHash($bytes)
+        return ([BitConverter]::ToString($hash) -replace "-", "").Substring(0, 16).ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Test-NoReparseAncestor([string]$TargetPath) {
+    $full = [IO.Path]::GetFullPath($TargetPath)
+    $rootPrefix = $RootDir.TrimEnd("\") + "\"
+    if (-not $full.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    $rel = $full.Substring($rootPrefix.Length)
+    $current = $RootDir
+    foreach ($seg in $rel.Split([char[]]@('\', '/'), [StringSplitOptions]::RemoveEmptyEntries)) {
+        $current = [IO.Path]::Combine($current, $seg)
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    }
+    return $true
+}
+
+function Test-SafePlanId([string]$Id) {
+    return ($Id -cmatch '^p_[0-9a-f]{32}$')
+}
+
+function Resolve-UserPlanFile([string]$Id, [string]$Suffix = ".json") {
+    if (-not (Test-SafePlanId $Id)) { return $null }
+    if ($Suffix -notin @(".json", ".bak", ".pre-reset.bak", ".tmp")) { return $null }
+    $target = [IO.Path]::GetFullPath([IO.Path]::Combine($UserPlansDir, $Id + $Suffix))
+    $prefix = $UserPlansDir.TrimEnd("\") + "\"
+    if (-not $target.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    if (-not (Test-NoReparseAncestor $target)) { return $null }
+    return $target
+}
+
+# Extract exact raw JSON substring of a top-level object member so PS 5.1 ConvertTo-Json never truncates depth or mutates dates
+function Extract-TopLevelJsonMemberRaw([string]$JsonText, [string]$TargetKey) {
+    if ([string]::IsNullOrWhiteSpace($JsonText)) { return $null }
+    $len = $JsonText.Length
+    $i = 0
+    while ($i -lt $len -and [char]::IsWhiteSpace($JsonText[$i])) { $i++ }
+    if ($i -ge $len -or $JsonText[$i] -ne '{') { return $null }
+    $i++
+
+    while ($i -lt $len) {
+        while ($i -lt $len -and ([char]::IsWhiteSpace($JsonText[$i]) -or $JsonText[$i] -eq ',')) { $i++ }
+        if ($i -ge $len -or $JsonText[$i] -eq '}') { break }
+        if ($JsonText[$i] -ne '"') { return $null }
+
+        $keyStart = $i
+        $i++
+        $escFlag = $false
+        while ($i -lt $len) {
+            $ch = $JsonText[$i]
+            if ($escFlag) { $escFlag = $false }
+            elseif ($ch -eq '\') { $escFlag = $true }
+            elseif ($ch -eq '"') { break }
+            $i++
+        }
+        if ($i -ge $len) { return $null }
+        $rawKeyToken = $JsonText.Substring($keyStart, $i - $keyStart + 1)
+        $i++
+        $keyName = ""
+        try { $keyName = $rawKeyToken | ConvertFrom-Json } catch { return $null }
+
+        while ($i -lt $len -and [char]::IsWhiteSpace($JsonText[$i])) { $i++ }
+        if ($i -ge $len -or $JsonText[$i] -ne ':') { return $null }
+        $i++
+        while ($i -lt $len -and [char]::IsWhiteSpace($JsonText[$i])) { $i++ }
+        if ($i -ge $len) { return $null }
+
+        $valStart = $i
+        $first = $JsonText[$i]
+        if ($first -eq '{' -or $first -eq '[') {
+            $depth = 0
+            $inStr = $false
+            $esc2 = $false
+            while ($i -lt $len) {
+                $c = $JsonText[$i]
+                if ($inStr) {
+                    if ($esc2) { $esc2 = $false }
+                    elseif ($c -eq '\') { $esc2 = $true }
+                    elseif ($c -eq '"') { $inStr = $false }
+                } else {
+                    if ($c -eq '"') { $inStr = $true }
+                    elseif ($c -eq '{' -or $c -eq '[') { $depth++ }
+                    elseif ($c -eq '}' -or $c -eq ']') {
+                        $depth--
+                        if ($depth -eq 0) { $i++; break }
+                    }
+                }
+                $i++
+            }
+            if ($depth -ne 0) { return $null }
+        } elseif ($first -eq '"') {
+            $i++
+            $esc3 = $false
+            while ($i -lt $len) {
+                $c = $JsonText[$i]
+                if ($esc3) { $esc3 = $false }
+                elseif ($c -eq '\') { $esc3 = $true }
+                elseif ($c -eq '"') { $i++; break }
+                $i++
+            }
+        } else {
+            while ($i -lt $len -and $JsonText[$i] -ne ',' -and $JsonText[$i] -ne '}' -and -not [char]::IsWhiteSpace($JsonText[$i])) { $i++ }
+        }
+        $valEnd = $i
+        if ($keyName -ceq $TargetKey) {
+            return $JsonText.Substring($valStart, $valEnd - $valStart).Trim()
+        }
+    }
+    return $null
+}
+
+function Write-FileAtomicFlush([string]$TmpPath, [string]$DestPath, [string]$BackupPath, [string]$Content, [bool]$MustNotExist) {
+    $bytes = $Utf8NoBom.GetBytes($Content)
+    $fs = New-Object System.IO.FileStream($TmpPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $fs.Write($bytes, 0, $bytes.Length)
+        $fs.Flush($true)
+    } finally {
+        $fs.Dispose()
+    }
+    try {
+        if ($MustNotExist) {
+            if ([System.IO.File]::Exists($DestPath)) {
+                throw "CONFLICT_EXISTS"
+            }
+            [System.IO.File]::Move($TmpPath, $DestPath)
+        } else {
+            if ([System.IO.File]::Exists($DestPath)) {
+                [System.IO.File]::Replace($TmpPath, $DestPath, $BackupPath, $true)
+            } else {
+                [System.IO.File]::Move($TmpPath, $DestPath)
+            }
+        }
+    } catch {
+        Remove-Item -LiteralPath $TmpPath -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
+function Handle-UserPlansApi($Request, $Response, [string]$RawPath) {
+    # Strict path check: reject encoded slashes, dots, backslashes, or extra path segments
+    if ($RawPath.Contains("\") -or $RawPath.Contains("..")) {
+        Send-Json $Response 400 '{"ok":false,"error":"计划路径格式无效"}'
+        return $true
+    }
+
+    if ($RawPath -ceq "/api/plans" -and $Request.HttpMethod -eq "GET") {
+        $items = @()
+        if (Test-Path -LiteralPath $UserPlansDir -PathType Container) {
+            if (-not (Test-NoReparseAncestor $UserPlansDir)) {
+                Send-Json $Response 403 '{"ok":false,"error":"计划目录路径不安全"}'
+                return $true
+            }
+            $files = Get-ChildItem -LiteralPath $UserPlansDir -File -ErrorAction SilentlyContinue
+            foreach ($f in $files) {
+                if ($f.Name -cnotmatch '^(p_[0-9a-f]{32})\.json$') { continue }
+                $pid = $Matches[1]
+                if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                try {
+                    $raw = [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
+                    $obj = $raw | ConvertFrom-Json
+                    if (-not $obj -or $obj.instanceVersion -ne 1 -or ([string]$obj.id -cne $pid) -or -not $obj.plan) {
+                        throw "invalid envelope"
+                    }
+                    $p = $obj.plan
+                    $title = if ($p.mode -eq "builtin" -and $p.templateId -eq "route-b-140h") { "2027 寒假学习计划（示范副本）" } else { [string]$p.title }
+                    $start = if ($p.mode -eq "builtin") { "2027-01-10" } else { [string]$p.start }
+                    $end = if ($p.mode -eq "builtin") { "2027-02-28" } else { [string]$p.end }
+                    $preResetFile = Resolve-UserPlanFile -Id $pid -Suffix ".pre-reset.bak"
+                    $hasPreReset = ($null -ne $preResetFile -and [System.IO.File]::Exists($preResetFile))
+                    $items += @{
+                        id          = $pid
+                        title       = $title
+                        start       = $start
+                        end         = $end
+                        mode        = [string]$p.mode
+                        revision    = [int]$obj.revision
+                        createdAt   = [string]$obj.createdAt
+                        updatedAt   = [string]$obj.updatedAt
+                        hasPreReset = $hasPreReset
+                        damaged     = $false
+                    }
+                } catch {
+                    $items += @{
+                        id        = $pid
+                        title     = "损坏的计划文件"
+                        start     = ""
+                        end       = ""
+                        mode      = "unknown"
+                        revision  = 0
+                        createdAt = ""
+                        updatedAt = ""
+                        damaged   = $true
+                        error     = "文件损坏或格式不受支持"
+                    }
+                }
+            }
+        }
+        $out = @{ ok = $true; items = @($items) } | ConvertTo-Json -Depth 6 -Compress
+        Send-Json $Response 200 $out
+        return $true
+    }
+
+    if ($RawPath -cmatch '^/api/plans/(p_[0-9a-f]{32})/pre-reset$' -and $Request.HttpMethod -eq "GET") {
+        $preId = $Matches[1]
+        $prePath = Resolve-UserPlanFile -Id $preId -Suffix ".pre-reset.bak"
+        if (-not $prePath -or -not (Test-Path -LiteralPath $prePath -PathType Leaf)) {
+            Send-Json $Response 404 '{"ok":false,"error":"未找到重置前副本"}'
+            return $true
+        }
+        try {
+            $preRaw = [System.IO.File]::ReadAllText($prePath, [System.Text.Encoding]::UTF8)
+            $null = $preRaw | ConvertFrom-Json
+            Send-Json $Response 200 ('{"ok":true,"instance":' + $preRaw + '}')
+        } catch {
+            Send-Json $Response 422 '{"ok":false,"error":"重置前副本无法解析"}'
+        }
+        return $true
+    }
+
+    if ($RawPath -cmatch '^/api/plans/(p_[0-9a-f]{32})$') {
+        $planId = $Matches[1]
+        $filePath = Resolve-UserPlanFile -Id $planId -Suffix ".json"
+        if (-not $filePath) {
+            Send-Json $Response 403 '{"ok":false,"error":"计划路径不安全"}'
+            return $true
+        }
+
+        if ($Request.HttpMethod -eq "GET") {
+            if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
+                Send-Json $Response 404 '{"ok":false,"error":"未找到该计划"}'
+                return $true
+            }
+            try {
+                $raw = [System.IO.File]::ReadAllText($filePath, [System.Text.Encoding]::UTF8)
+                $obj = $raw | ConvertFrom-Json
+                if (-not $obj -or $obj.instanceVersion -ne 1 -or ([string]$obj.id -cne $planId) -or -not $obj.plan) {
+                    Send-Json $Response 422 '{"ok":false,"error":"计划文件损坏或身份不匹配"}'
+                    return $true
+                }
+                Send-Json $Response 200 ('{"ok":true,"instance":' + $raw + '}')
+            } catch {
+                Send-Json $Response 422 '{"ok":false,"error":"计划文件无法解析"}'
+            }
+            return $true
+        }
+
+        if ($Request.HttpMethod -eq "POST") {
+            $guard = Test-LocalWriteRequest $Request
+            if (-not $guard.ok) {
+                Send-Json $Response $guard.status ((@{ ok = $false; error = $guard.error }) | ConvertTo-Json -Compress)
+                return $true
+            }
+            $origin = $Request.Headers["Origin"]
+            if ($origin -and $origin -ne $Request.Url.GetLeftPart([UriPartial]::Authority)) {
+                Send-Json $Response 403 '{"ok":false,"error":"仅允许同源工作台保存计划"}'
+                return $true
+            }
+            $ct = [string]$Request.ContentType
+            if ($ct -and $ct -notmatch 'application/json') {
+                Send-Json $Response 400 '{"ok":false,"error":"请求类型须为 application/json"}'
+                return $true
+            }
+
+            $body = Read-RequestBodySafe $Request
+            $rawInstance = Extract-TopLevelJsonMemberRaw -JsonText $body -TargetKey "instance"
+            if (-not $rawInstance -or -not $rawInstance.StartsWith("{")) {
+                Send-Json $Response 400 '{"ok":false,"error":"请求体缺少合法 instance 对象"}'
+                return $true
+            }
+            try {
+                $parsed = $body | ConvertFrom-Json
+            } catch {
+                Send-Json $Response 400 '{"ok":false,"error":"请求体不是合法 JSON"}'
+                return $true
+            }
+            if (-not $parsed -or $null -eq $parsed.PSObject.Properties["expectedRevision"] -or $null -eq $parsed.PSObject.Properties["instance"]) {
+                Send-Json $Response 400 '{"ok":false,"error":"缺少 expectedRevision 或 instance"}'
+                return $true
+            }
+            $expRevRaw = $parsed.expectedRevision
+            if ($expRevRaw -is [bool] -or $expRevRaw -is [string] -or $null -eq $expRevRaw) {
+                Send-Json $Response 400 '{"ok":false,"error":"expectedRevision 必须为非负整数"}'
+                return $true
+            }
+            $expRev = [int64]$expRevRaw
+            if ($expRev -lt 0 -or ([double]$expRevRaw -ne [double]$expRev)) {
+                Send-Json $Response 400 '{"ok":false,"error":"expectedRevision 必须为非负整数"}'
+                return $true
+            }
+
+            $inst = $parsed.instance
+            if (-not $inst -or $inst.instanceVersion -ne 1 -or ([string]$inst.id -cne $planId)) {
+                Send-Json $Response 400 '{"ok":false,"error":"计划版本或实例 ID 与路径不一致"}'
+                return $true
+            }
+            $instRevRaw = $inst.revision
+            if ($instRevRaw -is [bool] -or $instRevRaw -is [string] -or $null -eq $instRevRaw -or ([int64]$instRevRaw -ne ($expRev + 1))) {
+                Send-Json $Response 400 '{"ok":false,"error":"instance.revision 必须等于 expectedRevision + 1"}'
+                return $true
+            }
+            if (-not $inst.plan -or $inst.plan.kind -cne "study-plan" -or $inst.plan.schemaVersion -ne 1 -or ($inst.plan.mode -cnotin @("generic", "builtin"))) {
+                Send-Json $Response 400 '{"ok":false,"error":"不支持的计划定义格式或版本"}'
+                return $true
+            }
+
+            $savePreReset = ($null -ne $parsed.PSObject.Properties["savePreResetBackup"] -and $parsed.savePreResetBackup -eq $true)
+            $locked = $false
+            try {
+                $locked = $PlanWriteMutex.WaitOne(10000)
+                if (-not $locked) {
+                    Send-Json $Response 500 '{"ok":false,"error":"保存队列繁忙，请稍后重试"}'
+                    return $true
+                }
+                if (-not (Test-Path -LiteralPath $UserPlansDir -PathType Container)) {
+                    New-Item -ItemType Directory -Path $UserPlansDir -Force | Out-Null
+                }
+                if (-not (Test-NoReparseAncestor $UserPlansDir)) {
+                    Send-Json $Response 403 '{"ok":false,"error":"计划目录路径不安全"}'
+                    return $true
+                }
+
+                $exists = [System.IO.File]::Exists($filePath)
+                if ($expRev -eq 0) {
+                    if ($exists) {
+                        Send-Json $Response 409 '{"ok":false,"error":"计划实例已存在，请刷新或另存副本"}'
+                        return $true
+                    }
+                } else {
+                    if (-not $exists) {
+                        Send-Json $Response 409 '{"ok":false,"error":"目标计划不存在，无法更新"}'
+                        return $true
+                    }
+                    $curRaw = [System.IO.File]::ReadAllText($filePath, [System.Text.Encoding]::UTF8)
+                    $curObj = $curRaw | ConvertFrom-Json
+                    if (-not $curObj -or ([int64]$curObj.revision -ne $expRev)) {
+                        $actualRev = if ($curObj -and $null -ne $curObj.revision) { [int64]$curObj.revision } else { -1 }
+                        Send-Json $Response 409 ((@{ ok = $false; code = "CONFLICT"; error = "另一个窗口已保存更新"; currentRevision = $actualRev }) | ConvertTo-Json -Compress)
+                        return $true
+                    }
+                    if ($savePreReset) {
+                        $preResetPath = Resolve-UserPlanFile -Id $planId -Suffix ".pre-reset.bak"
+                        if (-not $preResetPath) {
+                            Send-Json $Response 500 '{"ok":false,"error":"无法写入重置前备份，已中止清空"}'
+                            return $true
+                        }
+                        [System.IO.File]::WriteAllText($preResetPath, $curRaw, $Utf8NoBom)
+                    }
+                }
+
+                $tmpPath = Resolve-UserPlanFile -Id $planId -Suffix ".tmp"
+                $bakPath = Resolve-UserPlanFile -Id $planId -Suffix ".bak"
+                Write-FileAtomicFlush -TmpPath $tmpPath -DestPath $filePath -BackupPath $bakPath -Content $rawInstance -MustNotExist ($expRev -eq 0)
+                Send-Json $Response 200 ((@{ ok = $true; id = $planId; revision = ($expRev + 1) }) | ConvertTo-Json -Compress)
+                return $true
+            } catch {
+                if ($_.Exception.Message -eq "CONFLICT_EXISTS") {
+                    Send-Json $Response 409 '{"ok":false,"code":"CONFLICT","error":"计划实例已存在"}'
+                } else {
+                    Send-Json $Response 500 '{"ok":false,"error":"写入计划文件失败，原文件未受影响"}'
+                }
+                return $true
+            } finally {
+                if ($locked) { try { $PlanWriteMutex.ReleaseMutex() } catch {} }
+            }
+        }
+    }
+
+    if ($RawPath.StartsWith("/api/plans/")) {
+        Send-Json $Response 400 '{"ok":false,"error":"计划编号格式无效"}'
+        return $true
+    }
+    return $false
+}
+
 # The library stays outside the static allowlist. Only portable manifest fields leave the server.
 function Test-TopicRelativePath($Value) {
     return ($Value -is [string] -and $Value.Length -gt 0 -and
@@ -306,17 +692,28 @@ try {
         $res = $ctx.Response
 
         try {
+            $rawUrlPath = ($req.RawUrl -split '\?', 2)[0]
+            if ($rawUrlPath -match '(?i)(\.\.|\\|%2e|%2f|%5c|//)') {
+                Send-Json -Response $res -StatusCode 400 -JsonText '{"ok":false,"error":"请求路径包含非法字符"}'
+                continue
+            }
             $path = [Uri]::UnescapeDataString($req.Url.AbsolutePath)
 
             if ($path -eq "/api/health" -and $req.HttpMethod -eq "GET") {
                 $health = @{
-                    ok      = $true
-                    app     = "winter-2027-workbench"
-                    buildId = $ServerBuildId
-                    port    = $boundPort
+                    ok       = $true
+                    app      = "winter-2027-workbench"
+                    buildId  = $ServerBuildId
+                    port     = $boundPort
+                    plansApi = 1
                 } | ConvertTo-Json -Compress
                 Send-Json -Response $res -StatusCode 200 -JsonText $health
                 continue
+            }
+
+            if ($path -eq "/api/plans" -or $path.StartsWith("/api/plans/")) {
+                $handledPlan = Handle-UserPlansApi -Request $req -Response $res -RawPath $path
+                if ($handledPlan) { continue }
             }
 
             if ($path -eq "/api/topics" -and $req.HttpMethod -eq "GET") {
@@ -334,10 +731,11 @@ try {
             if ($path -eq "/api/state" -and $req.HttpMethod -eq "GET") {
                 if (Test-Path $StateFile) {
                     $raw = [System.IO.File]::ReadAllText($StateFile, [System.Text.Encoding]::UTF8)
-                    $envelope = '{"exists":true,"state":' + $raw + '}'
+                    $rev = Get-FileContentRevision $StateFile
+                    $envelope = '{"exists":true,"diskRevision":"' + $rev + '","state":' + $raw + '}'
                     Send-Json -Response $res -StatusCode 200 -JsonText $envelope
                 } else {
-                    Send-Json -Response $res -StatusCode 200 -JsonText '{"exists":false}'
+                    Send-Json -Response $res -StatusCode 200 -JsonText '{"exists":false,"diskRevision":""}'
                 }
                 continue
             }
@@ -350,9 +748,32 @@ try {
                 }
                 $body = Read-RequestBodySafe $req
                 $parsed = $body | ConvertFrom-Json
-                if (-not $parsed -or $null -eq $parsed.PSObject.Properties["tasks"] -or $null -eq $parsed.PSObject.Properties["exams"]) {
+                if (-not $parsed) {
+                    Send-Json -Response $res -StatusCode 400 -JsonText '{"ok":false,"error":"存档格式无效"}'
+                    continue
+                }
+                $isForbiddenNewObj = $false
+                foreach ($forbiddenKey in @("plan", "kind", "instanceVersion", "progressVersion")) {
+                    if ($null -ne $parsed.PSObject.Properties[$forbiddenKey]) {
+                        $isForbiddenNewObj = $true
+                        break
+                    }
+                }
+                if ($isForbiddenNewObj) {
+                    Send-Json -Response $res -StatusCode 400 -JsonText '{"ok":false,"error":"新计划对象禁止写入旧版存档接口"}'
+                    continue
+                }
+                if ($null -eq $parsed.PSObject.Properties["tasks"] -or $null -eq $parsed.PSObject.Properties["exams"]) {
                     Send-Json -Response $res -StatusCode 400 -JsonText '{"ok":false,"error":"存档结构无效（缺少 tasks / exams）"}'
                     continue
+                }
+                $expectedStateRev = $req.Headers["X-Expected-State-Rev"]
+                if (-not [string]::IsNullOrWhiteSpace($expectedStateRev) -and (Test-Path $StateFile)) {
+                    $curStateRev = Get-FileContentRevision $StateFile
+                    if ($curStateRev -ne $expectedStateRev.Trim()) {
+                        Send-Json -Response $res -StatusCode 409 -JsonText ((@{ ok = $false; code = "CONFLICT"; error = "另一个窗口已更新原版存档"; diskRevision = $curStateRev }) | ConvertTo-Json -Compress)
+                        continue
+                    }
                 }
                 $tmpFile = "$StateFile.tmp"
                 [System.IO.File]::WriteAllText($tmpFile, $body, $Utf8NoBom)
@@ -360,7 +781,8 @@ try {
                     Copy-Item -Path $StateFile -Destination $BackupFile -Force
                 }
                 Move-Item -Path $tmpFile -Destination $StateFile -Force
-                Send-Json -Response $res -StatusCode 200 -JsonText '{"ok":true}'
+                $newRev = Get-FileContentRevision $StateFile
+                Send-Json -Response $res -StatusCode 200 -JsonText ('{"ok":true,"diskRevision":"' + $newRev + '"}')
                 continue
             }
 

@@ -2,7 +2,7 @@
  * Network-first for static shell assets; never caches or intercepts /api/* or cross-origin requests.
  */
 const CACHE_PREFIX = "winter-2027-workbench-";
-const CACHE_NAME = CACHE_PREFIX + "v10";
+const CACHE_NAME = CACHE_PREFIX + "v11";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -41,7 +41,8 @@ self.addEventListener("fetch", (event) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.includes("/api/")) return;
+  if (url.pathname.includes("/api/") || url.pathname.includes("/data/")) return;
+  if (/\.(plan|study-backup)\.json$/i.test(url.pathname)) return;
 
   event.respondWith(
     fetch(req)

@@ -1,12 +1,52 @@
-/* Winter 2027 Workbench — Hardened Interactive UI Controller (v2)
- * Single-caliber 140h+24h accounting, 6-table Feishu sync with 3-way conflict resolution,
- * accurate focus timer, draft-preserving disk save, and mobile-first responsive layout.
+/* Study Workbench — Universal Multi-Plan & Zero-Migration Route B Controller
+ * Supports PlanV1 zero-friction checklist import, isolated multi-plan storage,
+ * adaptive module rendering, and 100% preserved Route B (140h+24h) legacy experience.
  */
 (function (global) {
   "use strict";
 
-  var DATA = global.WORKBENCH_DATA;
+  var P = global.WorkbenchPlans;
   var S = global.WorkbenchStore;
+  var DATA = P.getBuiltinRouteB();
+  var store = null;
+
+  var appState = {
+    probe: null,
+    repo: null,
+    planItems: [],
+    planSummaries: Object.create(null), // id -> { creditedText, doneTasks, totalTasks }
+    epoch: 0,
+    switching: false,
+    ctx: null, // { id, epoch, mode, plan, store, permissions, unsubs }
+    overlayMode: "", // "" | "onboarding" | "preview" | "picker" | "preview_builtin" | "legacy_recovery" | "legacy_origin"
+    returnToActiveId: "",
+    draft: null, // unified P1 draft state machine
+    deviceFeishu: {
+      loaded: false,
+      available: false,
+      teamWebhookReady: false,
+      teamWebhookSigned: false,
+      cliInstalled: false,
+      auth: { userLoggedIn: false, userName: "" },
+      teamGroupName: "",
+      teamChatBound: false,
+      configCorrupt: false
+    },
+    eventsBound: false
+  };
+
+  function getCtx() { return appState.ctx; }
+  function hasActivePlan() { return !!(appState.ctx && appState.ctx.plan && appState.ctx.store); }
+  function isRouteBMode() { return !!(hasActivePlan() && appState.ctx.plan.capabilities.isRouteB); }
+  function isLegacyMode() { return !!(hasActivePlan() && appState.ctx.id === "legacy" && appState.ctx.plan.capabilities.isLegacy); }
+  function isGenericMode() { return !!(hasActivePlan() && appState.ctx.plan.mode === "generic"); }
+  function getVisibleViews() {
+    if (!hasActivePlan()) return [];
+    return appState.ctx.plan.visibleViews || ["today", "schedule", "feishu"];
+  }
+  function isCurrentEpoch(id, epoch) {
+    return !!(appState.ctx && appState.ctx.id === id && appState.ctx.epoch === epoch);
+  }
 
   // Phone navigation and disclosures stay in memory. The stored views remain the same six.
   var phoneScreen = global.matchMedia("(max-width: 768px)");
@@ -53,7 +93,7 @@
   }
 
   function selectPhonePanel(id) {
-    if (!phoneScreen.matches || !$("panel-" + id)) return;
+    if (!phoneScreen.matches || !$("panel-" + id) || !store) return;
     ui.phonePanel[store.state.activeView] = id;
     $("view-root").querySelectorAll("[data-pane]").forEach(function (button) {
       var selected = button.dataset.pane === id;
@@ -72,64 +112,88 @@
     return { passed: "可预研", tripped: "预研取消", incomplete: "待补用时" }[m.fuse.status] || "待模考";
   }
 
-  var store = new S.Store();
-  var ui = {
-    phonePanel: {},
-    deskExamPane: "papers",
-    mistakeOnlyUnmastered: false,
-    deskMoreToolsOpen: false,
-    deskTimerFinished: false,
-    deskShowAllTasks: false,
-    showWeekTasks: false,
-    folds: Object.create(null),
-    scheduleFilter: "all",
-    mistakeFilter: "all",
-    d1Expanded: false,
-    expandedExamId: undefined,
-    topics: {},
-    timerInterval: null,
-    feishuReportKind: "daily",
-    reportDrafts: Object.create(null),
-    feishuBusy: "",
-    feishuChats: [],
-    feishuLastLog: "",
-    feishuLastLogTone: "info",
-    feishuReportLog: "",
-    feishuReportLogTone: "info",
-    feishuVerifyTables: null,
-    teamSyncToTable: false,
-    teamSyncToTableInit: false,
-    teamLastLog: "",
-    teamLastLogTone: "info",
-    fsSettingsOpen: false,
-    fsSettingsTab: "team",
-    fsSettingsLog: "",
-    fsSettingsLogTone: "info",
-    teamDraftDate: "",
-    teamDraftMainTrack: "",
-    teamDraftSummary: "",
-    teamDraftBlocker: "",
-    teamUserEdited: { mainTrack: false, summary: false, blocker: false },
-    feishu: {
-      loaded: false,
-      available: false,
-      webhookReady: false,
-      webhookSigned: false,
-      teamWebhookReady: false,
-      teamWebhookSigned: false,
-      cliInstalled: false,
-      cliVersion: "",
-      auth: { appConfigured: false, userLoggedIn: false, userName: "", tokenStatus: "unconfigured" },
-      config: {
-        baseBound: false, appBound: false, hasBaseUrl: false, hasAppUrl: false,
-        tablesReadyCount: 0, tablesTotalCount: 6, tables: {},
-        team: { memberName: "", groupName: "", chatBound: false, pushChannel: "webhook", tableBound: false, hasBaseUrl: false, lastPushAt: "", lastTablePushAt: "" },
-        chatConfigured: false, chatName: "", defaultPushChannel: "webhook",
-        lastPushAt: "", lastPullAt: "", lastSyncAt: "", lastReconcileAt: "",
-        configCorrupt: false, configError: ""
+  function createFreshUiState() {
+    return {
+      phonePanel: {},
+      deskExamPane: "papers",
+      mistakeOnlyUnmastered: false,
+      deskMoreToolsOpen: false,
+      deskTimerFinished: false,
+      deskShowAllTasks: false,
+      showWeekTasks: false,
+      folds: Object.create(null),
+      scheduleFilter: "all",
+      mistakeFilter: "all",
+      d1Expanded: false,
+      expandedExamId: undefined,
+      topics: {},
+      timerInterval: null,
+      feishuReportKind: "daily",
+      reportDrafts: Object.create(null),
+      feishuBusy: "",
+      feishuChats: [],
+      feishuLastLog: "",
+      feishuLastLogTone: "info",
+      feishuReportLog: "",
+      feishuReportLogTone: "info",
+      feishuVerifyTables: null,
+      teamSyncToTable: false,
+      teamSyncToTableInit: false,
+      teamLastLog: "",
+      teamLastLogTone: "info",
+      fsSettingsOpen: false,
+      fsSettingsTab: "team",
+      fsSettingsLog: "",
+      fsSettingsLogTone: "info",
+      teamDraftDate: "",
+      teamDraftMainTrack: "",
+      teamDraftSummary: "",
+      teamDraftBlocker: "",
+      teamUserEdited: { mainTrack: false, summary: false, blocker: false },
+      // Generic-plan isolated UI states (reset on every plan switch!)
+      gShowAllTodayTasks: false,
+      gCalendarPage: null,
+      gEventsTab: "",
+      gExpandedEventId: null,
+      gMistakeFilter: "all",
+      gMistakeOnlyUnmastered: false,
+      gQuick25Undo: null, // { logId, instanceId, revision, label }
+      gAddTaskOpen: false,
+      gShareChannel: "", // session-only explicit choice: "" | "webhook" | "lark_im" | "android_native" | "cloud_relay"
+      gShareMember: "",
+      gShareTrack: "",
+      gShareSummary: "",
+      gShareBlocker: "",
+      gShareEdited: { track: false, summary: false, blocker: false },
+      gShareDate: "",
+      gShareDrySnapshot: null, // frozen preflight fingerprint; invalidated on any field/channel/date change
+      gShareLog: "",
+      gShareLogTone: "info",
+      gShareBusy: "",
+      gShareSettingsOpen: false,
+      feishu: {
+        loaded: false,
+        available: false,
+        webhookReady: false,
+        webhookSigned: false,
+        teamWebhookReady: false,
+        teamWebhookSigned: false,
+        cliInstalled: false,
+        cliVersion: "",
+        auth: { appConfigured: false, userLoggedIn: false, userName: "", tokenStatus: "unconfigured" },
+        config: {
+          baseBound: false, appBound: false, hasBaseUrl: false, hasAppUrl: false,
+          tablesReadyCount: 0, tablesTotalCount: 6, tables: {},
+          team: { memberName: "", groupName: "", chatBound: false, pushChannel: "webhook", tableBound: false, hasBaseUrl: false, lastPushAt: "", lastTablePushAt: "" },
+          chatConfigured: false, chatName: "", defaultPushChannel: "webhook",
+          lastPushAt: "", lastPullAt: "", lastSyncAt: "", lastReconcileAt: "",
+          configCorrupt: false, configError: ""
+        }
       }
-    }
-  };
+    };
+  }
+
+  var ui = createFreshUiState();
 
   var TRACK_NAME_TO_ID = {
     "蓝桥杯 EDA": "lanqiao", "蓝桥": "lanqiao",
@@ -538,9 +602,35 @@
     return weekDisplay(m.phaseInfo.week).shortCode;
   }
 
+  function getViewDisplayMeta(viewId) {
+    if (isRouteBMode()) {
+      return {
+        title: DESKTOP_PAGE_TITLES[viewId] || "今日学习",
+        phoneTitle: (phonePages[viewId] && phonePages[viewId].title) || "今日学习",
+        seal: (phonePages[viewId] && phonePages[viewId].seal) || "日课",
+        guide: (phonePages[viewId] && phonePages[viewId].guide) || ""
+      };
+    }
+    var plan = hasActivePlan() ? appState.ctx.plan : null;
+    var evLabel = (plan && plan.eventsTabLabel) || "复习与节点";
+    var genericMap = {
+      today:    { title: "今日学习", phoneTitle: "今日学习", seal: "日课", guide: "选任务开始计时或记时长，结束前写小结。" },
+      schedule: { title: "学习计划", phoneTitle: "学习计划", seal: "行旅", guide: "查看阶段安排和每日记录，点击日期去打卡。" },
+      exams:    { title: evLabel,   phoneTitle: evLabel,   seal: "试剑", guide: "记录考试成绩、里程碑或整理错题。" },
+      feishu:   { title: "分享进度", phoneTitle: "分享进度", seal: "传书", guide: "复制摘要或按需发群，默认不自动发送。" }
+    };
+    return genericMap[viewId] || genericMap.today;
+  }
+
   function updateDocumentTitle(viewId) {
-    var label = DESKTOP_PAGE_TITLES[viewId] || "今日学习";
-    document.title = "2027 寒假学习计划｜" + label;
+    if (appState.overlayMode === "onboarding") { document.title = "学习工作台｜开始新计划"; return; }
+    if (appState.overlayMode === "preview") { document.title = "学习工作台｜预览计划安排"; return; }
+    if (appState.overlayMode === "picker") { document.title = "学习工作台｜我的计划"; return; }
+    if (appState.overlayMode === "preview_builtin") { document.title = "学习工作台｜寒假示范预览"; return; }
+    if (!hasActivePlan()) { document.title = "学习工作台"; return; }
+    var meta = getViewDisplayMeta(viewId);
+    var prefix = isRouteBMode() ? (isLegacyMode() ? "2027 寒假学习计划" : appState.ctx.plan.title) : appState.ctx.plan.title;
+    document.title = prefix + "｜" + meta.title;
   }
 
   var APPEARANCE_KEY = "winter2027_appearance_v1";
@@ -865,11 +955,7 @@
   }
 
   function addIsoDays(iso, delta) {
-    var p = iso.split("-");
-    var d = new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]) + delta);
-    var m = d.getMonth() + 1;
-    var day = d.getDate();
-    return d.getFullYear() + "-" + (m < 10 ? "0" + m : m) + "-" + (day < 10 ? "0" + day : day);
+    return P.addIsoDays(iso, delta);
   }
 
   var MOCK_EXAM_DATES = { "2027-01-31": "蓝桥模考 1（5 小时）", "2027-02-21": "成图四层板模拟（3 小时）", "2027-02-25": "蓝桥模考 2（5 小时）" };
@@ -877,7 +963,7 @@
   function computeHeatmapData(state, m) {
     var byDate = {};
     state.timeLogs.forEach(function (log) {
-      var cls = S.classifyTimeLog(log, m.fuse);
+      var cls = S.classifyTimeLog(log, m.fuse, DATA);
       if (cls.kind === "review") return;
       var hrs = Number(log.hours) || 0;
       if (hrs <= 0) return;
@@ -891,7 +977,7 @@
     var activeWorkdays = 0;
     var bestStreak = 0;
     var runStreak = 0;
-    var startIso = DATA.meta.startDate || "2027-01-10";
+    var startIso = DATA.meta.winterStart || DATA.meta.startDate || "2027-01-10";
 
     for (var i = 0; i < 50; i++) {
       var iso = addIsoDays(startIso, i);
@@ -1027,14 +1113,28 @@
   }
 
   function openShortcutsModal() {
-    var rows = [
-      ["1 – 6", "切换页面（今日学习 / 50 天计划 / 真题与错题 / V2.0 电路板 / 全年赛程与学业 / 飞书同步）"],
-      ["T", "开始或暂停计时"],
-      ["N", "去填写学习备注"],
-      ["E", "打开学习小结（不会自动发群）"],
-      ["?", "看快捷键"],
-      ["Esc", "关闭当前弹窗、工具栏或导航抽屉"]
+    var visible = getVisibleViews();
+    var slotNames = [];
+    var keyMap = [
+      ["1", "today"], ["2", "schedule"], ["3", "exams"],
+      ["4", "v2"], ["5", "roadmap"], ["6", "feishu"]
     ];
+    keyMap.forEach(function (pair) {
+      if (visible.indexOf(pair[1]) !== -1) {
+        slotNames.push(pair[0] + " " + getViewDisplayMeta(pair[1]).title);
+      }
+    });
+    var rows = [];
+    if (slotNames.length > 0) {
+      rows.push(["数字键", "切换已开启页面（" + slotNames.join(" / ") + "）"]);
+    }
+    if (hasActivePlan()) {
+      rows.push(["T", "开始或暂停计时"]);
+      rows.push(["N", "去填写学习备注"]);
+      rows.push(["E", "打开学习小结（不会自动发群）"]);
+    }
+    rows.push(["?", "看快捷键"]);
+    rows.push(["Esc", "关闭当前弹窗、工具栏或导航抽屉"]);
     var html =
       '<div class="shortcut-list">' +
         rows.map(function (r) {
@@ -1548,10 +1648,62 @@
     var stEl = $("storage-status");
     var mobPill = $("mobile-storage-pill");
     var shutdownBtn = $("btn-shutdown-app");
+    var hostDisk = !!(appState.probe && appState.probe.host && appState.probe.host.diskAvailable);
     if (shutdownBtn) {
-      shutdownBtn.hidden = !(store.syncMode === "disk" || store.syncMode === "error");
+      shutdownBtn.hidden = !hostDisk;
     }
     if (!stEl) return;
+
+    if (!store) {
+      var hostKind = (appState.probe && appState.probe.host && appState.probe.host.kind) || "idb";
+      var hostUnavail = !!(appState.probe && appState.probe.host && appState.probe.host.storageUnavailable);
+      if (hostUnavail) {
+        stEl.className = "storage-status mode-error";
+        stEl.innerHTML = '<span class="status-dot"></span><span class="status-text">没有保存（此环境无法存储）</span>';
+        if (mobPill) mobPill.textContent = "没有保存";
+      } else if (hostDisk) {
+        stEl.className = "storage-status mode-disk";
+        stEl.innerHTML = '<span class="status-dot"></span><span class="status-text">已存到电脑（本机服务就绪）</span>';
+        if (mobPill) mobPill.textContent = "已存到电脑";
+      } else {
+        var appLbl = hasAndroidNative() ? "仅此应用" : (hostKind === "localStorage" ? "仅此浏览器（换文件前请备份）" : "仅此浏览器");
+        stEl.className = "storage-status mode-local";
+        stEl.innerHTML = '<span class="status-dot"></span><span class="status-text">' + esc(appLbl) + '</span>';
+        if (mobPill) mobPill.textContent = hasAndroidNative() ? "仅此应用" : "仅此浏览器";
+      }
+      return;
+    }
+
+    if (!store.isLegacy) {
+      if (store.saveError) {
+        stEl.className = "storage-status mode-error";
+        stEl.innerHTML =
+          '<span class="status-dot"></span>' +
+          '<span class="status-text" style="flex:1;" title="' + esc(store.saveError) + '">' + esc(store.lastConflict ? "发现新版本冲突" : "未保存成功") +
+          ' · <button id="btn-retry-disk" type="button" class="btn btn-ghost btn-xs" style="padding:1px 6px;display:inline;color:var(--danger-text);">' + (store.lastConflict ? "处理冲突" : "重试保存") + '</button></span>';
+        if (mobPill) mobPill.textContent = "保存失败";
+      } else if (store.syncMode === "disk") {
+        stEl.className = "storage-status mode-disk";
+        stEl.innerHTML =
+          '<span class="status-dot"></span>' +
+          '<span class="status-text" title="独立保存在本机计划库，互不干扰">' + (store.dirty ? "正在保存到电脑…" : (store.sizeWarning ? "已存到电脑（接近上限请备份）" : "已存到电脑")) + '</span>';
+        if (mobPill) mobPill.textContent = store.dirty ? "保存中…" : "已存到电脑";
+      } else if (store.syncMode === "memory") {
+        stEl.className = "storage-status mode-error";
+        stEl.innerHTML = '<span class="status-dot"></span><span class="status-text">没有保存（此环境无法存储）</span>';
+        if (mobPill) mobPill.textContent = "没有保存";
+      } else {
+        var isApp2 = hasAndroidNative();
+        var fileNote = (store.repo && store.repo.isFileFallback) ? "（换文件前请导出备份）" : "（换设备请备份）";
+        stEl.className = "storage-status mode-local";
+        stEl.innerHTML =
+          '<span class="status-dot"></span>' +
+          '<span class="status-text" title="独立保存在当前设备">' + (isApp2 ? "仅此应用" : "仅此浏览器") + fileNote + '</span>';
+        if (mobPill) mobPill.textContent = isApp2 ? "仅此应用" : "仅此浏览器";
+      }
+      return;
+    }
+
     if (!store.localSaveOk && store.syncMode !== "disk") {
       stEl.className = "storage-status mode-error";
       stEl.innerHTML =
@@ -1562,7 +1714,7 @@
       stEl.className = "storage-status mode-error";
       stEl.innerHTML =
         '<span class="status-dot"></span>' +
-        '<span class="status-text" style="flex:1;" title="请检查本地服务，先导出备份">未保存到电脑 · <button id="btn-retry-disk" type="button" class="btn btn-ghost btn-xs" style="padding:1px 6px;display:inline;color:var(--danger-text);">重试保存</button></span>';
+        '<span class="status-text" style="flex:1;" title="' + esc(store.saveError || "请检查本地服务，先导出备份") + '">未保存到电脑 · <button id="btn-retry-disk" type="button" class="btn btn-ghost btn-xs" style="padding:1px 6px;display:inline;color:var(--danger-text);">重试保存</button></span>';
       if (mobPill) mobPill.textContent = "保存失败";
     } else if (store.syncMode === "disk") {
       stEl.className = "storage-status mode-disk";
@@ -1580,11 +1732,159 @@
     }
   }
 
+  /* ---------- Unified Navigation Sync (Desktop + Phone + Brand) ---------- */
+
+  function syncNavigation(ctx, summaryText) {
+    var titleEl = $("active-plan-title");
+    var subEl = $("active-plan-summary");
+    var sealEl = $("brand-seal");
+    var widePrefix = $("mobile-wide-prefix");
+    var hasPlan = !!(ctx && ctx.plan && ctx.store);
+    var routeB = !!(hasPlan && ctx.plan.capabilities.isRouteB);
+    var legacy = !!(hasPlan && ctx.id === "legacy" && ctx.plan.capabilities.isLegacy);
+    var visible = hasPlan ? (ctx.plan.visibleViews || ["today", "schedule", "feishu"]) : [];
+    var activeView = hasPlan ? ctx.store.state.activeView : "";
+    if (hasPlan && visible.indexOf(activeView) === -1) {
+      activeView = "today";
+      ctx.store.state.activeView = "today";
+    }
+
+    if (titleEl) {
+      titleEl.textContent = hasPlan ? ctx.plan.title : "学习工作台";
+    }
+    if (subEl) {
+      subEl.textContent = summaryText || (hasPlan ? ("共 " + ctx.plan.days + " 天") : "粘贴清单，几步开始学习");
+    }
+    if (sealEl) {
+      sealEl.hidden = !legacy;
+    }
+    if (widePrefix) {
+      widePrefix.hidden = !legacy;
+    }
+
+    var navDefs = routeB ? {
+      today:    { label: "今日学习", hint: "选任务、记时长", title: "记时长和做任务" },
+      schedule: { label: "50 天计划", hint: "看每日记录和周目标", title: "查每周目标" },
+      exams:    { label: "真题与错题", hint: "练真题、查错题", title: "录成绩和改错题" },
+      v2:       { label: "V2.0 电路板", hint: "查看预研条件", title: "查能否预研" },
+      roadmap:  { label: "全年赛程与学业", hint: "按课业排时间", title: "按课业调时间" },
+      feishu:   { label: legacy ? "飞书同步" : "分享进度", hint: "发进度给队友", title: legacy ? "同步个人记录或发群" : "复制或发进度给队友" }
+    } : {
+      today:    { label: "今日学习", hint: "选任务、记时长", title: "记时长和做任务" },
+      schedule: { label: "学习计划", hint: "看阶段和每日记录", title: "查阶段安排和每日记录" },
+      exams:    { label: (hasPlan && ctx.plan.eventsTabLabel) || "复习与节点", hint: "记成绩、节点或错题", title: "看考试、节点或错题" },
+      v2:       { label: "V2.0 电路板", hint: "", title: "" },
+      roadmap:  { label: "全年赛程与学业", hint: "", title: "" },
+      feishu:   { label: "分享进度", hint: "复制摘要或发群", title: "整理摘要或发群" }
+    };
+
+    var navItems = document.querySelectorAll(".nav-item");
+    for (var i = 0; i < navItems.length; i++) {
+      var btn = navItems[i];
+      var vid = btn.getAttribute("data-view");
+      var isVis = !appState.overlayMode && visible.indexOf(vid) !== -1;
+      btn.hidden = !isVis;
+      btn.tabIndex = isVis ? 0 : -1;
+      var def = navDefs[vid] || { label: vid, hint: "", title: "" };
+      var lbl = btn.querySelector(".nav-label");
+      var hint = btn.querySelector(".nav-hint");
+      if (lbl) lbl.textContent = def.label;
+      if (hint) hint.textContent = def.hint;
+      btn.title = def.title;
+      var active = isVis && vid === activeView;
+      btn.classList.toggle("active", active);
+      if (active) {
+        btn.setAttribute("aria-current", "page");
+        var mobTitle = $("mobile-view-title");
+        if (mobTitle) mobTitle.textContent = getViewDisplayMeta(vid).phoneTitle;
+      } else {
+        btn.removeAttribute("aria-current");
+      }
+    }
+
+    if (appState.overlayMode) {
+      var overlayTitles = {
+        onboarding: "开始新计划",
+        preview: "预览计划安排",
+        picker: "我的计划",
+        preview_builtin: "寒假示范预览",
+        legacy_recovery: "存档恢复",
+        legacy_origin: "确认原计划"
+      };
+      if ($("mobile-view-title")) $("mobile-view-title").textContent = overlayTitles[appState.overlayMode] || "学习工作台";
+    }
+
+    // Update mobile bottom navigation dynamically (4 or 5 tabs; hidden items take 0 columns)
+    var mobNav = $("mobile-nav");
+    if (mobNav) {
+      var showExamsMob = !appState.overlayMode && visible.indexOf("exams") !== -1;
+      var showNavTabs = !appState.overlayMode && hasPlan;
+      var mobBtns = mobNav.querySelectorAll("button[data-mobile]");
+      var visibleCount = 0;
+      mobBtns.forEach(function (b) {
+        var key = b.getAttribute("data-mobile");
+        var show = false;
+        if (key === "more") show = true;
+        else if (showNavTabs && key === "exams") show = showExamsMob;
+        else if (showNavTabs) show = (visible.indexOf(key) !== -1);
+        b.hidden = !show;
+        if (show) visibleCount++;
+        var span = b.querySelector(".mobile-nav-label");
+        if (span) {
+          if (key === "exams") span.textContent = routeB ? "考场" : ((hasPlan && ctx.plan.eventsMobileLabel) || "复习");
+          else if (key === "feishu") span.textContent = legacy ? "飞书" : "分享";
+        }
+      });
+      mobNav.style.setProperty("--mobile-tabs", String(Math.max(1, visibleCount)));
+    }
+
+    // Hide/clear plan-dependent sidebar cards when in overlay or generic mode
+    var tracksSec = $("sidebar-tracks-section");
+    var countdownEl = $("sidebar-countdown");
+    var fuseEl = $("sidebar-fuse-card");
+    var phoneProg = $("phone-progress");
+    var exportBtn = $("btn-export");
+    var resetBtn = $("btn-reset");
+    if (!hasPlan || appState.overlayMode) {
+      if (tracksSec) tracksSec.hidden = true;
+      if (countdownEl) { countdownEl.hidden = true; countdownEl.innerHTML = ""; }
+      if (fuseEl) { fuseEl.hidden = true; fuseEl.innerHTML = ""; }
+      if (phoneProg) { phoneProg.hidden = true; phoneProg.innerHTML = ""; }
+      if ($("sidebar-focus-pill")) $("sidebar-focus-pill").hidden = true;
+      if (exportBtn) exportBtn.disabled = !hasPlan;
+      if (resetBtn) resetBtn.disabled = !hasPlan;
+    } else {
+      if (tracksSec) tracksSec.hidden = false;
+      if (countdownEl) countdownEl.hidden = false;
+      if (phoneProg) phoneProg.hidden = false;
+      if (fuseEl) {
+        fuseEl.hidden = !routeB;
+        if (!routeB) fuseEl.innerHTML = "";
+      }
+      if (exportBtn) exportBtn.disabled = false;
+      if (resetBtn) resetBtn.disabled = false;
+    }
+  }
+
   /* ---------- Sidebar Rendering ---------- */
 
   function renderSidebar(state, m) {
-    updateDocumentTitle(state.activeView);
+    var ctx = appState.ctx;
+    updateDocumentTitle(state ? state.activeView : "");
     syncDesktopSidebarTools();
+
+    if (appState.overlayMode || !ctx || !ctx.plan || !ctx.store) {
+      syncNavigation(ctx, appState.overlayMode ? "选择或创建学习计划" : "正在读取计划…");
+      renderStorageStatus();
+      return;
+    }
+
+    if (ctx.plan.mode === "generic") {
+      renderGenericSidebar(ctx, m);
+      return;
+    }
+
+    syncNavigation(ctx, "寒假 50 天 · 目标 140 小时");
 
     var dayLabel = m.dayNumber < 1
       ? ("距开始 " + (1 - m.dayNumber) + " 天")
@@ -1630,6 +1930,11 @@
       } else {
         navItems[i].removeAttribute("aria-current");
       }
+    }
+
+    if (!isLegacyMode() && $("nav-meta-feishu")) {
+      $("nav-meta-feishu").textContent = "仅复制/发群";
+      $("nav-meta-feishu").title = "示范副本独立保存，不连接个人 6 表";
     }
 
     $("nav-meta-today").textContent = (m.dayNumber >= 1 && m.dayNumber <= 50) ? ("第 " + m.dayNumber + " 天") : (m.phaseInfo.status === "before" ? "未开始" : "已结束");
@@ -2419,14 +2724,18 @@
   /* ---------- View 3: Exam Arena, Anti-Zero Guard & Rubric ---------- */
 
   function loadTopics() {
+    if (!isLegacyMode() || !appState.ctx.plan.capabilities.hasTopicsArchive) return;
     if (hasAndroidNative() || !/^https?:$/.test(global.location.protocol)) return;
+    var capId = appState.ctx.id;
+    var capEpoch = appState.ctx.epoch;
     fetch("./api/topics", { cache: "no-store" })
       .then(function (res) { return res.ok ? res.json() : null; })
       .catch(function () { return null; }) // The local library is optional.
       .then(function (data) {
+        if (!isCurrentEpoch(capId, capEpoch)) return;
         if (!data || !data.ok || !data.available || !data.packs) return;
         ui.topics = data.packs;
-        if (store.state.activeView === "exams") render();
+        if (store && store.state.activeView === "exams") render();
       });
   }
 
@@ -3844,26 +4153,46 @@
   /* ---------- Feishu Bridge Sync Helpers (6-table, 3-way conflict aware) ---------- */
 
   function refreshFeishuStatus() {
+    var capCtx = appState.ctx;
+    var capId = capCtx ? capCtx.id : "";
+    var capEpoch = capCtx ? capCtx.epoch : appState.epoch;
+    var allowLegacyAutoFill = isLegacyMode();
+
     if (hasAndroidNative()) {
       ui.feishu.loaded = true;
       ui.feishu.available = false;
+      appState.deviceFeishu.loaded = true;
+      appState.deviceFeishu.available = false;
       var an = readAndroidNativeStatus();
-      if (an && an.memberName && !(store.state.teamProfile && store.state.teamProfile.memberName)) {
+      if (allowLegacyAutoFill && an && an.memberName && store && !(store.state.teamProfile && store.state.teamProfile.memberName)) {
         store.uiMutate(function (st) { st.teamProfile.memberName = an.memberName; });
       } else {
         render();
       }
       return Promise.resolve();
     }
-    if (isPhoneClient() || (global.location.protocol !== "http:" && global.location.protocol !== "https:")) {
+    if (isPhoneClient() || (global.location.protocol !== "http:" && global.location.protocol !== "https:") || !(appState.probe && appState.probe.host && appState.probe.host.diskAvailable)) {
       ui.feishu.loaded = true;
       ui.feishu.available = false;
+      appState.deviceFeishu.loaded = true;
+      appState.deviceFeishu.available = false;
       render();
       return Promise.resolve();
     }
     return fetch("./api/feishu/status", { cache: "no-store" })
       .then(function (r) { if (!r.ok) throw new Error("status err"); return r.json(); })
       .then(function (d) {
+        appState.deviceFeishu.loaded = true;
+        appState.deviceFeishu.available = true;
+        appState.deviceFeishu.teamWebhookReady = !!d.teamWebhookReady;
+        appState.deviceFeishu.teamWebhookSigned = !!d.teamWebhookSigned;
+        appState.deviceFeishu.cliInstalled = !!d.cliInstalled;
+        appState.deviceFeishu.auth = d.auth || { userLoggedIn: false, userName: "" };
+        appState.deviceFeishu.teamGroupName = (d.config && d.config.team && d.config.team.groupName) || "";
+        appState.deviceFeishu.teamChatBound = !!(d.config && d.config.team && d.config.team.chatBound);
+        appState.deviceFeishu.configCorrupt = !!(d.config && d.config.configCorrupt);
+
+        if (capCtx && !isCurrentEpoch(capId, capEpoch)) return;
         ui.feishu.loaded = true;
         ui.feishu.available = true;
         ui.feishu.webhookReady = !!d.webhookReady;
@@ -3874,17 +4203,23 @@
         ui.feishu.cliVersion = d.cliVersion || "";
         ui.feishu.auth = d.auth || ui.feishu.auth;
         ui.feishu.config = d.config || ui.feishu.config;
-        if (!ui.teamSyncToTableInit && d.config && d.config.team && d.config.team.tableBound) {
-          ui.teamSyncToTable = true;
-          ui.teamSyncToTableInit = true;
+        // Spec 3.6: NEVER auto-tick teamSyncToTable or backfill memberName for non-legacy instances!
+        if (allowLegacyAutoFill) {
+          if (!ui.teamSyncToTableInit && d.config && d.config.team && d.config.team.tableBound) {
+            ui.teamSyncToTable = true;
+            ui.teamSyncToTableInit = true;
+          }
+          if (d.config && d.config.team && d.config.team.memberName && store && !(store.state.teamProfile && store.state.teamProfile.memberName)) {
+            store.uiMutate(function (st) { st.teamProfile.memberName = d.config.team.memberName; });
+            return;
+          }
         }
-        if (d.config && d.config.team && d.config.team.memberName && !(store.state.teamProfile && store.state.teamProfile.memberName)) {
-          store.uiMutate(function (st) { st.teamProfile.memberName = d.config.team.memberName; });
-        } else {
-          render();
-        }
+        render();
       })
       .catch(function () {
+        appState.deviceFeishu.loaded = true;
+        appState.deviceFeishu.available = false;
+        if (capCtx && !isCurrentEpoch(capId, capEpoch)) return;
         ui.feishu.loaded = true;
         ui.feishu.available = false;
         render();
@@ -4004,6 +4339,9 @@
   }
 
   function buildBase6TablePushPayload(state, m) {
+    if (!isLegacyMode()) {
+      throw new Error("权限拦截：仅原版个人存档允许构造个人 6 表写入载荷");
+    }
     // 1. Logs (skip review/invalid logs so bad rows never pollute Feishu)
     var logs = [];
     state.timeLogs.forEach(function (l) {
@@ -4105,6 +4443,9 @@
   }
 
   function mergePulledFeishu6Tables(d) {
+    if (!isLegacyMode()) {
+      throw new Error("权限拦截：仅原版个人存档允许合并个人 6 表拉取数据");
+    }
     var stats = { addedLogs: 0, updatedLogs: 0, addedMk: 0, updatedMk: 0, updatedTasks: 0, updatedExams: 0, conflicts: 0 };
 
     // Build lookup maps by localId (resolved by backend config) with task/exam name fallback
@@ -4370,10 +4711,16 @@
   }
 
   function sendFeishuPush(payload) {
+    if (!isLegacyMode()) {
+      showToast("仅原版个人存档支持发送个人报告", { tone: "warn" });
+      return;
+    }
     if (!ui.feishu.available) {
       showToast("请从电脑桌面打开工作台后再发送个人报告", { tone: "warn" });
       return;
     }
+    var capId = appState.ctx.id;
+    var capEpoch = appState.ctx.epoch;
     var destLabel = payload.channel === "lark_im"
       ? ((ui.feishu.config && ui.feishu.config.chatName) || "指定群聊")
       : "报告接收机器人";
@@ -4386,6 +4733,7 @@
     })
       .then(function (r) { return r.json(); })
       .then(function (d) {
+        if (!isCurrentEpoch(capId, capEpoch)) return;
         ui.feishuBusy = "";
         if (d.ok) {
           ui.feishuReportLogTone = "ok";
@@ -4399,6 +4747,7 @@
         render();
       })
       .catch(function () {
+        if (!isCurrentEpoch(capId, capEpoch)) return;
         ui.feishuBusy = "";
         ui.feishuReportLogTone = "danger";
         ui.feishuReportLog = "发送结果未确认，请先查看接收群聊（不会自动重发）";
@@ -4413,6 +4762,7 @@
   // input before its click or Tab event arrives.
   var committingField = false;
   function commitField(write) {
+    if (!store) return;
     committingField = true;
     try { store.mutate(write); }
     finally { committingField = false; }
@@ -4420,7 +4770,7 @@
 
   function syncDeskWideSlots() {
     var root = $("view-root");
-    if (!root || phoneScreen.matches) return;
+    if (!root || phoneScreen.matches || !isRouteBMode() || !store) return;
     if (store.state.activeView === "exams") {
       var detailHost = $("desk-exam-detail");
       var editor = root.querySelector(".exam-editor");
@@ -4445,12 +4795,94 @@
   }
 
   function render() {
+    var root = $("view-root");
+    if (!root) return;
+
+    // 1. Overlay modes (Onboarding, Plan Preview/Editor, Plan Picker, Built-in Demo Preview, Legacy Recovery)
+    if (appState.overlayMode) {
+      renderSidebar(null, null);
+      updateMobileNav();
+      root.dataset.page = "overlay:" + appState.overlayMode;
+      root.dataset.instanceId = appState.ctx ? appState.ctx.id : "";
+      root.removeAttribute("aria-busy");
+      if (appState.overlayMode === "onboarding") root.innerHTML = renderOnboardingView();
+      else if (appState.overlayMode === "preview") root.innerHTML = renderPlanPreviewView();
+      else if (appState.overlayMode === "picker") root.innerHTML = renderPlanPickerView();
+      else if (appState.overlayMode === "preview_builtin") root.innerHTML = renderBuiltinPreviewView();
+      else if (appState.overlayMode === "legacy_recovery") root.innerHTML = renderLegacyRecoveryView();
+      else if (appState.overlayMode === "legacy_origin") root.innerHTML = renderLegacyOriginView();
+      return;
+    }
+
+    if (!hasActivePlan()) {
+      renderSidebar(null, null);
+      updateMobileNav();
+      root.innerHTML = '<div class="card"><div class="empty-state">正在读取学习计划…</div></div>';
+      return;
+    }
+
+    var ctx = appState.ctx;
     var state = store.state;
-    var m = S.computeMetrics(state);
+    var visible = getVisibleViews();
+    if (visible.indexOf(state.activeView) === -1) {
+      state.activeView = "today";
+    }
+
+    // 2. Generic PlanV1 Mode
+    if (ctx.plan.mode === "generic") {
+      var gm = S.computeGenericMetrics(ctx.plan, state);
+      renderSidebar(state, gm);
+      updateMobileNav();
+
+      if (committingField) return;
+
+      var sameInstG = root.dataset.instanceId === ctx.id;
+      var sameViewG = sameInstG && root.dataset.page === state.activeView;
+      var sameDateG = !$("g-eff-date") || $("g-eff-date").defaultValue === gm.date;
+      if (!sameViewG || !sameDateG) ui.folds = Object.create(null);
+      var keyG = sameViewG && root.contains(document.activeElement) ? focusKey(document.activeElement) : "";
+      var foldsG = ui.folds;
+      if (sameViewG && sameDateG) root.querySelectorAll("details").forEach(function (el) {
+        foldsG[el.dataset.fold || "default"] = el.open;
+      });
+      var draftG = {};
+      if (sameViewG && sameDateG) {
+        root.querySelectorAll("#g-quick-track, #g-quick-dur, #g-quick-note, #g-mk-topic, #g-mk-title, #g-mk-reason, #g-add-task-title")
+          .forEach(function (field) { draftG[field.id] = field.value; });
+      }
+      root.dataset.instanceId = ctx.id;
+      root.dataset.page = state.activeView;
+
+      if (state.activeView === "today") root.innerHTML = renderGenericTodayView(ctx, gm);
+      else if (state.activeView === "schedule") root.innerHTML = renderGenericScheduleView(ctx, gm);
+      else if (state.activeView === "exams") root.innerHTML = renderGenericEventsView(ctx, gm);
+      else if (state.activeView === "feishu") root.innerHTML = renderGenericShareView(ctx, gm);
+
+      Object.keys(draftG).forEach(function (id) { if ($(id)) $(id).value = draftG[id]; });
+      if (phoneScreen.matches) {
+        var gmMeta = getViewDisplayMeta(state.activeView);
+        root.insertAdjacentHTML("afterbegin", '<p class="phone-guide"><span class="song-seal" aria-hidden="true">' +
+          esc(gmMeta.seal) + '</span>' + esc(gmMeta.guide) + '</p>');
+      }
+      root.querySelectorAll("details").forEach(function (el) {
+        var id = el.dataset.fold || "default";
+        if (id in foldsG) el.open = foldsG[id];
+      });
+      root.querySelectorAll(".tab-btn, .preset-row button").forEach(function (button) {
+        button.setAttribute("aria-pressed", String(button.matches(".active, .selected")));
+      });
+      if (keyG && $("modal-root").hidden) {
+        var nextG = root.querySelector(keyG);
+        if (nextG && !nextG.disabled) nextG.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    // 3. Route B Mode (legacy OR builtin_copy)
+    var m = S.computeMetrics(state, DATA);
     renderSidebar(state, m);
     updateMobileNav();
 
-    var root = $("view-root");
     if (committingField) {
       if (state.activeView === "exams") {
         var exam = DATA.exams.find(function (ex) { return ex.id === expandedExam(); });
@@ -4467,37 +4899,40 @@
       return;
     }
 
-    var sameView = root.dataset.page === state.activeView;
+    var sameInst = root.dataset.instanceId === ctx.id;
+    var sameView = sameInst && root.dataset.page === state.activeView;
     var sameDate = !$("input-eff-date") || $("input-eff-date").defaultValue === m.effDate;
     if (!sameDate || !sameView) {
       ui.showWeekTasks = false;
       ui.folds = Object.create(null);
     }
     var key = sameView && root.contains(document.activeElement) ? focusKey(document.activeElement) : "";
-    // A mobile disclosure can temporarily disappear when rotating into the desktop layout.
     var folds = ui.folds;
     if (sameView && sameDate) root.querySelectorAll("details").forEach(function (el) {
       folds[el.dataset.fold || "default"] = el.open;
     });
     var draft = {};
     if (sameView && sameDate) {
-      // Short-lived, unsaved entry fields only. No passwords or connection settings.
       root.querySelectorAll("#quick-track, #quick-hours, #quick-note, #mk-topic, #mk-title, #mk-reason")
         .forEach(function (field) { draft[field.id] = field.value; });
     }
+    root.dataset.instanceId = ctx.id;
     root.dataset.page = state.activeView;
     if (state.activeView === "today") root.innerHTML = renderTodayView(state, m);
     else if (state.activeView === "schedule") root.innerHTML = renderScheduleView(state, m);
     else if (state.activeView === "exams") root.innerHTML = renderExamsView(state, m);
     else if (state.activeView === "v2") root.innerHTML = renderV2View(state, m);
     else if (state.activeView === "roadmap") root.innerHTML = renderRoadmapView(state, m);
-    else if (state.activeView === "feishu") root.innerHTML = renderFeishuView(state, m);
+    else if (state.activeView === "feishu") {
+      // Built-in demo copy NEVER sees private 6-table sync or personal report!
+      root.innerHTML = isLegacyMode() ? renderFeishuView(state, m) : renderGenericShareView(ctx, m);
+    }
 
     Object.keys(draft).forEach(function (id) { if ($(id)) $(id).value = draft[id]; });
     if (phoneScreen.matches && phonePages[state.activeView]) {
       var page = phonePages[state.activeView];
       root.insertAdjacentHTML("afterbegin", '<p class="phone-guide"><span class="song-seal" aria-hidden="true">' +
-        page.seal + '</span>' + esc(state.activeView === "feishu" && !isPhoneClient() ? "同步我的记录，或把进度发到群里。" : page.guide) + '</p>');
+        page.seal + '</span>' + esc(state.activeView === "feishu" && !isPhoneClient() ? (isLegacyMode() ? "同步我的记录，或把进度发到群里。" : "整理摘要或发群，不会连接个人 6 表。") : page.guide) + '</p>');
     }
     root.querySelectorAll("details").forEach(function (el) {
       var id = el.dataset.fold || "default";
@@ -4512,7 +4947,7 @@
         cell.dataset.label = headers[cell.cellIndex].textContent;
       });
     });
-    if (state.activeView === "feishu") {
+    if (state.activeView === "feishu" && isLegacyMode()) {
       var busy = !ui.feishu.loaded || !!ui.feishuBusy;
       root.setAttribute("aria-busy", String(busy));
       if (busy) {
@@ -4538,6 +4973,7 @@
   function ensureTimerTicker() {
     if (ui.timerInterval) return;
     ui.timerInterval = setInterval(function () {
+      if (!hasActivePlan() || !store || !store.state || !store.state.timer) return;
       var t = store.state.timer;
       if (!t.running) return;
       var cur = getTimerCurrentSeconds(t);
@@ -4547,7 +4983,10 @@
         readout.textContent = formatted;
         var commitBtn = $("btn-timer-commit");
         if (commitBtn) {
-          commitBtn.textContent = timerCommitLabel(getTimerElapsedSeconds(t));
+          var elSec = getTimerElapsedSeconds(t);
+          commitBtn.textContent = isGenericMode()
+            ? ("保存 " + S.roundElapsedSecondsToMinutes(elSec) + " 分钟")
+            : timerCommitLabel(elSec);
         }
       }
       var sideTime = $("sidebar-focus-time");
@@ -4565,6 +5004,11 @@
   }
 
   function toggleTimerRunning() {
+    if (!hasActivePlan() || !store) return;
+    if (isGenericMode()) {
+      toggleGenericTimerRunning();
+      return;
+    }
     var willStart = !store.state.timer.running;
     if (willStart) ui.deskTimerFinished = false;
     store.mutate(function (st) {
@@ -4693,11 +5137,18 @@
   function updateMobileNav() {
     var nav = $("mobile-nav");
     if (!nav || !phoneScreen.matches) return;
+    if (appState.overlayMode || !hasActivePlan() || !store) {
+      nav.dataset.active = "more";
+      nav.querySelectorAll("button").forEach(function (button) {
+        button.removeAttribute("aria-current");
+      });
+      return;
+    }
     var page = store.state.activeView;
     var tab = page === "roadmap" || page === "v2" ? "more" : page;
     nav.dataset.active = tab;
     nav.querySelectorAll("button").forEach(function (button) {
-      if (button.dataset.mobile === tab) button.setAttribute("aria-current", "page");
+      if (!button.hidden && button.dataset.mobile === tab) button.setAttribute("aria-current", "page");
       else button.removeAttribute("aria-current");
     });
   }
@@ -4721,7 +5172,8 @@
     document.body.classList.toggle("drawer-open", open);
     if (open) {
       if (phoneScreen.matches) sidebar.scrollTop = 0;
-      sidebar.querySelector(".nav-item.active").focus({ preventScroll: phoneScreen.matches });
+      var focusTarget = sidebar.querySelector(".nav-item.active:not([hidden])") || $("btn-plans") || $("btn-close-menu");
+      if (focusTarget) focusTarget.focus({ preventScroll: phoneScreen.matches });
     }
     else if (wasOpen && narrowScreen.matches) {
       var trigger = drawerReturn && drawerReturn.offsetWidth && drawerReturn.closest("button") ? drawerReturn : $("btn-menu");
@@ -4730,6 +5182,12 @@
   }
 
   function switchView(view) {
+    if (!hasActivePlan() || !store) return;
+    if (appState.overlayMode) {
+      if (!tryLeaveOverlay(function () { switchView(view); })) return;
+    }
+    var visible = getVisibleViews();
+    if (visible.indexOf(view) === -1) return;
     setDrawer(false);
     setDeskMoreTools(false);
     clearDeskNotice();
@@ -4768,14 +5226,31 @@
   }
 
   function bindGlobalEvents() {
-    // Unload flush so last 280ms edit is never lost
-    global.addEventListener("pagehide", function () { store.flushOnUnload(); });
-    global.addEventListener("beforeunload", function () { store.flushOnUnload(); });
+    if (appState.eventsBound) return;
+    appState.eventsBound = true;
+
+    // Unload flush so last 280ms edit is never lost (calls ONLY active repo's safe flush)
+    global.addEventListener("pagehide", function () { if (store) store.flushOnUnload(); });
+    global.addEventListener("beforeunload", function () { if (store) store.flushOnUnload(); });
+
+    // Multi-plan sidebar triggers
+    if ($("btn-plans")) $("btn-plans").addEventListener("click", function () { setDrawer(false); openPlanPicker(); });
+    if ($("btn-manage-plans")) $("btn-manage-plans").addEventListener("click", function () { setDrawer(false); openPlanPicker(); });
+    if ($("btn-new-plan")) $("btn-new-plan").addEventListener("click", function () { setDrawer(false); startNewPlanFlow(); });
+
+    // Dedicated plan template/text import input (strictly separate from #file-import backup restore!)
+    if ($("file-plan-import")) {
+      $("file-plan-import").addEventListener("change", function (e) {
+        var file = e.target.files && e.target.files[0];
+        if (!file) return;
+        handlePlanFileSelected(file);
+      });
+    }
 
     // Sidebar nav (pure UI mutation — does not bump learning updatedAt!)
     $("nav-list").addEventListener("click", function (e) {
       var btn = e.target.closest(".nav-item");
-      if (!btn) return;
+      if (!btn || btn.hidden) return;
       switchView(btn.getAttribute("data-view"));
     });
 
@@ -4784,6 +5259,7 @@
     var focusPillEl = $("sidebar-focus-pill");
     if (focusPillEl) {
       focusPillEl.addEventListener("click", function () {
+        if (!store) return;
         if (store.state.activeView !== "today") switchView("today");
         else setDrawer(false);
         jumpTo($("view-root").querySelector(".timer-card"));
@@ -4866,30 +5342,44 @@
     if (mobileNavEl) {
       mobileNavEl.addEventListener("click", function (e) {
         var button = e.target.closest("[data-mobile]");
-        if (!button || !phoneScreen.matches) return;
+        if (!button || button.hidden || !phoneScreen.matches) return;
         var tab = button.dataset.mobile;
         if (tab === "more") { setDrawer(true); return; }
+        if (!store) return;
         if (store.state.activeView !== tab) switchView(tab);
         else global.scrollTo(0, 0);
       });
     }
     phoneScreen.addEventListener("change", function () {
-      // Commit a focused edit before rebuilding its view, including an in-progress review.
       var active = document.activeElement;
-      if (active && active.matches("[data-daily-field], [data-exam-field], [data-v2-note], #dec-note, #team-member-name")) active.blur();
-      // Reuse the controls across the breakpoint without serializing any connection settings.
+      if (active && active.matches("[data-daily-field], [data-exam-field], [data-v2-note], #dec-note, #team-member-name, [data-g-daily], [data-g-ev-field]")) active.blur();
+      var capEpoch = appState.ctx ? appState.ctx.epoch : appState.epoch;
       var settings = $("view-root").querySelectorAll(".settings-panel input[id], #fs-preview-title, #fs-preview-md");
       applyAppearance(loadAppearance(), false);
       render();
-      settings.forEach(function (field) {
-        var next = $(field.id);
-        if (next && next.type === field.type) next.replaceWith(field);
-      });
+      if ((appState.ctx ? appState.ctx.epoch : appState.epoch) === capEpoch) {
+        settings.forEach(function (field) {
+          var next = $(field.id);
+          if (next && next.type === field.type) next.replaceWith(field);
+        });
+      }
     });
 
-    // Retry disk sync button inside sidebar status
+    // Retry disk/instance sync or resolve version conflict inside sidebar status
     $("storage-status").addEventListener("click", function (e) {
-      if (e.target && e.target.id === "btn-retry-disk") {
+      if (e.target && e.target.id === "btn-retry-disk" && store) {
+        if (!store.isLegacy) {
+          if (store.lastConflict) {
+            openInstanceConflictModal();
+            return;
+          }
+          store.retrySave().then(function (r) {
+            if (r && r.ok) showToast("已重新保存", { tone: "ok" });
+            else if (r && r.code === "CONFLICT") openInstanceConflictModal();
+            else showToast((r && r.message) || "保存失败，请先导出备份", { tone: "danger", persist: true });
+          });
+          return;
+        }
         store.retryDiskSync().then(function (ok) {
           showToast(ok ? "已重新保存到电脑" : "电脑保存失败，请检查本地服务并先导出备份", { tone: ok ? "ok" : "danger", persist: !ok });
         });
@@ -4902,24 +5392,10 @@
     $("btn-close-menu").addEventListener("click", function () { setDrawer(false); });
     $("sidebar-backdrop").addEventListener("click", function () { setDrawer(false); });
 
-    // Export / Import (with preview modal!) / Reset
+    // Export personal backup / Restore from backup / Reset current plan progress
     $("btn-export").addEventListener("click", function () {
-      var json = store.exportJson();
-      var filename = "winter2027_workbench_backup_" + S.todayIso() + ".json";
-      if (hasAndroidNative() && typeof global.WinterNative.saveExportFile === "function") {
-        global.WinterNative.saveExportFile(filename, json);
-        return;
-      }
-      var blob = new Blob([json], { type: "application/json;charset=utf-8" });
-      var url = URL.createObjectURL(blob);
-      var a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      showToast("已请求下载备份，请检查下载目录", { tone: "ok" });
+      if (!hasActivePlan() || !store) { showToast("当前没有可备份的计划", { tone: "warn" }); return; }
+      exportPersonalBackup(appState.ctx);
     });
 
     $("btn-import").addEventListener("click", function () {
@@ -4930,62 +5406,13 @@
     $("file-import").addEventListener("change", function (e) {
       var file = e.target.files && e.target.files[0];
       if (!file) return;
-      var reader = new FileReader();
-      reader.onload = function () {
-        try {
-          var prev = store.parseImportPreview(String(reader.result || ""));
-          var warnHtml = prev.hadForceOpen ? '<div class="banner banner-warn" style="margin-top:8px;padding:8px 10px;">旧备份曾直接开放预研，恢复后按模考结果重算。</div>' : '';
-          openModal(
-            "用这份备份替换本机进度吗？",
-            '<p style="margin:0 0 8px;">恢复会替换当前设备上的进度，不会自动合并。请先导出当前进度；系统会尝试保留一份恢复前副本（空间不足时可能失败）。</p>' +
-            '<ul class="phase-bullets">' +
-              '<li>计划版本：<strong>' + esc(prev.planVersion) + '</strong></li>' +
-              '<li>学习记录：<strong>' + prev.logsCount + ' 条</strong>（计入目标的时长 <strong>' + prev.committedLogged + ' 小时</strong>）</li>' +
-              '<li>错题记录：<strong>' + prev.mistakesCount + ' 条</strong> · 独立完成任务：<strong>' + prev.doneTasks + ' 项</strong></li>' +
-            '</ul>' + warnHtml,
-            [
-              { label: "取消", cls: "btn-secondary", defaultFocus: true },
-              { label: "用备份替换", cls: "btn-primary", onClick: function () {
-                store.applyImportedState(prev.normalizedState).then(function (diskOk) {
-                  if (store.syncMode === "disk" && diskOk) {
-                    showToast("已恢复并保存到电脑", { tone: "ok" });
-                  } else if (store.syncMode === "localStorage" && store.localSaveOk) {
-                    showToast(hasAndroidNative() ? "已恢复到此应用" : "已恢复到此浏览器", { tone: "ok" });
-                  } else {
-                    showToast("已载入，保存失败，请重试或导出备份", { tone: "danger", persist: true });
-                  }
-                });
-              }}
-            ]
-          );
-        } catch (err) {
-          var safeErr = (err && err.message && /文件格式|本工具|任务或模考/.test(err.message)) ? err.message : "文件格式不对，请选本工具导出的备份";
-          showToast(safeErr, { tone: "danger", persist: true });
-        }
-      };
-      reader.readAsText(file, "utf-8");
+      handleBackupFileSelected(file);
     });
 
     $("btn-reset").addEventListener("click", function () {
       setDeskMoreTools(false);
-      openModal(
-        "清空这台设备上的进度吗？",
-        "<p>将清空本机上的学习记录、任务状态、模考成绩和错题，不会删除飞书原记录。建议先导出备份。</p>",
-        [
-          { label: "取消", cls: "btn-secondary", defaultFocus: true },
-          { label: "清空本机进度", cls: "btn-danger", onClick: function () {
-            store.resetAll().then(function (diskOk) {
-              if (store.syncMode === "disk" && diskOk) {
-                showToast("本机进度已清空并保存到电脑", { tone: "info" });
-              } else if (store.syncMode === "localStorage" && store.localSaveOk) {
-                showToast("本机进度已清空", { tone: "info" });
-              } else {
-                showToast("已清空当前页面进度，但保存失败，请重试", { tone: "danger", persist: true });
-              }
-            });
-          }}
-        ]
-      );
+      if (!hasActivePlan() || !store) return;
+      openResetCurrentPlanModal();
     });
 
     var shutdownBtn = $("btn-shutdown-app");
@@ -5000,7 +5427,12 @@
               var errEl = $("modal-error");
               if (errEl) errEl.hidden = true;
               if (btn) { btn.disabled = true; btn.textContent = "正在保存…"; }
-              store._pushDiskNow().then(function (saved) {
+              var flushPromise = store
+                ? (store.isLegacy
+                    ? store.flushNow().then(function (ok) { return !!ok; })
+                    : store.flushNow().then(function (r) { return r === true || !!(r && r.ok); }))
+                : Promise.resolve(true);
+              flushPromise.then(function (saved) {
                 if (!saved) {
                   if (btn) { btn.disabled = false; btn.textContent = "重试保存并退出"; }
                   if (errEl) {
@@ -5034,7 +5466,7 @@
       if (e.target.getAttribute("data-modal-close") === "true") closeModal();
     });
 
-    // Keyboard shortcuts 1-6 + T/N/E/? (paused on inputs, modal open, or IME composition!)
+    // Keyboard shortcuts 1-6 + T/N/E/? (paused on inputs, modal open, overlay editing, or IME composition!)
     document.addEventListener("keydown", function (e) {
       if (e.isComposing || e.keyCode === 229) return;
       if (!$("modal-root").hidden) {
@@ -5054,9 +5486,23 @@
       var tag = (e.target && e.target.tagName || "").toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select") return;
       if (e.ctrlKey || e.altKey || e.metaKey) return;
+
+      // In onboarding / preview / picker overlay, block 1-6/T/N/E; Esc asks before leaving unsaved draft
+      if (appState.overlayMode) {
+        if (e.key === "Escape" && hasActivePlan()) {
+          tryLeaveOverlay(function () { appState.overlayMode = ""; render(); });
+        } else if (e.key === "?" || (e.key === "/" && e.shiftKey)) {
+          e.preventDefault();
+          openShortcutsModal();
+        }
+        return;
+      }
+
+      if (!hasActivePlan() || !store) return;
+      var visible = getVisibleViews();
       var map = { "1": "today", "2": "schedule", "3": "exams", "4": "v2", "5": "roadmap", "6": "feishu" };
       if (map[e.key]) {
-        switchView(map[e.key]);
+        if (visible.indexOf(map[e.key]) !== -1) switchView(map[e.key]);
         return;
       }
       if (e.key === "?" || (e.key === "/" && e.shiftKey)) {
@@ -5070,17 +5516,25 @@
         e.preventDefault();
         if (store.state.activeView !== "today") switchView("today");
         selectPhonePanel("quick");
-        var qNote = $("quick-note");
+        var qNote = $(isGenericMode() ? "g-quick-note" : "quick-note");
         if (qNote) { qNote.scrollIntoView({ block: "center" }); qNote.focus(); }
       } else if (e.key === "e" || e.key === "E") {
         e.preventDefault();
-        openFinishDayModal();
+        if (isGenericMode()) openGenericFinishDayModal();
+        else openFinishDayModal();
       }
     });
 
     // Main view click delegation
     var root = $("view-root");
     root.addEventListener("click", function (e) {
+      if (appState.overlayMode) {
+        if (handleOverlayClick(e)) return;
+      }
+      if (hasActivePlan() && (isGenericMode() || (isRouteBMode() && !isLegacyMode() && store.state.activeView === "feishu"))) {
+        if (handleGenericClick(e)) return;
+      }
+      if (!isRouteBMode()) return;
       var pane = e.target.closest("[data-pane]");
       if (pane) {
         selectPhonePanel(pane.dataset.pane);
@@ -5719,11 +6173,14 @@
       }
 
       if (e.target.id === "btn-fs-verify") {
+        if (!isLegacyMode()) return;
+        var vCapId = appState.ctx.id, vCapEp = appState.ctx.epoch;
         ui.feishuBusy = "verify";
         render();
         fetch("./api/feishu/verify", { method: "POST" })
           .then(function (r) { return r.json(); })
           .then(function (d) {
+            if (!isCurrentEpoch(vCapId, vCapEp)) return;
             ui.feishuBusy = "";
             if (d.config) ui.feishu.config = d.config;
             if (d.tables) ui.feishuVerifyTables = d.tables;
@@ -5736,6 +6193,7 @@
             render();
           })
           .catch(function () {
+            if (!isCurrentEpoch(vCapId, vCapEp)) return;
             ui.feishuBusy = "";
             ui.feishuLastLogTone = "danger";
             ui.feishuLastLog = "没能完成检查，请重试";
@@ -5745,11 +6203,14 @@
       }
 
       if (e.target.id === "btn-fs-base-pull") {
+        if (!isLegacyMode()) return;
+        var plCapId = appState.ctx.id, plCapEp = appState.ctx.epoch;
         ui.feishuBusy = "base_pull";
         render();
         fetch("./api/feishu/base/pull", { method: "POST" })
           .then(function (r) { return r.json(); })
           .then(function (d) {
+            if (!isCurrentEpoch(plCapId, plCapEp)) return;
             ui.feishuBusy = "";
             if (d.ok) {
               if (d.config) ui.feishu.config = d.config;
@@ -5769,6 +6230,7 @@
             render();
           })
           .catch(function () {
+            if (!isCurrentEpoch(plCapId, plCapEp)) return;
             ui.feishuBusy = "";
             ui.feishuLastLogTone = "danger";
             ui.feishuLastLog = "未能从飞书更新（连接失败，本机记录未变），请重试";
@@ -5778,9 +6240,11 @@
       }
 
       if (e.target.id === "btn-fs-base-push") {
+        if (!isLegacyMode()) return;
+        var psCapId = appState.ctx.id, psCapEp = appState.ctx.epoch;
         ui.feishuBusy = "base_push";
         render();
-        var curM = S.computeMetrics(store.state);
+        var curM = S.computeMetrics(store.state, DATA);
         var syncBody = buildBase6TablePushPayload(store.state, curM);
         fetch("./api/feishu/base/push", {
           method: "POST",
@@ -5789,6 +6253,7 @@
         })
           .then(function (r) { return r.json(); })
           .then(function (d) {
+            if (!isCurrentEpoch(psCapId, psCapEp)) return;
             ui.feishuBusy = "";
             if (d.ok) {
               if (d.config) ui.feishu.config = d.config;
@@ -5826,6 +6291,7 @@
             render();
           })
           .catch(function () {
+            if (!isCurrentEpoch(psCapId, psCapEp)) return;
             ui.feishuBusy = "";
             ui.feishuLastLogTone = "danger";
             ui.feishuLastLog = "上传中断（连接异常），请先从飞书更新核对再重试";
@@ -5937,6 +6403,13 @@
     root.addEventListener("input", function (e) {
       var el = e.target;
       if (!el) return;
+      if (appState.overlayMode) {
+        if (handleOverlayInput(e)) return;
+      }
+      if (hasActivePlan() && (isGenericMode() || (isRouteBMode() && !isLegacyMode() && store.state.activeView === "feishu"))) {
+        if (handleGenericInput(e)) return;
+      }
+      if (!isRouteBMode()) return;
       if (el.id === "fs-preview-title" || el.id === "fs-preview-md") {
         var effD = S.computeMetrics(store.state).effDate;
         var rKey = effD + ":" + ui.feishuReportKind;
@@ -5963,6 +6436,14 @@
     // Change events
     root.addEventListener("change", function (e) {
       var el = e.target;
+      if (!el) return;
+      if (appState.overlayMode) {
+        if (handleOverlayChange(e)) return;
+      }
+      if (hasActivePlan() && (isGenericMode() || (isRouteBMode() && !isLegacyMode() && store.state.activeView === "feishu"))) {
+        if (handleGenericChange(e)) return;
+      }
+      if (!isRouteBMode()) return;
 
       if (el.id === "input-eff-date") {
         store.uiMutate(function (st) { st.selectedDate = el.value; });
@@ -6076,6 +6557,7 @@
       if (el.id === "dec-note") { commitField(function (st) { st.summerDecision.note = el.value; }); return; }
 
       if (el.id === "team-member-name") {
+        if (!isLegacyMode()) return;
         var nextName = (el.value || "").trim().slice(0, 32);
         store.state.teamProfile.memberName = nextName;
         store._saveLocal();
@@ -6095,6 +6577,7 @@
       if (el.id === "team-summary") { ui.teamDraftSummary = el.value; ui.teamUserEdited.summary = true; return; }
       if (el.id === "team-blocker") { ui.teamDraftBlocker = el.value; ui.teamUserEdited.blocker = true; return; }
       if (el.id === "team-channel") {
+        if (!isLegacyMode()) return;
         if (ui.feishu.config && ui.feishu.config.team) ui.feishu.config.team.pushChannel = el.value;
         if (ui.feishu.available) {
           fetch("./api/feishu/config", {
@@ -6113,6 +6596,7 @@
       if (el.id === "chk-team-table") { ui.teamSyncToTable = !!el.checked; render(); return; }
 
       if (el.id === "fs-channel") {
+        if (!isLegacyMode()) return;
         ui.feishu.config.defaultPushChannel = el.value;
         if (ui.feishu.available) {
           fetch("./api/feishu/config", {
@@ -6127,23 +6611,3077 @@
     });
   }
 
-  /* ---------- Boot ---------- */
+  /* =========================================================================
+   * MULTI-PLAN CONTEXT LIFECYCLE, SAFE SWITCHING, BACKUPS & BOOT (P0 + P2)
+   * ========================================================================= */
 
-  document.addEventListener("DOMContentLoaded", function () {
-    var selfCheck = S.runSelfCheck();
-    if (!selfCheck.ok) {
-      console.error("[Workbench SelfCheck FAILED]", selfCheck.errors);
+  function triggerDownloadFile(filename, contentStr, mimeType) {
+    if (hasAndroidNative() && typeof global.WinterNative.saveExportFile === "function") {
+      global.WinterNative.saveExportFile(filename, contentStr);
+      return;
     }
-    global.__WORKBENCH__ = { store: store, selfCheck: selfCheck };
+    var blob = new Blob([contentStr], { type: mimeType || "application/json;charset=utf-8" });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
 
-    // Support direct ?view=feishu deep link (used by desktop tray menu)
-    try {
-      var vm = (global.location && global.location.search || "").match(/[?&]view=(today|schedule|exams|v2|roadmap|feishu)/);
-      if (vm && vm[1]) { store.state.activeView = vm[1]; }
-    } catch (e) {}
+  function isOperationBusy() {
+    return !!(appState.switching || ui.feishuBusy || ui.gShareBusy || (appState.draft && appState.draft.stage === "saving"));
+  }
 
-    store.subscribe(render);
-    store.subscribeStatus(renderStorageStatus);
+  function tryLeaveOverlay(onAllowed) {
+    if (appState.draft && appState.draft.dirty && (appState.overlayMode === "onboarding" || appState.overlayMode === "preview")) {
+      openModal(
+        "放弃未保存的计划草稿吗？",
+        "<p>当前输入或修改尚未创建/保存，离开后会丢弃草稿内容。</p>",
+        [
+          { label: "继续编辑", cls: "btn-secondary", defaultFocus: true },
+          { label: "放弃草稿", cls: "btn-danger", onClick: function () { appState.draft = null; onAllowed(); } }
+        ]
+      );
+      return false;
+    }
+    appState.draft = null;
+    onAllowed();
+    return true;
+  }
+
+  function teardownCurrentContext() {
+    var prev = appState.ctx;
+    if (!prev) return;
+    if (ui.timerInterval) { clearInterval(ui.timerInterval); ui.timerInterval = null; }
+    (prev.unsubs || []).forEach(function (fn) { try { fn(); } catch (e) {} });
+    if (prev.store && typeof prev.store.dispose === "function") prev.store.dispose();
+    clearDeskNotice();
+    if ($("modal-root") && !$("modal-root").hidden) closeModal();
+    appState.ctx = null;
+    store = null;
+    global.WORKBENCH_DATA = null;
+  }
+
+  function activateContext(nextStore, compiledPlan, id, urlViewIntent) {
+    teardownCurrentContext();
+    appState.epoch++;
+    ui = createFreshUiState();
+    store = nextStore;
+    if (compiledPlan.capabilities.isRouteB) {
+      DATA = compiledPlan.definition;
+      global.WORKBENCH_DATA = compiledPlan.definition;
+    } else {
+      global.WORKBENCH_DATA = null;
+    }
+
+    var unsubs = [];
+    unsubs.push(store.subscribe(render));
+    unsubs.push(store.subscribeStatus(renderStorageStatus));
+
+    var ctx = {
+      id: id,
+      epoch: appState.epoch,
+      mode: compiledPlan.mode,
+      plan: compiledPlan,
+      store: store,
+      repo: appState.repo,
+      permissions: compiledPlan.capabilities,
+      unsubs: unsubs
+    };
+    appState.ctx = ctx;
+    appState.overlayMode = "";
+
+    if (urlViewIntent && compiledPlan.visibleViews.indexOf(urlViewIntent) !== -1) {
+      store.state.activeView = urlViewIntent;
+    } else if (compiledPlan.visibleViews.indexOf(store.state.activeView) === -1) {
+      store.state.activeView = "today";
+    }
+
+    var ptrOk = S.setActivePointer(id);
+    if (!ptrOk) {
+      showToast("已经保存，下次请从「我的计划」打开", { tone: "warn" });
+    }
+
+    global.__WORKBENCH__ = {
+      ctx: ctx,
+      store: store,
+      selfCheck: compiledPlan.capabilities.isRouteB ? S.runSelfCheck(compiledPlan.definition) : { ok: true, checks: 0, errors: [] }
+    };
+
+    ensureTimerTicker();
+    render();
+
+    // Only confirmed legacy context probes local topics & full Feishu status
+    if (ctx.id === "legacy" && compiledPlan.capabilities.isLegacy) {
+      loadTopics();
+      refreshFeishuStatus();
+    } else {
+      // Non-legacy only reads device-level group channel readiness (never writes config or auto-ticks tables)
+      refreshFeishuStatus();
+    }
+    return ctx;
+  }
+
+  function loadAndActivateTarget(targetId, urlViewIntent) {
+    if (targetId === "legacy") {
+      var leg = appState.probe && appState.probe.legacy;
+      if (!leg || leg.status !== "present") {
+        return Promise.reject(new Error("原版存档当前不可直接打开"));
+      }
+      var reg = P.getRegisteredPlans();
+      var tplKey = (leg.originInfo && leg.originInfo.templateKey) || "route-b-140h";
+      var rawDef = reg[tplKey] || P.getBuiltinRouteB();
+      var compiled = P.compileRouteB(rawDef, { isLegacy: true, diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable) });
+      var localUi = (leg.effectiveSource === "disk" && leg.localRawObj) ? leg.localRawObj : null;
+      var legacyStore = new S.LegacyStore({
+        definition: rawDef,
+        initialState: leg.effectiveRawObj,
+        diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable),
+        diskRevision: leg.diskRevision || "",
+        localUiState: localUi
+      });
+      activateContext(legacyStore, compiled, "legacy", urlViewIntent);
+      return Promise.resolve(appState.ctx);
+    }
+
+    if (!appState.repo || appState.repo.readOnlyUnavailable) {
+      return Promise.reject(new Error("当前环境无法读取计划库"));
+    }
+    return appState.repo.read(targetId).then(function (inst) {
+      var val = P.validatePlan(inst.plan);
+      if (!val.ok || !val.plan) {
+        throw new Error("计划定义校验失败，已拒绝加载");
+      }
+      var compiled = P.compilePlan(val.plan, { isLegacy: false, diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable) });
+      var progress = inst.progress;
+      var orphans = [];
+      if (compiled.mode === "builtin") {
+        progress = S.normalizeRouteB(inst.progress, compiled.definition);
+      } else {
+        var r = S.readGenericProgress(inst.progress, compiled);
+        if (!r.ok) throw new Error(r.error || "进度结构无效");
+        progress = r.progress;
+        orphans = r.orphans;
+      }
+      inst.progress = progress;
+      var instStore = new S.InstanceStore({ instance: inst, compiled: compiled, repo: appState.repo, orphans: orphans });
+      activateContext(instStore, compiled, inst.id, urlViewIntent);
+      return appState.ctx;
+    });
+  }
+
+  // Spec 3.4 Switch Transaction: freeze -> pause timer prompt -> flush old store -> pre-read & activate new -> pointer
+  function requestSwitch(targetId, urlViewIntent) {
+    if (isOperationBusy()) {
+      showToast("当前操作完成后再切换", { tone: "warn" });
+      return Promise.resolve(false);
+    }
+    if (appState.ctx && appState.ctx.id === targetId && !appState.overlayMode) {
+      return Promise.resolve(true);
+    }
+
+    function executeSwitch() {
+      appState.switching = true;
+      var activeEl = document.activeElement;
+      if (activeEl && activeEl.matches("input, textarea, select")) { try { activeEl.blur(); } catch (e) {} }
+
+      var flushPrev = store
+        ? (store.isLegacy
+            ? store.flushNow().then(function (ok) { return { ok: !!ok, message: store.saveError || "保存原计划失败" }; })
+            : store.flushNow().then(function (r) { return (r === true || (r && r.ok)) ? { ok: true } : { ok: false, message: (r && r.message) || "保存原计划失败" }; }))
+        : Promise.resolve({ ok: true });
+
+      return flushPrev.then(function (res) {
+        if (!res.ok) {
+          appState.switching = false;
+          showToast("切换已中止：" + (res.message || "原计划尚未保存成功，请重试或先导出备份"), { tone: "danger", persist: true });
+          return false;
+        }
+        return loadAndActivateTarget(targetId, urlViewIntent)
+          .then(function () {
+            appState.switching = false;
+            refreshPlanListMeta();
+            return true;
+          })
+          .catch(function (err) {
+            appState.switching = false;
+            showToast("无法打开目标计划：" + ((err && err.message) || "读取失败"), { tone: "danger", persist: true });
+            return false;
+          });
+      });
+    }
+
+    // Running timer guard (Spec 3.4 #2)
+    if (store && store.state && store.state.timer && store.state.timer.running) {
+      openModal(
+        "当前计划正在计时",
+        "<p>切换前请选择如何处理当前正在进行的计时（已计 <strong>" + esc(formatHms(getTimerElapsedSeconds(store.state.timer))) + "</strong>）：</p>",
+        [
+          { label: "取消", cls: "btn-secondary", defaultFocus: true },
+          { label: "先去保存这段时间", cls: "btn-secondary", onClick: function () {
+            appState.overlayMode = "";
+            switchView("today");
+            jumpTo($("view-root").querySelector(".timer-card"));
+          }},
+          { label: "暂停并保留计时后切换", cls: "btn-primary", onClick: function () {
+            store.mutate(function (st) {
+              st.timer.accumulatedSec = getTimerElapsedSeconds(st.timer);
+              st.timer.running = false;
+              st.timer.startedAt = null;
+            });
+            executeSwitch();
+          }}
+        ]
+      );
+      return Promise.resolve(false);
+    }
+
+    return executeSwitch();
+  }
+
+  function refreshPlanListMeta() {
+    if (!appState.repo || appState.repo.readOnlyUnavailable) return Promise.resolve([]);
+    return appState.repo.list().then(function (items) {
+      appState.planItems = items || [];
+      return appState.planItems;
+    }).catch(function () { return appState.planItems; });
+  }
+
+  function exportPersonalBackup(ctx) {
+    if (!ctx || !ctx.store) return;
+    if (ctx.id === "legacy") {
+      var json = ctx.store.exportJson();
+      var fn = "winter2027_workbench_backup_" + S.todayIso() + ".json";
+      triggerDownloadFile(fn, json);
+      showToast("已请求下载个人备份（包含学习记录，请勿发给队友）", { tone: "ok" });
+      return;
+    }
+    var json2 = ctx.store.exportBackupJson();
+    var fn2 = "study-" + S.todayIso().replace(/-/g, "") + ".study-backup.json";
+    triggerDownloadFile(fn2, json2);
+    showToast("已请求下载个人备份（包含学习记录，请勿发给队友）", { tone: "ok" });
+  }
+
+  function exportPlanTemplateFlow(planObjOrCompiled) {
+    var tpl = P.exportTemplate(planObjOrCompiled);
+    var scan = P.scanTemplatePrivacy(tpl);
+    var fn = "study-plan-" + S.todayIso().replace(/-/g, "") + ".plan.json";
+    var isBuiltinRef = tpl.mode === "builtin";
+
+    var previewHtml = isBuiltinRef
+      ? '<p style="margin:0 0 8px;">将导出内置示范引用（版本 <strong>' + esc(tpl.revision) + '</strong>），不含你的学习进度、计时、错题、飞书绑定或任何个人记录。接收方需要同版本工作台打开。</p>'
+      : ('<p style="margin:0 0 8px;"><strong>会分享任务名称和日期，请检查里面有没有个人信息。</strong>纯模板绝不含学习时长、完成状态、小结、成绩、错题或连接设置。</p>' +
+         (scan.ok
+           ? '<div class="banner banner-ok" style="padding:8px 10px;margin-bottom:8px;">已通过敏感路径与飞书内部链接检查。</div>'
+           : '<div class="banner banner-danger" style="padding:8px 10px;margin-bottom:8px;"><strong>发现疑似敏感内容，已阻止导出：</strong><ul class="phase-bullets" style="margin:6px 0 0;">' +
+               scan.findings.map(function (f) { return '<li>' + esc(f.label) + '：命中' + esc(f.reason) + '（' + esc(f.value.slice(0, 60)) + '）</li>'; }).join("") +
+             '</ul></div>') +
+         '<details class="details-box" open><summary><span>将分享的全部文本（共 ' + scan.previewTexts.length + ' 项）</span></summary>' +
+           '<div style="max-height:200px;overflow:auto;font-size:12.5px;display:flex;flex-direction:column;gap:4px;">' +
+             scan.previewTexts.slice(0, 80).map(function (pt) {
+               return '<div><span class="muted">' + esc(pt.label) + '：</span>' + esc(pt.value) + '</div>';
+             }).join("") +
+             (scan.previewTexts.length > 80 ? '<div class="muted">…还有 ' + (scan.previewTexts.length - 80) + ' 项</div>' : '') +
+           '</div>' +
+         '</details>');
+
+    var buttons = [{ label: "取消", cls: "btn-secondary", defaultFocus: true }];
+    if (scan.ok) {
+      buttons.push({
+        label: "确认导出纯模板",
+        cls: "btn-primary",
+        onClick: function () {
+          triggerDownloadFile(fn, JSON.stringify(tpl, null, 2));
+          showToast("已请求下载纯计划模板（不含个人进度）", { tone: "ok" });
+        }
+      });
+    }
+    openModal("导出纯计划模板", previewHtml, buttons);
+  }
+
+  function handleBackupFileSelected(file) {
+    var capEpoch = appState.ctx ? appState.ctx.epoch : appState.epoch;
+    var reader = new FileReader();
+    reader.onload = function () {
+      if ((appState.ctx ? appState.ctx.epoch : appState.epoch) !== capEpoch) return;
+      var raw = String(reader.result || "");
+      var cls = S.classifyBackupFile(raw);
+      if (!cls.ok) {
+        if (cls.kind === "template") {
+          openModal(
+            "这是计划模板，不是个人备份",
+            "<p>纯计划模板只包含任务与日期安排，不包含学习进度。请通过「新建计划」导入使用。</p>",
+            [
+              { label: "取消", cls: "btn-secondary" },
+              { label: "用新建计划打开", cls: "btn-primary", onClick: function () { openDraftFromText(raw, "file"); } }
+            ]
+          );
+          return;
+        }
+        showToast(cls.error || "文件格式不对，请选本工具导出的备份", { tone: "danger", persist: true });
+        return;
+      }
+
+      if (cls.kind === "study-backup") {
+        // Spec 3.5: Restoring a generic/new backup ALWAYS creates a brand-new instance ID and clears push auth
+        openModal(
+          "从个人备份新建一份恢复副本吗？",
+          '<p style="margin:0 0 8px;">恢复会以<strong>全新计划实例</strong>载入你的学习记录（不覆盖现有计划，且自动清除旧推送授权）。</p>' +
+          '<ul class="phase-bullets">' +
+            '<li>计划名称：<strong>' + esc(cls.summary.title) + '</strong></li>' +
+            '<li>学习记录：<strong>' + cls.summary.logsCount + ' 条</strong>' + (typeof cls.summary.creditedMinutes === "number" ? ('（累计 ' + esc(P.formatMinutesZh(cls.summary.creditedMinutes)) + '）') : '') + '</li>' +
+            '<li>完成任务：<strong>' + cls.summary.doneTasks + ' / ' + cls.summary.totalTasks + ' 项</strong></li>' +
+          '</ul>',
+          [
+            { label: "取消", cls: "btn-secondary", defaultFocus: true },
+            { label: "创建恢复副本", cls: "btn-primary", keepOpen: true, onClick: function (btn) {
+              if (!appState.repo || appState.repo.readOnlyUnavailable) {
+                $("modal-error").textContent = "当前环境无法持久化保存，请升级本地服务或检查浏览器权限。";
+                $("modal-error").hidden = false;
+                return;
+              }
+              btn.disabled = true;
+              btn.textContent = "正在恢复…";
+              var existingSet = Object.create(null);
+              (appState.planItems || []).forEach(function (x) { existingSet[x.id] = true; });
+              var built = S.buildNewInstance(cls.plan, existingSet, cls.progress);
+              appState.repo.create(built.instance).then(function () {
+                closeModal();
+                refreshPlanListMeta().then(function () {
+                  requestSwitch(built.instance.id);
+                  showToast("已恢复为新的计划副本", { tone: "ok" });
+                });
+              }).catch(function (err) {
+                btn.disabled = false;
+                btn.textContent = "重试创建";
+                $("modal-error").textContent = (err && err.message) || "保存恢复副本失败";
+                $("modal-error").hidden = false;
+              });
+            }}
+          ]
+        );
+        return;
+      }
+
+      // Legacy v2 backup: ONLY allowed to replace legacy archive (never overwrites a generic plan!)
+      var warnHtml = cls.hadForceOpen ? '<div class="banner banner-warn" style="margin-top:8px;padding:8px 10px;">旧备份曾直接开放预研，恢复后按模考结果重算。</div>' : '';
+      var isLegacyActive = isLegacyMode();
+      var titleTxt = isLegacyActive ? "用这份备份替换原版寒假计划进度吗？" : "恢复为原版寒假计划档案吗？";
+      var descTxt = isLegacyActive
+        ? "恢复会替换当前原版存档上的进度，不会影响其他通用计划。系统会先保留恢复前副本。"
+        : "这是一份原版 2027 寒假路线 B 备份，不会覆盖你当前的通用计划。确认后将恢复到独立的原版存档并切换过去。";
+      openModal(
+        titleTxt,
+        '<p style="margin:0 0 8px;">' + esc(descTxt) + '</p>' +
+        '<ul class="phase-bullets">' +
+          '<li>计划版本：<strong>' + esc(cls.planVersion) + '</strong></li>' +
+          '<li>学习记录：<strong>' + cls.summary.logsCount + ' 条</strong>（计入目标 <strong>' + cls.summary.committedLogged + ' 小时</strong>）</li>' +
+          '<li>错题记录：<strong>' + cls.summary.mistakesCount + ' 条</strong> · 独立完成任务：<strong>' + cls.summary.doneTasks + ' 项</strong></li>' +
+        '</ul>' + warnHtml,
+        [
+          { label: "取消", cls: "btn-secondary", defaultFocus: true },
+          { label: isLegacyActive ? "用备份替换" : "恢复为原版档案", cls: "btn-primary", onClick: function () {
+            if (isLegacyActive && store) {
+              store.applyImportedState(cls.normalizedState).then(function (diskOk) {
+                if (store.syncMode === "disk" && diskOk) showToast("已恢复并保存到电脑", { tone: "ok" });
+                else if (store.syncMode === "localStorage" && store.localSaveOk) showToast("已恢复到此设备", { tone: "ok" });
+                else showToast("已载入，保存失败，请重试或导出备份", { tone: "danger", persist: true });
+              });
+              return;
+            }
+            var rawDef = P.getBuiltinRouteB();
+            var compiled = P.compileRouteB(rawDef, { isLegacy: true, diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable) });
+            var legStore = new S.LegacyStore({
+              definition: rawDef,
+              initialState: cls.normalizedState,
+              diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable),
+              diskRevision: (appState.probe && appState.probe.legacy.diskRevision) || ""
+            });
+            legStore.applyImportedState(cls.normalizedState).then(function () {
+              if (appState.probe) {
+                appState.probe.legacy.status = "present";
+                appState.probe.legacy.effectiveRawObj = legStore.state;
+              }
+              activateContext(legStore, compiled, "legacy");
+              showToast("已恢复原版寒假档案", { tone: "ok" });
+            });
+          }}
+        ]
+      );
+    };
+    reader.readAsText(file, "utf-8");
+  }
+
+  function openResetCurrentPlanModal() {
+    var ctx = appState.ctx;
+    if (!ctx || !ctx.store) return;
+    var planTitle = ctx.plan.title;
+    var logsCount = (ctx.store.state.timeLogs || []).length;
+    openModal(
+      "清空「" + planTitle + "」的学习进度吗？",
+      '<p>将清空「<strong>' + esc(planTitle) + '</strong>」的 ' + logsCount + ' 条学习记录、任务状态和笔记，<strong>不会影响其他计划、三套画卷、设备设置或飞书原记录</strong>。清空前会自动保留一份可恢复副本（备份失败将中止清空）。</p>',
+      [
+        { label: "取消", cls: "btn-secondary", defaultFocus: true },
+        { label: "清空进度", cls: "btn-danger", onClick: function () {
+          if (ctx.id === "legacy") {
+            ctx.store.resetAll().then(function (diskOk) {
+              if (ctx.store.syncMode === "disk" && diskOk) showToast("本机进度已清空并保存到电脑（后续从飞书拉取可能带回云端记录）", { tone: "info" });
+              else if (ctx.store.syncMode === "localStorage" && ctx.store.localSaveOk) showToast("本机进度已清空", { tone: "info" });
+              else showToast("已清空当前页面进度，但保存失败，请重试", { tone: "danger", persist: true });
+            });
+          } else {
+            ctx.store.resetProgress().then(function (res) {
+              if (res && res.ok) {
+                refreshPlanListMeta();
+                showToast("已清空「" + planTitle + "」的进度，并保留了重置前副本", { tone: "info" });
+              } else {
+                showToast((res && res.message) || "清空前备份失败，原进度保持不变", { tone: "danger", persist: true });
+              }
+            });
+          }
+        }}
+      ]
+    );
+  }
+
+  function openInstanceConflictModal() {
+    var ctx = appState.ctx;
+    if (!ctx || !ctx.store || ctx.store.isLegacy) return;
+    openModal(
+      "另一个窗口已保存更新",
+      "<p>这份计划在另一个窗口已有更新版本，为防止静默覆盖，请选择处理方式：</p>",
+      [
+        { label: "重新载入最新版本", cls: "btn-secondary", onClick: function () {
+          loadAndActivateTarget(ctx.id).then(function () { showToast("已载入最新版本", { tone: "ok" }); });
+        }},
+        { label: "保留我的内容为新副本", cls: "btn-primary", onClick: function () {
+          var existingSet = Object.create(null);
+          (appState.planItems || []).forEach(function (x) { existingSet[x.id] = true; });
+          var copyPlan = JSON.parse(JSON.stringify(ctx.store.instance.plan));
+          if (copyPlan.mode === "generic") copyPlan.title = (copyPlan.title + "（副本）").slice(0, 60);
+          var built = S.buildNewInstance(copyPlan, existingSet, JSON.parse(JSON.stringify(ctx.store.state)));
+          appState.repo.create(built.instance).then(function () {
+            refreshPlanListMeta().then(function () {
+              loadAndActivateTarget(built.instance.id);
+              showToast("已另存为独立新副本，未覆盖其他窗口", { tone: "ok" });
+            });
+          }).catch(function (err) {
+            showToast((err && err.message) || "另存副本失败，请先导出个人备份", { tone: "danger", persist: true });
+          });
+        }}
+      ]
+    );
+  }
+
+  function renderLegacyRecoveryView() {
+    var leg = appState.probe && appState.probe.legacy;
+    if (!leg) return '<div class="card"><div class="empty-state">无异常状态</div></div>';
+    if (leg.status === "conflict") {
+      var dkM = S.computeMetrics(S.normalizeRouteB(leg.diskRawObj), P.getBuiltinRouteB());
+      var lsM = S.computeMetrics(S.normalizeRouteB(leg.localRawObj), P.getBuiltinRouteB());
+      return (
+        '<div class="plan-start">' +
+          '<section class="card">' +
+            '<h1 class="view-title" style="margin:0 0 8px;">发现两份不同的原版寒假存档</h1>' +
+            '<p class="muted" style="margin:0 0 12px;">电脑磁盘文件与浏览器本地副本包含不同的学习记录。系统未做任何自动覆盖，请分别核对后选择以哪一份为基准（覆盖前会自动保存双方原文快照）。</p>' +
+            '<div class="grid-2" style="gap:12px;margin-bottom:12px;">' +
+              '<div class="settings-box">' +
+                '<div class="settings-box-title">电脑磁盘存档（data/state.json）</div>' +
+                '<div class="muted" style="font-size:12.5px;">记录 ' + (leg.diskRawObj.timeLogs || []).length + ' 条 · 计入 ' + dkM.committedLogged + ' h · 完成 ' + dkM.doneTasks + ' 项<br>更新时间：' + esc(formatShortTime(leg.diskRawObj.updatedAt)) + '</div>' +
+                '<div class="field-row" style="margin-top:8px;">' +
+                  '<button type="button" class="btn btn-primary btn-sm" data-legacy-pick="disk">以电脑存档为基准</button>' +
+                  '<button type="button" class="btn btn-secondary btn-sm" data-legacy-dl="disk">下载原文</button>' +
+                '</div>' +
+              '</div>' +
+              '<div class="settings-box">' +
+                '<div class="settings-box-title">浏览器本地副本</div>' +
+                '<div class="muted" style="font-size:12.5px;">记录 ' + (leg.localRawObj.timeLogs || []).length + ' 条 · 计入 ' + lsM.committedLogged + ' h · 完成 ' + lsM.doneTasks + ' 项<br>更新时间：' + esc(formatShortTime(leg.localRawObj.updatedAt)) + '</div>' +
+                '<div class="field-row" style="margin-top:8px;">' +
+                  '<button type="button" class="btn btn-primary btn-sm" data-legacy-pick="local">以浏览器副本为基准</button>' +
+                  '<button type="button" class="btn btn-secondary btn-sm" data-legacy-dl="local">下载原文</button>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+            '<button type="button" class="btn btn-ghost btn-sm" data-ov-action="start_new">先去新建或管理其他计划（不改原存档）</button>' +
+          '</section>' +
+        '</div>'
+      );
+    }
+    return (
+      '<div class="plan-start">' +
+        '<section class="card">' +
+          '<h1 class="view-title" style="margin:0 0 8px;">原版存档读取异常（已进入只读保护）</h1>' +
+          '<p class="muted" style="margin:0 0 12px;">' + esc(leg.error || "旧存档 JSON 解析失败") + '。系统不会用空白进度替换原文件，你可以下载可读原文或先新建独立计划。</p>' +
+          '<div class="field-row">' +
+            '<button type="button" class="btn btn-primary btn-sm" data-legacy-retry="true">重新检测</button>' +
+            (leg.diskRawText ? '<button type="button" class="btn btn-secondary btn-sm" data-legacy-dl="disk">下载电脑原文</button>' : '') +
+            (leg.localRawText ? '<button type="button" class="btn btn-secondary btn-sm" data-legacy-dl="local">下载浏览器原文</button>' : '') +
+            '<button type="button" class="btn btn-ghost btn-sm" data-ov-action="start_new">新建独立通用计划</button>' +
+          '</div>' +
+        '</section>' +
+      '</div>'
+    );
+  }
+
+  function renderLegacyOriginView() {
+    var leg = appState.probe && appState.probe.legacy;
+    var info = leg && leg.originInfo;
+    if (!info) return '<div class="card"><div class="empty-state">无待确认项</div></div>';
+    var isAmbiguous = info.status === "ambiguous";
+    return (
+      '<div class="plan-start">' +
+        '<section class="card">' +
+          '<h1 class="view-title" style="margin:0 0 8px;">请确认旧存档对应的计划定义</h1>' +
+          '<p class="muted" style="margin:0 0 12px;">' + (isAmbiguous
+            ? '检测到本机同时加载了内置寒假示范（route-b-140h）和旧自定义脚本（custom.js），且两者任务编号重合。为防误解析，请指定这份进度原本属于哪一套：'
+            : '这份旧存档包含当前内置模板之外的任务/考试编号（未知项 ' + info.builtinScore.unknown + ' 项）。系统已保持原文只读，避免规范化丢数据。') + '</p>' +
+          '<div class="field-row">' +
+            (isAmbiguous
+              ? '<button type="button" class="btn btn-primary btn-sm" data-legacy-origin="route-b-140h">属于内置寒假示范</button>' +
+                '<button type="button" class="btn btn-secondary btn-sm" data-legacy-origin="custom">属于旧自定义计划（custom.js）</button>'
+              : '<button type="button" class="btn btn-primary btn-sm" data-legacy-dl="effective">下载原始存档</button>' +
+                '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="start_new">新建独立通用计划</button>') +
+          '</div>' +
+        '</section>' +
+      '</div>'
+    );
+  }
+
+  /* =========================================================================
+   * GENERIC PLANV1 VIEWS, ACCOUNTING, TIMER & ISOLATED SHARE MODULE (P0-P2)
+   * ========================================================================= */
+
+  function renderGenericSidebar(ctx, gm) {
+    var plan = ctx.plan;
+    var summaryTxt = "共 " + plan.days + " 天 · " + (gm.totals.targetMinutes !== null
+      ? ("目标 " + P.formatMinutesZh(gm.totals.targetMinutes))
+      : ("已记 " + P.formatMinutesZh(gm.totals.creditedMinutes)));
+    syncNavigation(ctx, summaryTxt);
+
+    // Countdown box: next uncompleted event >= effDate, else period/plan countdown
+    var cEl = $("sidebar-countdown");
+    if (cEl) {
+      var row1Label = "", row1Val = "";
+      if (gm.nextEvent) {
+        var dEv = P.diffIsoDays(gm.date, gm.nextEvent.date);
+        row1Label = (gm.nextEvent.type === "exam" ? "距 " : "节点 · ") + gm.nextEvent.title.slice(0, 10);
+        row1Val = dEv === 0 ? "就是今天" : ("还有 " + dEv + " 天");
+      } else if (gm.phaseStatus === "before") {
+        row1Label = "距计划开始";
+        row1Val = "还有 " + (1 - gm.dayNumber) + " 天";
+      } else if (gm.phaseStatus === "after") {
+        row1Label = "计划状态";
+        row1Val = "已结束";
+      } else {
+        var leftD = P.diffIsoDays(gm.date, plan.end);
+        row1Label = "距计划结束";
+        row1Val = leftD === 0 ? "最后一天" : ("还剩 " + leftD + " 天");
+      }
+      var dayLabel = gm.inPlan
+        ? ("第 " + gm.dayNumber + " 天，共 " + plan.days + " 天")
+        : (gm.phaseStatus === "before" ? "尚未开始" : "计划已结束");
+      var stageLabel = gm.period ? gm.period.name : (gm.phaseStatus === "before" ? "预览首段" : "已结束");
+      cEl.innerHTML =
+        '<div class="countdown-row"><span class="countdown-label">' + esc(row1Label) + '</span><span class="countdown-val accent">' + esc(row1Val) + '</span></div>' +
+        '<div class="countdown-row"><span class="countdown-label">' + esc(dayLabel) + '</span><span class="countdown-val">' + esc(stageLabel) + '</span></div>';
+    }
+
+    // Sidebar focus pill
+    var focusPill = $("sidebar-focus-pill");
+    if (focusPill) {
+      var tm = ctx.store.state.timer;
+      var tObj = tm && tm.taskId ? plan.tasksById[tm.taskId] : null;
+      var trObj = tm && tm.trackId ? plan.tracksById[tm.trackId] : plan.tracks[0];
+      if (tm && (tm.running || tm.accumulatedSec > 0 || tm.taskId || ui.deskTimerFinished)) {
+        focusPill.hidden = false;
+        focusPill.className = "sidebar-focus-pill" + (tm.running ? " is-running" : (ui.deskTimerFinished ? " is-finished" : ""));
+        var pillTask = tObj ? tObj.title : ((trObj ? trObj.name : "专注") + " · " + (tm.mode === "countdown" ? Math.round(tm.targetSeconds / 60) + " 分钟" : "自由计时"));
+        var pillState = ui.deskTimerFinished ? "计时结束 · 去保存" : ((tm.running ? "计时中 " : "已暂停 ") + formatHms(getTimerCurrentSeconds(tm)));
+        focusPill.innerHTML = '<span class="focus-dot" aria-hidden="true"></span><span class="focus-pill-title">' + esc(pillTask) + '</span><span id="sidebar-focus-time" class="focus-pill-time mono">' + esc(pillState) + '</span>';
+      } else {
+        focusPill.hidden = true;
+      }
+    }
+
+    // Nav metas
+    if ($("nav-meta-today")) $("nav-meta-today").textContent = gm.inPlan ? ("第 " + gm.dayNumber + " 天") : (gm.phaseStatus === "before" ? "未开始" : "已结束");
+    if ($("nav-meta-schedule")) {
+      $("nav-meta-schedule").textContent = gm.totals.targetMinutes !== null
+        ? (P.formatMinutesCompact(gm.totals.creditedMinutes) + "/" + P.formatMinutesCompact(gm.totals.targetMinutes))
+        : (gm.tasks.total > 0 ? (gm.tasks.done + "/" + gm.tasks.total + " 项") : P.formatMinutesCompact(gm.totals.creditedMinutes));
+    }
+    if ($("nav-meta-exams")) {
+      $("nav-meta-exams").textContent = plan.events.length > 0
+        ? (gm.events.done + "/" + gm.events.total)
+        : (ctx.store.state.mistakes.length + " 错题");
+    }
+    if ($("nav-meta-feishu")) {
+      $("nav-meta-feishu").textContent = ui.gShareChannel ? "已选通道" : "复制/发群";
+    }
+
+    // Sidebar tracks progress
+    if ($("sidebar-tracks-title")) $("sidebar-tracks-title").textContent = gm.totals.targetMinutes !== null ? "学习目标" : "累计学习";
+    if ($("sidebar-goal-summary")) {
+      $("sidebar-goal-summary").textContent = gm.totals.targetMinutes !== null
+        ? (P.formatMinutesCompact(gm.totals.creditedMinutes) + "/" + P.formatMinutesCompact(gm.totals.targetMinutes))
+        : P.formatMinutesCompact(gm.totals.creditedMinutes);
+    }
+    if ($("sidebar-tracks")) {
+      var html = "";
+      plan.tracks.forEach(function (tr) {
+        var bt = gm.byTrack[tr.id] || { creditedMinutes: 0 };
+        var hasT = tr.targetMinutes !== null;
+        var pct = hasT && tr.targetMinutes > 0 ? Math.min(100, Math.round((bt.creditedMinutes / tr.targetMinutes) * 100)) : (bt.creditedMinutes > 0 ? 100 : 0);
+        var valTxt = hasT ? (P.formatMinutesCompact(bt.creditedMinutes) + "/" + P.formatMinutesCompact(tr.targetMinutes)) : P.formatMinutesCompact(bt.creditedMinutes);
+        html +=
+          '<div class="mini-track-row">' +
+            '<div class="mini-track-head"><span class="mini-track-name">' + esc(tr.name) + '</span><span class="mini-track-val">' + esc(valTxt) + '</span></div>' +
+            '<div class="progress-bar"><div class="progress-fill" style="width:' + pct + '%;background:' + tr.color + ';"></div></div>' +
+          '</div>';
+      });
+      if (plan.bufferMinutes > 0) {
+        var bPct = Math.min(100, Math.round((gm.totals.bufferMinutes / plan.bufferMinutes) * 100));
+        html +=
+          '<div class="mini-track-row">' +
+            '<div class="mini-track-head"><span class="mini-track-name">备用时间</span><span class="mini-track-val">' + esc(P.formatMinutesCompact(gm.totals.bufferMinutes) + "/" + P.formatMinutesCompact(plan.bufferMinutes)) + '</span></div>' +
+            '<div class="progress-bar"><div class="progress-fill" style="width:' + bPct + '%;background:#859691;"></div></div>' +
+          '</div>';
+      }
+      $("sidebar-tracks").innerHTML = html;
+    }
+
+    var progBtn = $("phone-progress");
+    if (progBtn) {
+      progBtn.innerHTML = '<span>' + (gm.totals.targetMinutes !== null ? '学习目标 ' : '累计学习 ') + '<b>' +
+        esc(gm.totals.targetMinutes !== null ? (P.formatMinutesCompact(gm.totals.creditedMinutes) + " / " + P.formatMinutesCompact(gm.totals.targetMinutes)) : P.formatMinutesZh(gm.totals.creditedMinutes)) +
+        '</b></span><span>' + (gm.tasks.total > 0 ? ('任务 ' + gm.tasks.done + '/' + gm.tasks.total) : '看计划') + ' ›</span>';
+    }
+    renderStorageStatus();
+  }
+
+  function renderGenericTaskRow(t, ctx, gm) {
+    var st = ctx.store.state.tasks[t.id];
+    var done = !!(st && st.status === "done");
+    var tr = ctx.plan.tracksById[t.trackId] || { name: "学习", color: "#68b0b8" };
+    var tm = ctx.store.state.timer;
+    var isFocusing = !!(tm && tm.running && tm.taskId === t.id);
+    var isBound = !!(tm && tm.taskId === t.id);
+    var overdue = !done && t.due && t.due < gm.date;
+    return (
+      '<div class="check-item' + (done ? ' is-done' : '') + (isFocusing ? ' is-focusing' : '') + '">' +
+        '<input type="checkbox" data-g-task-toggle="' + esc(t.id) + '" aria-label="' + esc("标记完成：" + t.title) + '"' + (done ? ' checked' : '') + '>' +
+        '<div class="check-body">' +
+          '<div class="check-title">' +
+            '<span class="badge" style="margin-right:6px;border-color:' + tr.color + ';color:' + tr.color + ';">' + esc(tr.name) + '</span>' +
+            (t.required ? '<span class="badge badge-warn" style="margin-right:6px;">必做</span>' : '') +
+            esc(t.title) +
+          '</div>' +
+          ((t.due || t.estimateMinutes)
+            ? '<div class="check-desc">' +
+                (t.due ? ('<span class="' + (overdue ? 'danger' : '') + '">' + (overdue ? '已过截止 ' : '截止 ') + esc(formatZhDate(t.due)) + '</span>') : '') +
+                (t.due && t.estimateMinutes ? ' · ' : '') +
+                (t.estimateMinutes ? ('预计 ' + esc(P.formatMinutesZh(t.estimateMinutes))) : '') +
+              '</div>'
+            : '') +
+        '</div>' +
+        '<div class="task-row-actions">' +
+          '<button type="button" class="focus-task-btn' + (isFocusing ? ' is-running' : (isBound ? ' is-bound' : '')) + '" data-g-focus-task="' + esc(t.id) + '">' + (isFocusing ? '暂停' : '开始计时') + '</button>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function renderGenericTodayView(ctx, gm) {
+    var plan = ctx.plan;
+    var state = ctx.store.state;
+    var todayStr = S.todayIso();
+    var isToday = gm.date === todayStr;
+    var isFuture = gm.date > todayStr;
+    var canLogDate = gm.inPlan && !isFuture;
+    var timer = state.timer;
+    var timerSec = getTimerCurrentSeconds(timer);
+    var elapsedSec = getTimerElapsedSeconds(timer);
+    var elapsedMin = S.roundElapsedSecondsToMinutes(elapsedSec);
+    var noteObj = state.dailyNotes[gm.date] || { win: "", blocker: "" };
+    var dateShort = formatZhDate(gm.date);
+    var dateCtx = isToday ? "今天" : dateShort;
+
+    var topBanners = "";
+    if (ctx.store.orphans && ctx.store.orphans.length > 0) {
+      topBanners += '<div class="banner banner-warn"><div><strong>有 ' + ctx.store.orphans.length + ' 条历史记录待核对</strong>（引用的方向/任务/分类已不在当前计划定义中，原数据已保留）。建议先导出个人备份。</div></div>';
+    }
+    if (!gm.inPlan) {
+      topBanners += '<div class="banner banner-info"><div><strong>' + (gm.phaseStatus === "before" ? '计划尚未开始（首日 ' + esc(plan.start) + '）' : '计划已结束（末日 ' + esc(plan.end) + '）') + '</strong>，当前为只读预览，不能开始计时或记时长。</div><div class="field-row"><button type="button" class="btn btn-primary btn-sm" data-g-set-date="' + esc(plan.start) + '">去第 1 天</button><button type="button" class="btn btn-secondary btn-sm" data-goto="schedule">查看计划</button></div></div>';
+    } else if (isFuture) {
+      topBanners += '<div class="banner banner-warn"><div><strong>所选日期在未来（' + esc(gm.date) + '）</strong>，暂不能提前记时长或计时。</div><button type="button" class="btn btn-secondary btn-sm" data-g-set-date="">回到今天</button></div>';
+    } else if (gm.rest) {
+      topBanners += '<div class="banner banner-ok"><div><strong>今天是「' + esc(gm.rest.label) + '」</strong>，没有必做催办；' + (gm.rest.countStudy ? '想学也可以记一笔，会计入学习时长。' : '想学也可以记一笔，会单列为自愿学习。') + '</div></div>';
+    }
+
+    var todayEvents = plan.eventsByDate[gm.date] || [];
+    if (todayEvents.length > 0) {
+      topBanners += '<div class="banner banner-info"><div><strong>当日安排：</strong>' + todayEvents.map(function (e) { return (e.type === "exam" ? "考试 " : "节点 ") + esc(e.title); }).join(" · ") + '</div><button type="button" class="btn btn-secondary btn-sm" data-goto="exams">去查看</button></div>';
+    }
+
+    var newbieHint = (state.timeLogs.length === 0 && gm.tasks.done === 0)
+      ? '<div class="banner banner-info" style="padding:8px 12px;font-size:12.5px;"><div>做完就勾选。计时结束后点保存，才会计入学习时长。</div></div>'
+      : '';
+
+    // KPIs (no NaN, no 0/0, dynamic target vs cumulative)
+    var kpiList = [];
+    if (gm.totals.targetMinutes !== null) {
+      kpiList.push(
+        '<div class="kpi-tile"><div class="kpi-label">学习目标</div>' +
+          '<div class="kpi-value accent">' + esc(P.formatMinutesCompact(gm.totals.creditedMinutes)) + ' <span style="font-size:12px;color:var(--ink-subtle);">/ ' + esc(P.formatMinutesCompact(gm.totals.targetMinutes)) + '</span></div>' +
+          '<div class="kpi-foot">还差 ' + esc(P.formatMinutesZh(gm.totals.remainingMinutes)) + ' · ' + gm.totals.pct + '%</div></div>'
+      );
+    } else {
+      kpiList.push(
+        '<div class="kpi-tile"><div class="kpi-label">累计学习</div>' +
+          '<div class="kpi-value accent">' + esc(P.formatMinutesZh(gm.totals.creditedMinutes)) + '</div>' +
+          '<div class="kpi-foot">' + esc(dateCtx) + '计入 ' + esc(P.formatMinutesZh(gm.today.creditedMinutes)) + (gm.totals.voluntaryMinutes > 0 ? (' · 自愿 ' + esc(P.formatMinutesZh(gm.totals.voluntaryMinutes))) : '') + '</div></div>'
+      );
+    }
+    if (gm.tasks.total > 0) {
+      kpiList.push(
+        '<div class="kpi-tile"><div class="kpi-label">任务进度</div>' +
+          '<div class="kpi-value ok">' + gm.tasks.done + ' <span style="font-size:12px;color:var(--ink-subtle);">/ ' + gm.tasks.total + '</span></div>' +
+          '<div class="kpi-foot">' + (gm.tasks.requiredTotal > 0 ? ('必做 ' + gm.tasks.requiredDone + '/' + gm.tasks.requiredTotal) : '全部为常规任务') + '</div></div>'
+      );
+    }
+    if (plan.bufferMinutes > 0) {
+      kpiList.push(
+        '<div class="kpi-tile"><div class="kpi-label">备用时间</div>' +
+          '<div class="kpi-value">' + esc(P.formatMinutesCompact(gm.totals.bufferRemaining)) + ' <span style="font-size:12px;color:var(--ink-subtle);">/ ' + esc(P.formatMinutesCompact(plan.bufferMinutes)) + '</span></div>' +
+          '<div class="kpi-foot">' + (gm.totals.bufferOver > 0 ? ('已超出 ' + esc(P.formatMinutesZh(gm.totals.bufferOver)) + ' · 另算') : ('已用 ' + esc(P.formatMinutesZh(gm.totals.bufferMinutes)) + ' · 另算')) + '</div></div>'
+      );
+    }
+    kpiList.push(
+      '<div class="kpi-tile"><div class="kpi-label">连续记录</div>' +
+        '<div class="kpi-value">' + gm.streak.current + ' <span style="font-size:12px;color:var(--ink-subtle);">天</span></div>' +
+        '<div class="kpi-foot">最长连续 ' + gm.streak.best + ' 天 · 共 ' + gm.streak.activeDays + ' 天有记录</div></div>'
+    );
+
+    // Today's tasks + carryover
+    var todayTasks = S.getTodayTasks(plan, state, gm.date);
+    var carryover = S.getCarryoverTasks(plan, state, gm.date);
+    var visibleTasks = (gm.rest && !ui.gShowAllTodayTasks) ? [] : (ui.gShowAllTodayTasks ? todayTasks : todayTasks.slice(0, 5));
+    var firstTrack = plan.tracks[0];
+    var quick25Track = (timer.taskId && plan.tasksById[timer.taskId])
+      ? plan.tracksById[plan.tasksById[timer.taskId].trackId]
+      : (todayTasks[0] ? plan.tracksById[todayTasks[0].trackId] : (plan.tracksById[timer.trackId] || firstTrack));
+    var q25TrackId = quick25Track ? quick25Track.id : firstTrack.id;
+    var q25TrackName = quick25Track ? quick25Track.name : "学习";
+    var q25DateLbl = isToday ? "今天" : gm.date;
+    var undoBox = (ui.gQuick25Undo && ui.gQuick25Undo.instanceId === ctx.id)
+      ? '<span class="badge badge-success">' + esc(ui.gQuick25Undo.label) + ' <button type="button" class="btn btn-ghost btn-xs" id="btn-g-undo-q25" style="padding:0 4px;">撤销</button></span>'
+      : '';
+
+    var tasksCard =
+      '<section class="card weekly-tasks">' +
+        '<div class="card-header">' +
+          '<h2 class="card-title">' + (gm.period ? esc(gm.period.name) + '待办' : '待办任务') + ' <span class="badge badge-mono">剩余 ' + todayTasks.length + ' 项</span></h2>' +
+          '<div class="field-row">' +
+            (todayTasks.length > 5 || (gm.rest && todayTasks.length > 0)
+              ? '<button type="button" id="btn-g-toggle-tasks" class="btn btn-ghost btn-sm">' + (ui.gShowAllTodayTasks ? '收起' : ('展开全部 ' + todayTasks.length + ' 项')) + '</button>'
+              : '') +
+            '<button type="button" id="btn-g-open-add-task" class="btn btn-secondary btn-sm">＋ 加任务</button>' +
+          '</div>' +
+        '</div>' +
+        (ui.gAddTaskOpen ? (
+          '<div class="settings-box" style="margin-bottom:10px;">' +
+            '<div class="field-row">' +
+              '<input id="g-add-task-title" class="input input-sm" style="flex:1;min-width:160px;" type="text" maxlength="160" placeholder="写下新任务名称…">' +
+              '<select id="g-add-task-track" class="select select-sm">' + plan.tracks.map(function (tr) { return '<option value="' + esc(tr.id) + '">' + esc(tr.name) + '</option>'; }).join("") + '</select>' +
+              '<input id="g-add-task-due" class="input input-sm mono" type="date" min="' + esc(plan.start) + '" max="' + esc(plan.end) + '" title="可选截止日">' +
+              '<label class="badge" style="cursor:pointer;"><input id="g-add-task-req" type="checkbox"> 必做</label>' +
+              '<button id="btn-g-save-new-task" class="btn btn-primary btn-sm" type="button">添加</button>' +
+            '</div>' +
+          '</div>'
+        ) : '') +
+        (visibleTasks.length > 0
+          ? '<div class="check-list">' + visibleTasks.map(function (t) { return renderGenericTaskRow(t, ctx, gm); }).join("") + '</div>'
+          : (gm.rest
+              ? '<div class="empty-state">今天休息，想学也可以记一笔。</div>'
+              : (gm.tasks.total === 0
+                  ? '<div class="empty-state">还没有任务，可以直接按方向计时或记时长，也可以点上方「＋ 加任务」。</div>'
+                  : '<div class="empty-state">当前阶段待办已全部完成！</div>'))) +
+        (carryover.length > 0
+          ? '<details class="details-box" data-fold="g-carryover" style="margin-top:10px;margin-bottom:0;"><summary><span>之前未完成（' + carryover.length + ' 项）</span><span class="card-sub">不重复计入总数</span></summary><div class="check-list" style="margin-top:8px;">' + carryover.map(function (t) { return renderGenericTaskRow(t, ctx, gm); }).join("") + '</div></details>'
+          : '') +
+      '</section>';
+
+    // Quick log + 25m one-tap
+    var quickCard =
+      '<section class="card quick-card">' +
+        '<div class="card-header"><h2 class="card-title">记学习时长</h2><span class="card-sub">' + esc(dateShort) + ' · 支持分钟或小时（如 45、1.5h）</span></div>' +
+        '<div class="field-row quick-fields">' +
+          '<select id="g-quick-track" aria-label="学习方向" class="select select-sm">' +
+            plan.tracks.map(function (tr) { return '<option value="' + esc(tr.id) + '">' + esc(tr.name) + '</option>'; }).join("") +
+            (plan.bufferMinutes > 0 ? '<option value="__buffer__">备用时间（另算）</option>' : '') +
+          '</select>' +
+          '<input id="g-quick-dur" class="input input-sm mono" style="width:110px;" type="text" value="30分钟" aria-label="时长" placeholder="如 45 或 1.5h">' +
+          '<input id="g-quick-note" class="input input-sm" type="text" maxlength="500" aria-label="学习备注" placeholder="备注，可不填">' +
+          '<button id="btn-g-quick-log" class="btn btn-primary btn-sm" type="button"' + (!canLogDate ? ' disabled' : '') + '>保存记录</button>' +
+        '</div>' +
+        '<div class="generic-quick25-bar">' +
+          '<button id="btn-g-quick25" class="btn btn-secondary btn-sm" type="button" data-q25-track="' + esc(q25TrackId) + '"' + (!canLogDate ? ' disabled' : '') + '>记 25 分钟（' + esc(q25DateLbl + " · " + q25TrackName) + '）</button>' +
+          undoBox +
+          '<span id="quick-feedback" class="action-result" role="status"></span>' +
+        '</div>' +
+      '</section>';
+
+    // Timer card (free + first 2 presets visible, extra presets folded)
+    var primaryPresets = plan.timerMinutes.slice(0, 2);
+    var extraPresets = plan.timerMinutes.slice(2);
+    var boundTask = timer.taskId ? plan.tasksById[timer.taskId] : null;
+    var timerCard =
+      '<section class="card timer-card">' +
+        '<div class="card-header"><h2 class="card-title">专注计时</h2><span id="timer-feedback" class="action-result" role="status"></span></div>' +
+        (boundTask ? '<div class="timer-focus-tag"><span class="focus-dot' + (timer.running ? ' is-running' : '') + '"></span><span class="timer-focus-name">' + (timer.running ? '正在做：' : '关联任务：') + esc(boundTask.title) + '</span><button id="btn-g-timer-clear-task" class="btn btn-ghost btn-xs" type="button">取消关联</button></div>' : '') +
+        '<div class="timer-preset-bar">' +
+          '<div class="preset-row">' +
+            '<button type="button" class="preset-pill' + (timer.mode === "stopwatch" ? ' active' : '') + '" data-g-preset="free">自由计时</button>' +
+            primaryPresets.map(function (min) {
+              var on = timer.mode === "countdown" && timer.targetSeconds === min * 60;
+              return '<button type="button" class="preset-pill' + (on ? ' active' : '') + '" data-g-preset="' + min + '">' + min + ' 分钟</button>';
+            }).join("") +
+          '</div>' +
+          (extraPresets.length > 0
+            ? '<details class="details-box desk-exam-presets" data-fold="g-extra-presets"><summary><span>更多预设</span></summary><div class="preset-row">' +
+                extraPresets.map(function (min) {
+                  var on = timer.mode === "countdown" && timer.targetSeconds === min * 60;
+                  return '<button type="button" class="preset-pill' + (on ? ' active' : '') + '" data-g-preset="' + min + '">' + min + ' 分钟</button>';
+                }).join("") + '</div></details>'
+            : '') +
+        '</div>' +
+        '<div id="live-timer-readout" class="timer-display' + (timer.running ? ' running' : '') + '">' + formatHms(timerSec) + '</div>' +
+        '<div class="field-row timer-actions">' +
+          '<select id="g-timer-track" aria-label="计时方向" class="select select-sm"' + (timer.running ? ' disabled' : '') + '>' +
+            plan.tracks.map(function (tr) { return '<option value="' + esc(tr.id) + '"' + (timer.trackId === tr.id ? ' selected' : '') + '>' + esc(tr.name) + '</option>'; }).join("") +
+          '</select>' +
+          '<button id="btn-g-timer-toggle" class="btn ' + (timer.running || elapsedSec < 60 ? 'btn-primary' : 'btn-secondary') + ' btn-sm" type="button"' + (!gm.inPlan ? ' disabled' : '') + '>' + (timer.running ? '暂停' : (elapsedSec > 0 ? '继续计时' : '开始计时')) + '</button>' +
+          '<button id="btn-timer-commit" class="btn ' + (!timer.running && elapsedSec >= 60 ? 'btn-primary' : 'btn-secondary') + ' btn-sm" type="button">保存 ' + elapsedMin + ' 分钟</button>' +
+          '<button id="btn-g-timer-reset" class="btn btn-ghost btn-sm" type="button">清空计时</button>' +
+        '</div>' +
+      '</section>';
+
+    // Recent logs & daily notes
+    var recentLogs = state.timeLogs.slice().sort(function (a, b) {
+      if ((b.date || "") !== (a.date || "")) return (b.date || "").localeCompare(a.date || "");
+      return (b.createdAt || "").localeCompare(a.createdAt || "");
+    }).slice(0, 10);
+
+    var logsHtml = recentLogs.length === 0
+      ? '<div class="empty-state">还没有学习记录，开始第一次计时或点击「记 25 分钟」吧。</div>'
+      : '<div class="check-list">' + recentLogs.map(function (l) {
+          var cls = S.classifyGenericLog(l, plan);
+          var tr = l.kind === "buffer" ? { name: "备用", color: "#859691" } : (plan.tracksById[l.trackId] || { name: "待核对", color: "var(--danger)" });
+          var bCls = cls.category === "review" ? "badge-danger" : (cls.category === "voluntary" ? "badge-primary" : "");
+          return (
+            '<div class="log-row">' +
+              '<div class="log-left">' +
+                '<span class="badge badge-mono">' + esc(formatLogDateBadge(l.date)) + '</span>' +
+                '<span class="badge ' + bCls + '" style="' + (bCls ? '' : ('border-color:' + tr.color + ';color:' + tr.color + ';')) + '">' + esc(tr.name) + '</span>' +
+                '<span class="log-note">' + esc(l.note || cls.reason) + '</span>' +
+              '</div>' +
+              '<span class="log-hours">+' + esc(P.formatMinutesCompact(l.minutes)) + '</span>' +
+              '<button class="btn btn-ghost btn-sm" data-g-del-log="' + esc(l.id) + '" type="button">删除</button>' +
+            '</div>'
+          );
+        }).join("") + '</div>';
+
+    var notesCard =
+      '<section class="card">' +
+        '<div class="card-header"><h2 class="card-title">学习小结（' + esc(dateShort) + '）</h2><button id="btn-g-finish-day" class="btn btn-ghost btn-sm" type="button">整理小结 →</button></div>' +
+        '<div class="field-group" style="margin-bottom:8px;"><label class="field-label" for="g-note-win">' + esc(dateCtx) + '完成了什么？</label><textarea id="g-note-win" class="textarea" data-g-daily="win" maxlength="1000" placeholder="写下今天的收获或完成的章节">' + esc(noteObj.win) + '</textarea></div>' +
+        '<div class="field-group"><label class="field-label" for="g-note-blocker">卡点或下一步计划</label><textarea id="g-note-blocker" class="textarea" data-g-daily="blocker" maxlength="1000" placeholder="记录明天接着做的事">' + esc(noteObj.blocker) + '</textarea></div>' +
+        '<div class="muted" style="font-size:12px;margin-top:6px;">个人小结仅留在本地，不会自动填入群消息。</div>' +
+      '</section>';
+
+    return (
+      '<div class="view-header">' +
+        '<div class="desk-title-copy">' +
+          '<div class="eyebrow">' + esc(dateShort + (gm.inPlan ? (" · 第 " + gm.dayNumber + " 天") : "") + (gm.streak.current > 0 ? (" · 连续 " + gm.streak.current + " 天") : "")) + '</div>' +
+          '<h1 class="view-title">' + esc(plan.title) + '</h1>' +
+          '<p class="view-sub">' + esc(plan.start + " 至 " + plan.end) + ' · ' + esc(dateCtx) + '已记 ' + esc(P.formatMinutesZh(gm.today.totalMinutes)) + '</p>' +
+        '</div>' +
+        '<div class="header-controls date-controls">' +
+          '<label class="field-label" for="g-eff-date">日期</label>' +
+          '<input id="g-eff-date" class="input input-sm mono" type="date" value="' + esc(gm.date) + '">' +
+          (state.selectedDate ? '<button id="btn-g-reset-date" class="btn btn-secondary btn-sm" type="button">回到今天</button>' : '') +
+          '<button id="btn-g-finish-day-top" class="btn btn-secondary btn-sm" type="button">今日小结</button>' +
+        '</div>' +
+      '</div>' +
+      topBanners + newbieHint +
+      '<div class="grid-4 desk-stats">' + kpiList.join("") + '</div>' +
+      '<div class="desk-today-main">' + quickCard + timerCard + tasksCard + '</div>' +
+      '<div class="desk-today-low">' +
+        '<div class="desk-today-low-col">' + notesCard + '</div>' +
+        '<div class="desk-today-low-col"><section class="card"><div class="card-header"><h2 class="card-title">最近学习记录</h2><span class="card-sub">共 ' + state.timeLogs.length + ' 条</span></div>' + logsHtml + '</section></div>' +
+      '</div>'
+    );
+  }
+
+  function renderGenericCalendarHtml(ctx, gm) {
+    var plan = ctx.plan;
+    var totalPages = Math.max(1, Math.ceil(plan.days / 42));
+    var defaultPage = gm.inPlan ? Math.floor((gm.dayNumber - 1) / 42) : (gm.phaseStatus === "after" ? totalPages - 1 : 0);
+    var page = (typeof ui.gCalendarPage === "number" && ui.gCalendarPage >= 0 && ui.gCalendarPage < totalPages) ? ui.gCalendarPage : defaultPage;
+    var startOffset = page * 42;
+    var endOffset = Math.min(plan.days - 1, startOffset + 41);
+
+    var cells = [];
+    for (var i = startOffset; i <= endOffset; i++) {
+      var ord = plan.startOrd + i;
+      var iso = P.ordinalToDate(ord);
+      var b = gm.byDate[iso] || { studyMinutes: 0, voluntaryMinutes: 0, bufferMinutes: 0, totalMinutes: 0, tracks: {} };
+      var restIv = plan.restIndex.findAtOrd(ord);
+      var evs = plan.eventsByDate[iso] || [];
+      var domTrack = "", domMin = -1;
+      Object.keys(b.tracks).forEach(function (tid) { if (b.tracks[tid] > domMin) { domMin = b.tracks[tid]; domTrack = tid; } });
+      var color = domTrack && plan.tracksById[domTrack] ? plan.tracksById[domTrack].color : "";
+      var lvl = b.totalMinutes <= 0 ? 0 : (b.totalMinutes < 45 ? 1 : (b.totalMinutes < 120 ? 2 : (b.totalMinutes < 240 ? 3 : 4)));
+      var cls = "hm-cell hm-l" + lvl +
+        (iso === gm.date ? " is-selected" : "") +
+        (restIv ? " is-rest" : "") +
+        (evs.length > 0 ? " is-mock" : "") +
+        (b.voluntaryMinutes > 0 && b.studyMinutes === 0 ? " is-voluntary" : "") +
+        (b.bufferMinutes > 0 && b.studyMinutes === 0 && b.voluntaryMinutes === 0 ? " is-buffer" : "");
+      var tipParts = ["第 " + (i + 1) + " 天 · " + iso];
+      if (restIv) tipParts.push(restIv.label + (restIv.countStudy ? "（学习计入目标）" : "（自愿另算）"));
+      evs.forEach(function (e) { tipParts.push((e.type === "exam" ? "考试：" : "节点：") + e.title); });
+      if (b.studyMinutes > 0) tipParts.push("学习 " + P.formatMinutesZh(b.studyMinutes));
+      if (b.voluntaryMinutes > 0) tipParts.push("自愿 " + P.formatMinutesZh(b.voluntaryMinutes));
+      if (b.bufferMinutes > 0) tipParts.push("备用 " + P.formatMinutesZh(b.bufferMinutes));
+      if (b.totalMinutes === 0) tipParts.push("0 分钟");
+      cells.push(
+        '<button type="button" class="' + cls + '"' + (lvl > 0 && color ? (' style="--hm-color:' + color + ';"') : '') +
+          ' data-g-cal-date="' + esc(iso) + '" title="' + esc(tipParts.join(" · ")) + '">' +
+          '<span class="hm-day">' + esc(iso.slice(5)) + '</span>' +
+          '<span class="hm-val">' + (b.totalMinutes > 0 ? esc(P.formatMinutesCompact(b.totalMinutes)) : (restIv ? '休' : '·')) + '</span>' +
+        '</button>'
+      );
+    }
+
+    return (
+      '<section class="card heatmap-card">' +
+        '<div class="card-header">' +
+          '<h2 class="card-title">每日记录 <span class="badge badge-mono">' + esc(P.ordinalToDate(plan.startOrd + startOffset) + " – " + P.ordinalToDate(plan.startOrd + endOffset)) + '</span></h2>' +
+          '<div class="field-row">' +
+            '<span class="badge badge-mono">连续 ' + gm.streak.current + ' 天 · 最长 ' + gm.streak.best + ' 天</span>' +
+            (totalPages > 1
+              ? '<button type="button" class="btn btn-ghost btn-xs" data-g-cal-page="' + (page - 1) + '"' + (page <= 0 ? ' disabled' : '') + '>上一页</button>' +
+                '<span class="mono" style="font-size:12px;">' + (page + 1) + '/' + totalPages + '</span>' +
+                '<button type="button" class="btn btn-ghost btn-xs" data-g-cal-page="' + (page + 1) + '"' + (page >= totalPages - 1 ? ' disabled' : '') + '>下一页</button>'
+              : '') +
+          '</div>' +
+        '</div>' +
+        '<div class="g-cal-grid">' + cells.join("") + '</div>' +
+        '<div class="heatmap-legend">' +
+          plan.tracks.map(function (tr) { return '<span class="hm-legend-item"><span class="hm-swatch" style="background:' + tr.color + ';"></span>' + esc(tr.name) + '</span>'; }).join("") +
+          '<span class="hm-legend-sep">· 蓝框为不计入目标的自愿学习，灰框为纯备用时间，◆ 为考试/节点，点日期去打卡</span>' +
+        '</div>' +
+      '</section>'
+    );
+  }
+
+  function renderGenericScheduleView(ctx, gm) {
+    var plan = ctx.plan;
+    var state = ctx.store.state;
+    var filter = ui.scheduleFilter || "all";
+
+    var filterHtml =
+      '<div class="filter-tabs">' +
+        '<button type="button" class="tab-btn' + (filter === "all" ? ' active' : '') + '" data-g-sched-filter="all">全部方向</button>' +
+        plan.tracks.map(function (tr) {
+          var bt = gm.byTrack[tr.id] || { creditedMinutes: 0 };
+          var lbl = tr.name + (tr.targetMinutes !== null ? (" (" + P.formatMinutesCompact(tr.targetMinutes) + ")") : (" (" + P.formatMinutesCompact(bt.creditedMinutes) + ")"));
+          return '<button type="button" class="tab-btn' + (filter === tr.id ? ' active' : '') + '" data-g-sched-filter="' + esc(tr.id) + '">' + esc(lbl) + '</button>';
+        }).join("") +
+      '</div>';
+
+    // Current period + anytime tasks + other periods (capped to 24 visible periods with expand for very long multi-year plans)
+    var curPid = gm.period ? gm.period.id : (gm.displayPeriod ? gm.displayPeriod.id : null);
+    var maxPeriodsShow = ui.folds["g-all-periods"] ? plan.periodCount : Math.min(plan.periodCount, 24);
+    var periodCards = [];
+
+    function buildPeriodHtml(p, isCurrent) {
+      var pTasks = (plan.tasksByPeriod[p.id] || []).filter(function (t) { return filter === "all" || t.trackId === filter; });
+      if (filter !== "all" && pTasks.length === 0) return "";
+      var pb = gm.byPeriod[p.id] || { creditedMinutes: 0, voluntaryMinutes: 0, bufferMinutes: 0 };
+      var tc = gm.tasks.byPeriod[p.id] || { total: 0, done: 0 };
+      var meta = p.targetMinutes !== null
+        ? (P.formatMinutesCompact(pb.creditedMinutes) + "/" + P.formatMinutesCompact(p.targetMinutes))
+        : (P.formatMinutesCompact(pb.creditedMinutes) + (tc.total > 0 ? (" · " + tc.done + "/" + tc.total + " 项") : ""));
+      var inner = pTasks.length > 0
+        ? '<div class="check-list">' + pTasks.map(function (t) { return renderGenericTaskRow(t, ctx, gm); }).join("") + '</div>'
+        : '<div class="muted" style="font-size:12.5px;">本阶段暂无指定任务</div>';
+      if (isCurrent) {
+        return '<article class="week-card is-current"><div class="week-head"><div class="week-title-group"><span class="badge badge-mono">' + esc(p.start + " – " + p.end) + '</span><span class="week-code">' + esc(p.name) + '</span><span class="badge badge-primary">当前阶段</span></div><span class="badge badge-mono">' + esc(meta) + '</span></div><div class="week-body">' + inner + '</div></article>';
+      }
+      return '<details class="week-card desk-week-fold" data-fold="gp-' + esc(p.id) + '"><summary class="week-head"><div class="week-title-group"><span class="badge badge-mono">' + esc(p.start + " – " + p.end) + '</span><span class="week-code">' + esc(p.name) + '</span></div><span class="badge badge-mono">' + esc(meta) + '</span></summary><div class="week-body">' + inner + '</div></details>';
+    }
+
+    var featuredHtml = "";
+    if (curPid) {
+      var cpObj = plan.getPeriodById(curPid);
+      if (cpObj) featuredHtml = buildPeriodHtml(cpObj, true);
+    }
+    for (var pi = 1; pi <= maxPeriodsShow; pi++) {
+      var pObj = plan.getPeriodByIndex(pi);
+      if (!pObj || pObj.id === curPid) continue;
+      var h = buildPeriodHtml(pObj, false);
+      if (h) periodCards.push(h);
+    }
+
+    var filteredAnytime = plan.anytimeTasks.filter(function (t) { return filter === "all" || t.trackId === filter; });
+    var anytimeHtml = filteredAnytime.length > 0
+      ? '<section class="card"><div class="card-header"><h2 class="card-title">随时可做（全程待办）</h2><span class="badge badge-mono">' + filteredAnytime.length + ' 项</span></div><div class="check-list">' + filteredAnytime.map(function (t) { return renderGenericTaskRow(t, ctx, gm); }).join("") + '</div></section>'
+      : '';
+
+    var moduleEnableBtns = '';
+    if (!plan.capabilities.hasEventsView) {
+      moduleEnableBtns =
+        '<div class="field-row" style="margin-top:8px;">' +
+          '<button type="button" class="btn btn-secondary btn-sm" data-g-edit-plan="events">＋ 添加考试或节点</button>' +
+          '<button type="button" class="btn btn-secondary btn-sm" data-g-edit-plan="notebook">＋ 开启错题本</button>' +
+        '</div>';
+    }
+
+    return (
+      '<div class="view-header">' +
+        '<div class="desk-title-copy">' +
+          '<h1 class="view-title">' + esc(plan.title) + ' · 计划总览</h1>' +
+          '<p class="view-sub">' + esc(plan.start + " 至 " + plan.end + "（共 " + plan.days + " 天，" + plan.periodCount + " 个阶段）") + '</p>' +
+        '</div>' +
+        '<div class="header-controls">' +
+          '<button type="button" class="btn btn-primary btn-sm" data-g-edit-plan="all">编辑安排</button>' +
+          '<button type="button" class="btn btn-secondary btn-sm" id="btn-g-export-tpl">导出纯模板</button>' +
+        '</div>' +
+      '</div>' +
+      filterHtml +
+      renderGenericCalendarHtml(ctx, gm) +
+      featuredHtml +
+      anytimeHtml +
+      '<div class="desk-sched-others">' +
+        (periodCards.length ? periodCards.join("") : (!featuredHtml && !anytimeHtml ? '<div class="empty-state">当前筛选下没有任务 · <button type="button" class="btn btn-ghost btn-sm" data-g-sched-filter="all">清除筛选</button></div>' : '')) +
+        (plan.periodCount > maxPeriodsShow ? '<button type="button" class="btn btn-secondary btn-sm" id="btn-g-show-all-periods">展开其余 ' + (plan.periodCount - maxPeriodsShow) + ' 个阶段</button>' : '') +
+      '</div>' +
+      moduleEnableBtns
+    );
+  }
+
+  function renderGenericEventsView(ctx, gm) {
+    var plan = ctx.plan;
+    var state = ctx.store.state;
+    var tabs = [];
+    if (plan.exams.length > 0) tabs.push({ id: "exams", label: "考试（" + gm.events.examsDone + "/" + gm.events.examsTotal + "）" });
+    if (plan.milestones.length > 0) tabs.push({ id: "milestones", label: "节点（" + gm.events.milestonesDone + "/" + gm.events.milestonesTotal + "）" });
+    if (plan.notebook.enabled) tabs.push({ id: "notebook", label: "错题本（" + state.mistakes.length + " 条）" });
+
+    var activeTab = tabs.some(function (t) { return t.id === ui.gEventsTab; }) ? ui.gEventsTab : (tabs[0] ? tabs[0].id : "");
+    var tabBar = tabs.length > 1
+      ? '<div class="filter-tabs">' + tabs.map(function (t) { return '<button type="button" class="tab-btn' + (activeTab === t.id ? ' active' : '') + '" data-g-ev-tab="' + t.id + '">' + esc(t.label) + '</button>'; }).join("") + '</div>'
+      : '';
+
+    var bodyHtml = "";
+    if (activeTab === "exams") {
+      var defaultExp = ui.gExpandedEventId || (plan.exams.find(function (e) { return !(state.events[e.id] && state.events[e.id].completed); }) || plan.exams[0]).id;
+      bodyHtml = '<div class="exam-list">' + plan.exams.map(function (ex) {
+        var rec = state.events[ex.id] || { completed: false, actualDate: null, elapsedMinutes: null, score: null, note: "" };
+        var isExp = defaultExp === ex.id;
+        var tr = ex.trackId && plan.tracksById[ex.trackId] ? plan.tracksById[ex.trackId] : null;
+        return (
+          '<div class="exam-card' + (isExp ? ' is-expanded' : '') + '">' +
+            '<div class="card-header exam-head">' +
+              '<div class="exam-title">' +
+                '<input type="checkbox" data-g-ev-done="' + esc(ex.id) + '" aria-label="' + esc("标为已完成：" + ex.title) + '"' + (rec.completed ? ' checked' : '') + '>' +
+                '<strong>' + esc(ex.title) + '</strong>' +
+                '<span class="badge badge-mono">' + esc(ex.date) + '</span>' +
+                (tr ? '<span class="badge" style="border-color:' + tr.color + ';color:' + tr.color + ';">' + esc(tr.name) + '</span>' : '') +
+              '</div>' +
+              '<div class="field-row">' +
+                (ex.maxScore !== null && rec.score !== null ? '<span class="badge badge-success badge-mono">' + rec.score + '/' + ex.maxScore + '</span>' : '') +
+                (ex.limitMinutes !== null ? '<button type="button" class="btn btn-secondary btn-xs" data-g-exam-timer="' + esc(ex.id) + '">限时 ' + ex.limitMinutes + ' 分钟计时</button>' : '') +
+                '<button type="button" class="btn btn-ghost btn-sm" data-g-ev-expand="' + esc(ex.id) + '">' + (isExp ? '收起' : '记录与复盘') + '</button>' +
+              '</div>' +
+            '</div>' +
+            (isExp ? (
+              '<div class="exam-editor">' +
+                '<div class="exam-inputs">' +
+                  '<label class="field-group"><span class="field-label">实际日期</span><input type="date" max="' + esc(S.todayIso()) + '" class="input input-sm mono" data-g-ev-field="' + esc(ex.id) + ':actualDate" value="' + esc(rec.actualDate || "") + '"></label>' +
+                  '<label class="field-group"><span class="field-label">实际用时（分钟）</span><input type="number" min="1" max="1440" class="input input-sm mono" data-g-ev-field="' + esc(ex.id) + ':elapsedMinutes" value="' + esc(rec.elapsedMinutes === null ? "" : rec.elapsedMinutes) + '" placeholder="' + (ex.limitMinutes ? ("限时 " + ex.limitMinutes) : "选填") + '"></label>' +
+                  (ex.maxScore !== null
+                    ? '<label class="field-group"><span class="field-label">得分（满分 ' + ex.maxScore + '）</span><input type="number" step="0.01" min="0" max="' + ex.maxScore + '" class="input input-sm mono" data-g-ev-field="' + esc(ex.id) + ':score" value="' + esc(rec.score === null ? "" : rec.score) + '" placeholder="0–' + ex.maxScore + '"></label>'
+                    : '') +
+                '</div>' +
+                '<div class="field-group"><label class="field-label">复盘笔记</label><textarea class="textarea" maxlength="2000" data-g-ev-field="' + esc(ex.id) + ':note" placeholder="记录薄弱点和改进方法">' + esc(rec.note || "") + '</textarea></div>' +
+              '</div>'
+            ) : '') +
+          '</div>'
+        );
+      }).join("") + '</div>';
+    } else if (activeTab === "milestones") {
+      bodyHtml = '<section class="card"><div class="check-list">' + plan.milestones.map(function (ms) {
+        var rec = state.events[ms.id] || { completed: false, note: "" };
+        return (
+          '<div class="check-item v2-item' + (rec.completed ? ' is-done' : '') + '">' +
+            '<label class="v2-item-label">' +
+              '<input type="checkbox" data-g-ev-done="' + esc(ms.id) + '"' + (rec.completed ? ' checked' : '') + '>' +
+              '<div class="check-body"><div class="check-title">' + esc(ms.title) + ' <span class="badge badge-mono">' + esc(ms.date) + '</span></div></div>' +
+            '</label>' +
+            '<textarea class="textarea" style="min-height:54px;" maxlength="2000" data-g-ev-field="' + esc(ms.id) + ':note" placeholder="节点备注（选填）">' + esc(rec.note || "") + '</textarea>' +
+          '</div>'
+        );
+      }).join("") + '</div></section>';
+    } else if (activeTab === "notebook") {
+      var topics = plan.notebook.topics || [];
+      var filtered = state.mistakes.filter(function (mk) {
+        var tOk = ui.gMistakeFilter === "all" || (ui.gMistakeFilter === "__none__" ? !mk.topicId : mk.topicId === ui.gMistakeFilter);
+        var uOk = !ui.gMistakeOnlyUnmastered || !mk.mastered;
+        return tOk && uOk;
+      });
+      bodyHtml =
+        '<section class="card mistakes">' +
+          '<div class="card-header"><h2 class="card-title">错题本 <span class="badge badge-mono">' + state.mistakes.length + ' 条</span></h2><span id="mistake-feedback" class="action-result" role="status"></span></div>' +
+          '<div class="field-row mistake-fields" style="margin-bottom:8px;">' +
+            (topics.length > 0
+              ? '<select id="g-mk-topic" class="select select-sm"><option value="">未归类</option>' + topics.map(function (tp) { return '<option value="' + esc(tp.id) + '">' + esc(tp.name) + '</option>'; }).join("") + '</select>'
+              : '') +
+            '<input id="g-mk-title" class="input input-sm" type="text" maxlength="160" placeholder="错题或知识点">' +
+            '<input id="g-mk-reason" class="input input-sm" type="text" maxlength="2000" placeholder="错因与下次注意">' +
+            '<button id="btn-g-add-mistake" class="btn btn-primary btn-sm" type="button">保存错题</button>' +
+          '</div>' +
+          '<div class="filter-tabs" style="margin-bottom:10px;">' +
+            '<button type="button" class="tab-btn' + (ui.gMistakeFilter === "all" ? ' active' : '') + '" data-g-mk-filter="all">全部</button>' +
+            topics.map(function (tp) { return '<button type="button" class="tab-btn' + (ui.gMistakeFilter === tp.id ? ' active' : '') + '" data-g-mk-filter="' + esc(tp.id) + '">' + esc(tp.name) + '</button>'; }).join("") +
+            '<button type="button" class="btn ' + (ui.gMistakeOnlyUnmastered ? 'btn-primary' : 'btn-secondary') + ' btn-sm" id="btn-g-mk-unmastered">' + (ui.gMistakeOnlyUnmastered ? '只看未掌握 ✓' : '待复习') + '</button>' +
+          '</div>' +
+          (filtered.length === 0
+            ? '<div class="empty-state">暂无符合条件的错题</div>'
+            : '<div class="check-list">' + filtered.map(function (mk) {
+                var tp = mk.topicId ? plan.notebook.topicsById[mk.topicId] : null;
+                return (
+                  '<div class="check-item' + (mk.mastered ? ' is-done' : '') + '">' +
+                    '<input type="checkbox" data-g-mk-toggle="' + esc(mk.id) + '"' + (mk.mastered ? ' checked' : '') + '>' +
+                    '<div class="check-body">' +
+                      '<div class="check-title">' + (tp ? ('<span class="badge" style="margin-right:6px;">' + esc(tp.name) + '</span>') : '') + esc(mk.title) + '</div>' +
+                      (mk.reason ? '<div class="check-desc">' + esc(mk.reason) + '</div>' : '') +
+                    '</div>' +
+                    '<button type="button" class="btn btn-ghost btn-sm" data-g-mk-del="' + esc(mk.id) + '">移除</button>' +
+                  '</div>'
+                );
+              }).join("") + '</div>') +
+        '</section>';
+    }
+
+    return (
+      '<div class="view-header">' +
+        '<div class="desk-title-copy"><h1 class="view-title">' + esc(plan.eventsTabLabel) + '</h1><p class="view-sub">独立于学习时长统计，完成后可随时复盘。</p></div>' +
+        '<div class="header-controls"><button type="button" class="btn btn-secondary btn-sm" data-g-edit-plan="events">编辑考试/错题分类</button></div>' +
+      '</div>' +
+      tabBar + bodyHtml
+    );
+  }
+
+  /* ---------- Isolated 6-Field Progress Share View (Generic + Built-in Demo Copies) ---------- */
+
+  function buildSharedSummary(ctx, metrics) {
+    var isGen = ctx.plan.mode === "generic";
+    var date = isGen ? metrics.date : metrics.effDate;
+    var creditedHours = isGen
+      ? Math.round((metrics.today.creditedMinutes / 60) * 100) / 100
+      : metrics.todayBreakdown.committed;
+
+    // Infer top 2 tracks by credited duration on that date (tie-break by track config order)
+    var defaultTrack = "综合练习";
+    if (isGen) {
+      var dayTracks = metrics.today.tracks || {};
+      var ranked = ctx.plan.tracks.filter(function (tr) { return (dayTracks[tr.id] || 0) > 0; }).sort(function (a, b) {
+        var diff = (dayTracks[b.id] || 0) - (dayTracks[a.id] || 0);
+        return diff !== 0 ? diff : a.order - b.order;
+      });
+      if (ranked.length > 0) defaultTrack = ranked.slice(0, 2).map(function (t) { return t.name; }).join(" + ").slice(0, 48);
+    } else {
+      var bt = buildTeamDailySummary(ctx.store.state, metrics);
+      defaultTrack = (bt.mainTrack || "综合练习").slice(0, 48);
+    }
+
+    if (ui.gShareDate !== date) {
+      ui.gShareDate = date;
+      ui.gShareMember = (ctx.store.state.teamProfile && ctx.store.state.teamProfile.memberName) || "";
+      ui.gShareTrack = defaultTrack;
+      // Spec 3.6: summary & blocker default EMPTY; user explicitly clicks "带入今天的小结"
+      ui.gShareSummary = "";
+      ui.gShareBlocker = "";
+      ui.gShareEdited = { track: false, summary: false, blocker: false };
+      ui.gShareDrySnapshot = null;
+    }
+
+    return {
+      memberName: (ui.gShareMember || "").trim().slice(0, 32),
+      date: date,
+      mainTrack: (ui.gShareEdited.track ? ui.gShareTrack : defaultTrack).trim().slice(0, 48) || "综合练习",
+      effectiveHours: creditedHours,
+      completedSummary: (ui.gShareSummary || "").trim().slice(0, 360),
+      blocker: (ui.gShareBlocker || "").trim().slice(0, 240)
+    };
+  }
+
+  function makeShareSnapshotKey(ctx, summary, channel) {
+    return JSON.stringify([ctx.id, summary.date, channel, summary.memberName, summary.mainTrack, summary.effectiveHours, summary.completedSummary || "未填写", summary.blocker || "暂无"]);
+  }
+
+  function renderGenericShareView(ctx, metrics) {
+    var summary = buildSharedSummary(ctx, metrics);
+    var dev = appState.deviceFeishu;
+    var anSt = readAndroidNativeStatus();
+    var cloudOk = !dev.available && !anSt && hasCloudRelay();
+
+    var channelOptions = [];
+    if (dev.available && !dev.configCorrupt) {
+      if (dev.teamWebhookReady) channelOptions.push({ id: "webhook", label: "本机队友群机器人" + (dev.teamGroupName ? ("（" + dev.teamGroupName + "）") : "") });
+      if (dev.auth && dev.auth.userLoggedIn && dev.teamChatBound) channelOptions.push({ id: "lark_im", label: "本机飞书账号发群" + (dev.teamGroupName ? ("（" + dev.teamGroupName + "）") : "") });
+    } else if (anSt && anSt.webhookReady) {
+      channelOptions.push({ id: "android_native", label: "安卓群机器人" + (anSt.groupName ? ("（" + anSt.groupName + "）") : "") });
+    } else if (cloudOk) {
+      channelOptions.push({ id: "cloud_relay", label: "手机云中转（会联网发送到所配 Worker）" });
+    }
+
+    var activeCh = channelOptions.some(function (c) { return c.id === ui.gShareChannel; }) ? ui.gShareChannel : "";
+    var curSnapKey = activeCh ? makeShareSnapshotKey(ctx, summary, activeCh) : "";
+    var preflightValid = !!(activeCh && ui.gShareDrySnapshot && ui.gShareDrySnapshot === curSnapKey);
+
+    var previewText =
+      "学习进度 · " + (summary.memberName || "待填名字") + "（" + summary.date + "）\n" +
+      "学习方向：" + (summary.mainTrack || "综合练习") + " ｜ 计入时长：" + summary.effectiveHours + " 小时\n" +
+      "完成摘要：" + (summary.completedSummary || "（未填写）") + "\n" +
+      "当前卡点：" + (summary.blocker || "暂无");
+
+    return (
+      '<div class="view-header">' +
+        '<div class="desk-title-copy">' +
+          '<h1 class="view-title">分享进度 <span class="song-seal" aria-hidden="true">传书</span></h1>' +
+          '<p class="view-sub">独立隔离分享：默认只本地复制，绝不连接个人多维表格，也不写入团队表格。</p>' +
+        '</div>' +
+        '<div class="header-controls">' +
+          '<button id="btn-g-share-settings" class="btn btn-secondary btn-sm" type="button">' + (ui.gShareSettingsOpen ? '收起设备群设置' : '设备共用群设置') + '</button>' +
+        '</div>' +
+      '</div>' +
+      (ui.gShareSettingsOpen ? (
+        '<section class="card settings-panel">' +
+          '<div class="banner banner-warn" style="margin-bottom:10px;"><div><strong>此设备共用设置：</strong>修改这里的群机器人或云中转会影响本设备上其他计划的发群目标（不会改动个人表格，也不会携带其他计划的昵称）。</div></div>' +
+          renderFeishuSettingsPanel({ teamProfile: { memberName: "" } }, {
+            available: dev.available, teamWebhookReady: dev.teamWebhookReady, teamWebhookSigned: dev.teamWebhookSigned,
+            webhookReady: false, webhookSigned: false, auth: dev.auth, config: { baseBound: false, team: { groupName: dev.teamGroupName, tableBound: false } }
+          }, { baseBound: false, team: { groupName: dev.teamGroupName, tableBound: false } }, { groupName: dev.teamGroupName, tableBound: false }, ui.gShareBusy) +
+        '</section>'
+      ) : '') +
+      '<section class="card">' +
+        '<div class="card-header"><h2 class="card-title">今日 6 项脱敏进度</h2><button id="btn-g-import-daily-note" class="btn btn-ghost btn-sm" type="button">带入今天的小结</button></div>' +
+        '<div class="grid-2" style="gap:10px;margin-bottom:10px;">' +
+          '<div class="field-group"><label class="field-label" for="g-share-member">群里显示的名字（发群必填）</label><input id="g-share-member" class="input input-sm" type="text" maxlength="32" value="' + esc(ui.gShareMember) + '" placeholder="例如：小王"></div>' +
+          '<div class="field-group"><label class="field-label" for="g-share-track">学习方向（1–48 字）</label><input id="g-share-track" class="input input-sm" type="text" maxlength="48" value="' + esc(summary.mainTrack) + '"></div>' +
+        '</div>' +
+        '<div class="grid-2" style="gap:10px;margin-bottom:10px;">' +
+          '<div class="field-group"><label class="field-label" for="g-share-summary">今日完成摘要（选填，不自动带入私人笔记）</label><textarea id="g-share-summary" class="textarea" maxlength="360" placeholder="写下想发给队友的简短摘要">' + esc(ui.gShareSummary) + '</textarea></div>' +
+          '<div class="field-group"><label class="field-label" for="g-share-blocker">当前卡点（选填）</label><textarea id="g-share-blocker" class="textarea" maxlength="240" placeholder="不要填写本机路径、私密链接或内部 ID">' + esc(ui.gShareBlocker) + '</textarea></div>' +
+        '</div>' +
+        '<div class="team-card-preview" style="margin-bottom:10px;"><pre style="margin:0;white-space:pre-wrap;font-family:inherit;font-size:13px;">' + esc(previewText) + '</pre></div>' +
+        '<div class="field-row" style="margin-bottom:10px;">' +
+          '<label class="field-label" for="g-share-channel">发送渠道（本次会话有效）</label>' +
+          '<select id="g-share-channel" class="select select-sm">' +
+            '<option value="">不发群（仅离线复制）</option>' +
+            channelOptions.map(function (c) { return '<option value="' + esc(c.id) + '"' + (activeCh === c.id ? ' selected' : '') + '>' + esc(c.label) + '</option>'; }).join("") +
+          '</select>' +
+          (channelOptions.length === 0 ? '<span class="muted" style="font-size:12px;">当前设备未配置可用群通道，可直接复制摘要。</span>' : '') +
+        '</div>' +
+        (ui.gShareLog ? '<div class="banner banner-' + esc(ui.gShareLogTone) + '" style="margin-bottom:10px;padding:8px 12px;font-size:12.5px;">' + esc(ui.gShareLog) + '</div>' : '') +
+        '<div class="field-row">' +
+          '<button id="btn-g-share-copy" class="btn btn-secondary btn-sm" type="button">复制 6 项摘要</button>' +
+          '<button id="btn-g-share-dry" class="btn btn-secondary btn-sm" type="button"' + (!activeCh || ui.gShareBusy ? ' disabled' : '') + '>' + (ui.gShareBusy === "dry" ? '预检中…' : '预检（不发送）') + '</button>' +
+          '<button id="btn-g-share-send" class="btn btn-primary btn-sm" type="button"' + (!preflightValid || ui.gShareBusy ? ' disabled' : '') + '>' + (ui.gShareBusy === "send" ? '发送中…' : '确认发送到群（不写团队表）') + '</button>' +
+        '</div>' +
+        '<p class="muted" style="font-size:12px;margin:8px 0 0;">发群前必须先通过预检；修改任何字段、日期或渠道后须重新预检。不包含计划标题、任务全文、成绩或错题。</p>' +
+      '</section>'
+    );
+  }
+
+  function runGenericShare(dryRun) {
+    var ctx = appState.ctx;
+    if (!ctx || !ctx.store) return;
+    var capId = ctx.id, capEpoch = ctx.epoch;
+    var m = ctx.plan.mode === "generic" ? S.computeGenericMetrics(ctx.plan, ctx.store.state) : S.computeMetrics(ctx.store.state, DATA);
+    var s = buildSharedSummary(ctx, m);
+    var ch = ui.gShareChannel;
+    if (!ch) { showToast("请先选择发送渠道", { tone: "warn" }); return; }
+    if (!s.memberName) { showToast("请先填写群里显示的名字", { tone: "warn" }); if ($("g-share-member")) $("g-share-member").focus(); return; }
+
+    var combined = [s.memberName, s.mainTrack, s.completedSummary, s.blocker].join("\n");
+    var leak = P.testSensitiveText(combined);
+    if (leak) {
+      ui.gShareLogTone = "danger";
+      ui.gShareLog = "脱敏拦截：内容疑似包含" + leak + "，已阻止外发。";
+      ui.gShareDrySnapshot = null;
+      render();
+      return;
+    }
+
+    var snapKey = makeShareSnapshotKey(ctx, s, ch);
+    if (!dryRun && ui.gShareDrySnapshot !== snapKey) {
+      ui.gShareLogTone = "warn";
+      ui.gShareLog = "内容或渠道已变化，请先重新预检再发送。";
+      render();
+      return;
+    }
+
+    var payload = {
+      channel: (ch === "webhook" || ch === "lark_im") ? ch : "webhook",
+      memberName: s.memberName,
+      date: s.date,
+      mainTrack: s.mainTrack || "综合练习",
+      effectiveHours: s.effectiveHours,
+      completedSummary: s.completedSummary || "未填写",
+      blocker: s.blocker || "暂无",
+      syncToTable: false,
+      dryRun: !!dryRun
+    };
+
+    ui.gShareBusy = dryRun ? "dry" : "send";
+    render();
+
+    var req;
+    if (ch === "android_native") {
+      req = callAndroidTeamPush(payload);
+    } else if (ch === "cloud_relay") {
+      var relay = loadCloudRelay();
+      req = fetch(normalizeCloudUrl(relay.url) + "/team/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json; charset=utf-8", "Authorization": "Bearer " + relay.token },
+        body: JSON.stringify(payload)
+      }).then(function (r) { return r.json(); });
+    } else {
+      // Desktop isolated summary endpoint: NEVER writes team table or global feishu-config.json!
+      req = fetch("./api/feishu/team/summary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify(payload)
+      }).then(function (r) { return r.json(); });
+    }
+
+    req.then(function (d) {
+      if (!isCurrentEpoch(capId, capEpoch)) return;
+      ui.gShareBusy = "";
+      if (d && d.ok) {
+        if (dryRun) {
+          var chReady = ch === "lark_im" ? !!(d.imCheck && d.imCheck.ok) : !!d.webhookReady;
+          if (chReady) {
+            ui.gShareDrySnapshot = snapKey;
+            ui.gShareLogTone = "ok";
+            ui.gShareLog = "预检通过（未发送，不写团队表）：可点击「确认发送到群」。";
+          } else {
+            ui.gShareDrySnapshot = null;
+            ui.gShareLogTone = "warn";
+            ui.gShareLog = "通道尚未就绪（未发送）：请先检查设备群设置。";
+          }
+        } else {
+          ui.gShareDrySnapshot = null;
+          ctx.store.mutate(function (st) {
+            st.teamProfile.memberName = s.memberName;
+            st.teamProfile.lastPushAt = d.lastPushAt || new Date().toISOString();
+          });
+          ui.gShareLogTone = "ok";
+          ui.gShareLog = s.date + " 的 6 项进度已发送到群（未写团队表）。";
+          showToast("已发送 6 项进度到群", { tone: "ok" });
+        }
+      } else {
+        ui.gShareDrySnapshot = null;
+        ui.gShareLogTone = "danger";
+        ui.gShareLog = (dryRun ? "预检未通过：" : "发送失败：") + ((d && d.error) || "请检查配置");
+      }
+      render();
+    }).catch(function () {
+      if (!isCurrentEpoch(capId, capEpoch)) return;
+      ui.gShareBusy = "";
+      ui.gShareDrySnapshot = null;
+      ui.gShareLogTone = "danger";
+      ui.gShareLog = dryRun ? "预检连接失败，请重试" : "发送结果未知，请先看群聊（不会自动重发）";
+      render();
+    });
+  }
+
+  /* ---------- Generic Timer, Task Focus, Midnight Split & Finish Day ---------- */
+
+  function toggleGenericTimerRunning() {
+    var ctx = appState.ctx;
+    if (!ctx || !ctx.store) return;
+    var gm = S.computeGenericMetrics(ctx.plan, ctx.store.state);
+    var today = S.todayIso();
+    if (!gm.inPlan) { showToast("计划范围外不能开始计时", { target: "timer-feedback", tone: "warn" }); return; }
+    if (gm.date !== today) {
+      openModal(
+        "当前查看的是 " + gm.date,
+        "<p>计时器只能记录今天（<strong>" + esc(today) + "</strong>）的学习时长。是否先回到今天再开始计时？</p>",
+        [
+          { label: "取消", cls: "btn-secondary" },
+          { label: "回到今天", cls: "btn-primary", onClick: function () { ctx.store.uiMutate(function (st) { st.selectedDate = ""; }); } }
+        ]
+      );
+      return;
+    }
+    var willStart = !ctx.store.state.timer.running;
+    if (willStart) ui.deskTimerFinished = false;
+    ctx.store.mutate(function (st) {
+      if (st.timer.running) {
+        st.timer.accumulatedSec = getTimerElapsedSeconds(st.timer);
+        st.timer.running = false;
+        st.timer.startedAt = null;
+      } else {
+        if (!st.timer.date) st.timer.date = today;
+        st.timer.running = true;
+        st.timer.startedAt = Date.now();
+      }
+    });
+    showToast(willStart ? "计时中" : "已暂停计时", { target: "timer-feedback", tone: "info" });
+  }
+
+  function commitGenericTimer() {
+    var ctx = appState.ctx;
+    if (!ctx || !ctx.store) return;
+    var tm = ctx.store.state.timer;
+    var elapsedSec = getTimerElapsedSeconds(tm);
+    var mins = S.roundElapsedSecondsToMinutes(elapsedSec);
+    if (mins < 1) {
+      showToast("未满 1 分钟（还差 " + Math.max(1, 60 - elapsedSec) + " 秒），无法记为 0 分钟", { target: "timer-feedback", tone: "warn" });
+      return;
+    }
+    var today = S.todayIso();
+    var startDate = (tm.date && P.isValidIsoDate(tm.date)) ? tm.date : today;
+
+    // Midnight rollover or > 1 day confirmation (Spec 2.3 & 3.3)
+    if (startDate !== today || mins > 1440) {
+      var d1 = startDate;
+      var d2 = today;
+      var def1 = Math.min(mins, 1440);
+      var def2 = Math.max(0, mins - def1);
+      openModal(
+        "确认跨日或长时计时拆分",
+        '<p style="margin:0 0 8px;">本轮共计时 <strong>' + mins + ' 分钟</strong>（开始于 ' + esc(d1) + '）。请确认拆分到各日期的分钟数（合计须等于 ' + mins + ' 分钟）：</p>' +
+        '<div class="grid-2" style="gap:8px;">' +
+          '<label class="field-group"><span class="field-label">' + esc(d1) + '（分钟）</span><input id="g-split-m1" type="number" min="0" max="1440" class="input input-sm mono" value="' + def1 + '"></label>' +
+          '<label class="field-group"><span class="field-label">' + esc(d2) + '（分钟）</span><input id="g-split-m2" type="number" min="0" max="1440" class="input input-sm mono" value="' + def2 + '"></label>' +
+        '</div>',
+        [
+          { label: "取消", cls: "btn-secondary" },
+          { label: "确认保存全部", cls: "btn-primary", keepOpen: true, onClick: function () {
+            var m1 = parseInt(($("g-split-m1") && $("g-split-m1").value) || "0", 10);
+            var m2 = parseInt(($("g-split-m2") && $("g-split-m2").value) || "0", 10);
+            if (!Number.isInteger(m1) || !Number.isInteger(m2) || m1 < 0 || m2 < 0 || (m1 + m2) !== mins) {
+              $("modal-error").textContent = "两日分钟数之和必须严格等于 " + mins + " 分钟。";
+              $("modal-error").hidden = false;
+              return;
+            }
+            var entries = [];
+            if (m1 > 0) entries.push({ date: d1, minutes: m1 });
+            if (m2 > 0) entries.push({ date: d2, minutes: m2 });
+            for (var i = 0; i < entries.length; i++) {
+              var chk = S.validateNewGenericLog(ctx.plan, ctx.store.state, { date: entries[i].date, kind: "study", trackId: tm.trackId, taskId: tm.taskId, minutes: entries[i].minutes }, today);
+              if (!chk.ok) {
+                $("modal-error").textContent = chk.error;
+                $("modal-error").hidden = false;
+                return;
+              }
+            }
+            var nowIso = new Date().toISOString();
+            var tObj = tm.taskId ? ctx.plan.tasksById[tm.taskId] : null;
+            ctx.store.mutate(function (st) {
+              entries.forEach(function (ent) {
+                st.timeLogs.push({
+                  id: S.generateId("l_"), date: ent.date, kind: "study", trackId: tm.trackId, taskId: tm.taskId || null,
+                  minutes: ent.minutes, note: tObj ? ("计时 · " + tObj.title) : "专注计时", createdAt: nowIso, updatedAt: nowIso
+                });
+              });
+              st.timer.running = false; st.timer.startedAt = null; st.timer.accumulatedSec = 0; st.timer.date = null; st.timer.taskId = null;
+            });
+            ui.deskTimerFinished = false;
+            closeModal();
+            showToast("已按日拆分保存共 " + P.formatMinutesZh(mins), { target: "timer-feedback", tone: "ok" });
+          }}
+        ]
+      );
+      return;
+    }
+
+    var v = S.validateNewGenericLog(ctx.plan, ctx.store.state, { date: startDate, kind: "study", trackId: tm.trackId, taskId: tm.taskId, minutes: mins }, today);
+    if (!v.ok) { showToast(v.error, { target: "timer-feedback", tone: "danger", persist: true }); return; }
+
+    var tObj2 = tm.taskId ? ctx.plan.tasksById[tm.taskId] : null;
+    var nowIso2 = new Date().toISOString();
+    ctx.store.mutate(function (st) {
+      st.timeLogs.push({
+        id: S.generateId("l_"), date: startDate, kind: "study", trackId: tm.trackId, taskId: tm.taskId || null,
+        minutes: mins, note: tObj2 ? ("计时 · " + tObj2.title) : "专注计时", createdAt: nowIso2, updatedAt: nowIso2
+      });
+      st.timer.running = false; st.timer.startedAt = null; st.timer.accumulatedSec = 0; st.timer.date = null; st.timer.taskId = null;
+    });
+    ctx.store.flushNow().then(function (r) {
+      if (r && r.ok) {
+        ui.deskTimerFinished = false;
+        showToast("已保存 " + P.formatMinutesZh(mins), { target: "timer-feedback", tone: "ok" });
+      }
+    });
+  }
+
+  function focusGenericTask(taskId) {
+    var ctx = appState.ctx;
+    if (!ctx || !ctx.store) return;
+    var task = ctx.plan.tasksById[taskId];
+    if (!task) return;
+    var tm = ctx.store.state.timer;
+    if (tm.running && tm.taskId === taskId) {
+      ctx.store.mutate(function (st) {
+        st.timer.accumulatedSec = getTimerElapsedSeconds(st.timer);
+        st.timer.running = false; st.timer.startedAt = null;
+      });
+      showToast("已暂停计时：" + task.title, { target: "timer-feedback", tone: "info" });
+      return;
+    }
+    var prevSec = getTimerElapsedSeconds(tm);
+    if (prevSec > 0 && tm.taskId && tm.taskId !== taskId) {
+      openModal(
+        "已有未保存的计时（" + formatHms(prevSec) + "）",
+        "<p>切换任务前，请选择如何处理上一项未保存的计时（不会自动转移到新任务）：</p>",
+        [
+          { label: "继续原任务", cls: "btn-secondary", defaultFocus: true },
+          { label: "保存上一项", cls: "btn-primary", onClick: function () { commitGenericTimer(); } },
+          { label: "放弃这段计时", cls: "btn-danger", keepOpen: true, onClick: function () {
+            openModal("确认放弃这段计时吗？", "<p>将清零已计的 <strong>" + esc(formatHms(prevSec)) + "</strong> 并切换到「" + esc(task.title) + "」。</p>", [
+              { label: "取消", cls: "btn-secondary" },
+              { label: "确认放弃并切换", cls: "btn-danger", onClick: function () {
+                ctx.store.mutate(function (st) {
+                  st.timer.accumulatedSec = 0; st.timer.taskId = task.id; st.timer.trackId = task.trackId;
+                  st.timer.date = S.todayIso(); st.timer.running = true; st.timer.startedAt = Date.now();
+                });
+              }}
+            ]);
+          }}
+        ]
+      );
+      return;
+    }
+    var today = S.todayIso();
+    if (!ctx.plan.periodAt(today)) { showToast("今天不在计划范围内，不能开始计时", { tone: "warn" }); return; }
+    ui.deskTimerFinished = false;
+    ctx.store.mutate(function (st) {
+      st.timer.taskId = task.id; st.timer.trackId = task.trackId;
+      if (!st.timer.date) st.timer.date = today;
+      st.timer.running = true; st.timer.startedAt = Date.now();
+    });
+    showToast("开始计时：" + task.title, { target: "timer-feedback", tone: "ok" });
+  }
+
+  function openGenericFinishDayModal() {
+    var ctx = appState.ctx;
+    if (!ctx || !ctx.store) return;
+    var gm = S.computeGenericMetrics(ctx.plan, ctx.store.state);
+    var noteObj = ctx.store.state.dailyNotes[gm.date] || { win: "", blocker: "" };
+    var kpiThird = gm.totals.pct !== null
+      ? ('<span>累计目标</span><strong class="mono">' + gm.totals.pct + '%</strong>')
+      : ('<span>完成任务</span><strong class="mono">' + gm.tasks.done + '/' + gm.tasks.total + '</strong>');
+    var html =
+      '<div class="fd-kpi-row">' +
+        '<div class="fd-kpi"><span>当日计入</span><strong class="mono">' + esc(P.formatMinutesZh(gm.today.creditedMinutes)) + '</strong></div>' +
+        '<div class="fd-kpi"><span>连续记录</span><strong class="mono">' + gm.streak.current + ' 天</strong></div>' +
+        '<div class="fd-kpi">' + kpiThird + '</div>' +
+      '</div>' +
+      '<div class="field-group" style="margin-top:10px;"><label class="field-label" for="gfd-win">今天完成了什么？</label><textarea id="gfd-win" class="textarea" maxlength="1000">' + esc(noteObj.win) + '</textarea></div>' +
+      '<div class="field-group" style="margin-top:8px;"><label class="field-label" for="gfd-blocker">下一步或卡点</label><textarea id="gfd-blocker" class="textarea" maxlength="1000">' + esc(noteObj.blocker) + '</textarea></div>';
+    openModal(formatZhDate(gm.date) + " 学习小结", html, [
+      { label: "只保存小结", cls: "btn-secondary", onClick: function () {
+        var win = ($("gfd-win") && $("gfd-win").value || "").trim();
+        var blk = ($("gfd-blocker") && $("gfd-blocker").value || "").trim();
+        ctx.store.mutate(function (st) { st.dailyNotes[gm.date] = { win: win, blocker: blk }; });
+        showToast("学习小结已保存", { tone: "ok" });
+      }},
+      { label: "保存并去分享页", cls: "btn-primary", onClick: function () {
+        var win = ($("gfd-win") && $("gfd-win").value || "").trim();
+        var blk = ($("gfd-blocker") && $("gfd-blocker").value || "").trim();
+        ctx.store.mutate(function (st) { st.dailyNotes[gm.date] = { win: win, blocker: blk }; });
+        switchView("feishu");
+      }}
+    ]);
+  }
+
+  function handleGenericClick(e) {
+    var ctx = appState.ctx;
+    if (!ctx || !ctx.store) return false;
+    var plan = ctx.plan;
+    var t = e.target;
+
+    // Shared view handlers (work for both generic & builtin_copy)
+    if (t.id === "btn-g-share-settings") { ui.gShareSettingsOpen = !ui.gShareSettingsOpen; render(); return true; }
+    if (t.id === "btn-g-import-daily-note") {
+      var mNow = plan.mode === "generic" ? S.computeGenericMetrics(plan, ctx.store.state) : S.computeMetrics(ctx.store.state, DATA);
+      var dStr = plan.mode === "generic" ? mNow.date : mNow.effDate;
+      var dn = ctx.store.state.dailyNotes[dStr] || { win: "", blocker: "" };
+      ui.gShareSummary = (dn.win || "").slice(0, 360);
+      ui.gShareBlocker = (dn.blocker || "").slice(0, 240);
+      ui.gShareEdited.summary = true; ui.gShareEdited.blocker = true;
+      ui.gShareDrySnapshot = null;
+      render();
+      return true;
+    }
+    if (t.id === "btn-g-share-copy") {
+      var mCp = plan.mode === "generic" ? S.computeGenericMetrics(plan, ctx.store.state) : S.computeMetrics(ctx.store.state, DATA);
+      var sCp = buildSharedSummary(ctx, mCp);
+      var txt = [
+        "学习进度 · " + (sCp.memberName || "成员") + "（" + sCp.date + "）",
+        "学习方向：" + (sCp.mainTrack || "综合练习") + " ｜ 计入时长：" + sCp.effectiveHours + " 小时",
+        "完成摘要：" + (sCp.completedSummary || "（未填写）"),
+        "当前卡点：" + (sCp.blocker || "暂无")
+      ].join("\n");
+      copyTextWithFeedback(txt, "6 项摘要已复制（未发群）", "摘要");
+      return true;
+    }
+    if (t.id === "btn-g-share-dry") { runGenericShare(true); return true; }
+    if (t.id === "btn-g-share-send") { runGenericShare(false); return true; }
+
+    if (plan.mode !== "generic") return false;
+
+    if (t.id === "btn-g-reset-date") { ctx.store.uiMutate(function (st) { st.selectedDate = ""; }); return true; }
+    var setDateBtn = t.closest("[data-g-set-date]");
+    if (setDateBtn) { ctx.store.uiMutate(function (st) { st.selectedDate = setDateBtn.getAttribute("data-g-set-date") || ""; }); return true; }
+    if (t.id === "btn-g-finish-day" || t.id === "btn-g-finish-day-top") { openGenericFinishDayModal(); return true; }
+    if (t.id === "btn-g-toggle-tasks") { ui.gShowAllTodayTasks = !ui.gShowAllTodayTasks; render(); return true; }
+    if (t.id === "btn-g-open-add-task") { ui.gAddTaskOpen = !ui.gAddTaskOpen; render(); if (ui.gAddTaskOpen && $("g-add-task-title")) $("g-add-task-title").focus(); return true; }
+    if (t.id === "btn-g-save-new-task") {
+      var titleRaw = ($("g-add-task-title") && $("g-add-task-title").value) || "";
+      var trId = ($("g-add-task-track") && $("g-add-task-track").value) || plan.tracks[0].id;
+      var dueVal = ($("g-add-task-due") && $("g-add-task-due").value) || "";
+      var reqVal = !!($("g-add-task-req") && $("g-add-task-req").checked);
+      var nextDef = JSON.parse(JSON.stringify(ctx.store.instance.plan));
+      var usedIds = Object.create(null);
+      nextDef.tasks.forEach(function (x) { usedIds[x.id] = true; });
+      var seq = nextDef.tasks.length + 1;
+      while (usedIds["t" + seq]) seq++;
+      var newTk = { id: "t" + seq, title: titleRaw.trim(), trackId: trId, required: reqVal };
+      if (dueVal) newTk.due = dueVal;
+      nextDef.tasks.push(newTk);
+      var val = P.validatePlan(nextDef);
+      if (!val.ok) { showToast(val.issues[0] ? val.issues[0].message : "任务信息有误", { tone: "danger", persist: true }); return true; }
+      var nextComp = P.compilePlan(val.plan, ctx.permissions);
+      ui.gAddTaskOpen = false;
+      ctx.store.updatePlanDefinition(val.plan, nextComp).then(function (r) {
+        if (r && r.ok) showToast("已添加新任务", { tone: "ok" });
+      });
+      return true;
+    }
+
+    // Quick 25m one-tap & per-log undo
+    if (t.id === "btn-g-quick25") {
+      var gmNow = S.computeGenericMetrics(plan, ctx.store.state);
+      var trackId25 = t.getAttribute("data-q25-track") || plan.tracks[0].id;
+      var chk25 = S.validateNewGenericLog(plan, ctx.store.state, { date: gmNow.date, kind: "study", trackId: trackId25, minutes: 25 }, S.todayIso());
+      if (!chk25.ok) { showToast(chk25.error, { target: "quick-feedback", tone: "danger", persist: true }); return true; }
+      var lid25 = S.generateId("l_");
+      var now25 = new Date().toISOString();
+      var trName25 = (plan.tracksById[trackId25] && plan.tracksById[trackId25].name) || "学习";
+      ctx.store.mutate(function (st) {
+        st.timeLogs.push({ id: lid25, date: gmNow.date, kind: "study", trackId: trackId25, taskId: null, minutes: 25, note: "快速记 25 分钟", createdAt: now25, updatedAt: now25 });
+      });
+      ctx.store.flushNow().then(function (res) {
+        if (res && res.ok) {
+          ui.gQuick25Undo = { logId: lid25, instanceId: ctx.id, revision: res.revision, label: gmNow.date + " · " + trName25 + " +25分钟" };
+          render();
+          showToast("已记录 " + gmNow.date + " · " + trName25 + " · 25 分钟", { target: "quick-feedback", tone: "ok" });
+        }
+      });
+      return true;
+    }
+    if (t.id === "btn-g-undo-q25") {
+      var u = ui.gQuick25Undo;
+      if (!u || u.instanceId !== ctx.id) return true;
+      ctx.store.mutate(function (st) { st.timeLogs = st.timeLogs.filter(function (l) { return l.id !== u.logId; }); });
+      ui.gQuick25Undo = null;
+      showToast("已撤销该笔 25 分钟记录（任务状态保留）", { target: "quick-feedback", tone: "info" });
+      return true;
+    }
+
+    if (t.id === "btn-g-quick-log") {
+      var gmQ = S.computeGenericMetrics(plan, ctx.store.state);
+      var rawDur = ($("g-quick-dur") && $("g-quick-dur").value) || "";
+      var parsedDur = P.parseDurationInputToMinutes(rawDur);
+      if (!parsedDur.ok || !parsedDur.value) { showToast(parsedDur.error || "请输入有效时长", { target: "quick-feedback", tone: "danger", persist: true }); return true; }
+      var trSel = ($("g-quick-track") && $("g-quick-track").value) || plan.tracks[0].id;
+      var isBuf = trSel === "__buffer__";
+      var noteVal = (($("g-quick-note") && $("g-quick-note").value) || "").trim().slice(0, 500);
+      var chk = S.validateNewGenericLog(plan, ctx.store.state, { date: gmQ.date, kind: isBuf ? "buffer" : "study", trackId: isBuf ? null : trSel, minutes: parsedDur.value }, S.todayIso());
+      if (!chk.ok) { showToast(chk.error, { target: "quick-feedback", tone: "danger", persist: true }); return true; }
+      var nowQ = new Date().toISOString();
+      ctx.store.mutate(function (st) {
+        st.timeLogs.push({ id: S.generateId("l_"), date: gmQ.date, kind: isBuf ? "buffer" : "study", trackId: isBuf ? null : trSel, taskId: null, minutes: parsedDur.value, note: noteVal, createdAt: nowQ, updatedAt: nowQ });
+      });
+      if ($("g-quick-note")) $("g-quick-note").value = "";
+      showToast("已保存 " + P.formatMinutesZh(parsedDur.value), { target: "quick-feedback", tone: "ok" });
+      return true;
+    }
+
+    var delLogBtn = t.closest("[data-g-del-log]");
+    if (delLogBtn) {
+      var lid = delLogBtn.getAttribute("data-g-del-log");
+      ctx.store.mutate(function (st) { st.timeLogs = st.timeLogs.filter(function (l) { return l.id !== lid; }); });
+      showToast("已删除该条学习记录", { tone: "info" });
+      return true;
+    }
+
+    var focusBtn = t.closest("[data-g-focus-task]");
+    if (focusBtn) { focusGenericTask(focusBtn.getAttribute("data-g-focus-task")); return true; }
+    if (t.id === "btn-g-timer-clear-task") { ctx.store.mutate(function (st) { st.timer.taskId = null; }); return true; }
+    if (t.id === "btn-g-timer-toggle") { toggleGenericTimerRunning(); return true; }
+    if (t.id === "btn-timer-commit") { commitGenericTimer(); return true; }
+    if (t.id === "btn-g-timer-reset") {
+      ui.deskTimerFinished = false;
+      ctx.store.mutate(function (st) { st.timer.running = false; st.timer.startedAt = null; st.timer.accumulatedSec = 0; st.timer.date = null; st.timer.taskId = null; });
+      showToast("已清空计时", { target: "timer-feedback", tone: "info" });
+      return true;
+    }
+    var gPreset = t.closest("[data-g-preset]");
+    if (gPreset) {
+      var pVal = gPreset.getAttribute("data-g-preset");
+      var applyP = function () {
+        ui.deskTimerFinished = false;
+        ctx.store.mutate(function (st) {
+          st.timer.running = false; st.timer.startedAt = null; st.timer.accumulatedSec = 0; st.timer.date = null;
+          st.timer.mode = pVal === "free" ? "stopwatch" : "countdown";
+          st.timer.targetSeconds = pVal === "free" ? 0 : (parseInt(pVal, 10) * 60);
+        });
+      };
+      if (getTimerElapsedSeconds(ctx.store.state.timer) > 0) {
+        openModal("切换预设会清空本轮计时吗？", "<p>当前有未保存计时，切换模式将清零。</p>", [
+          { label: "取消", cls: "btn-secondary" }, { label: "清空并切换", cls: "btn-primary", onClick: applyP }
+        ]);
+      } else applyP();
+      return true;
+    }
+
+    // Schedule / Calendar / Plan Edit
+    var schedF = t.closest("[data-g-sched-filter]");
+    if (schedF) { ui.scheduleFilter = schedF.getAttribute("data-g-sched-filter"); render(); return true; }
+    var calPage = t.closest("[data-g-cal-page]");
+    if (calPage) { ui.gCalendarPage = parseInt(calPage.getAttribute("data-g-cal-page"), 10); render(); return true; }
+    var calDate = t.closest("[data-g-cal-date]");
+    if (calDate) { ctx.store.uiMutate(function (st) { st.selectedDate = calDate.getAttribute("data-g-cal-date"); st.activeView = "today"; }); return true; }
+    if (t.id === "btn-g-show-all-periods") { ui.folds["g-all-periods"] = true; render(); return true; }
+    if (t.id === "btn-g-export-tpl") { exportPlanTemplateFlow(ctx.plan); return true; }
+    var editPlanBtn = t.closest("[data-g-edit-plan]");
+    if (editPlanBtn) { openPlanEditorForActive(editPlanBtn.getAttribute("data-g-edit-plan")); return true; }
+
+    // Events & Notebook
+    var evTab = t.closest("[data-g-ev-tab]");
+    if (evTab) { ui.gEventsTab = evTab.getAttribute("data-g-ev-tab"); render(); return true; }
+    var evExp = t.closest("[data-g-ev-expand]");
+    if (evExp) { var eid = evExp.getAttribute("data-g-ev-expand"); ui.gExpandedEventId = ui.gExpandedEventId === eid ? null : eid; render(); return true; }
+    var exTimer = t.closest("[data-g-exam-timer]");
+    if (exTimer) {
+      var exObj = plan.eventsById[exTimer.getAttribute("data-g-exam-timer")];
+      if (exObj && exObj.limitMinutes) {
+        ctx.store.mutate(function (st) {
+          st.timer.mode = "countdown"; st.timer.targetSeconds = exObj.limitMinutes * 60;
+          st.timer.running = false; st.timer.startedAt = null; st.timer.accumulatedSec = 0; st.timer.date = null;
+          if (exObj.trackId && plan.tracksById[exObj.trackId]) st.timer.trackId = exObj.trackId;
+          st.activeView = "today";
+        });
+        showToast("已设为「" + exObj.title + "」限时 " + exObj.limitMinutes + " 分钟", { tone: "ok" });
+      }
+      return true;
+    }
+    var mkF = t.closest("[data-g-mk-filter]");
+    if (mkF) { ui.gMistakeFilter = mkF.getAttribute("data-g-mk-filter"); render(); return true; }
+    if (t.id === "btn-g-mk-unmastered") { ui.gMistakeOnlyUnmastered = !ui.gMistakeOnlyUnmastered; render(); return true; }
+    if (t.id === "btn-g-add-mistake") {
+      var mkTitle = (($("g-mk-title") && $("g-mk-title").value) || "").trim();
+      var mkReason = (($("g-mk-reason") && $("g-mk-reason").value) || "").trim();
+      var mkTopic = ($("g-mk-topic") && $("g-mk-topic").value) || null;
+      if (!mkTitle) { showToast("请先填写错题名称", { target: "mistake-feedback", tone: "warn" }); return true; }
+      var nowM = new Date().toISOString();
+      ctx.store.mutate(function (st) {
+        st.mistakes.unshift({ id: S.generateId("m_"), topicId: mkTopic || null, eventId: null, title: mkTitle.slice(0, 160), reason: mkReason.slice(0, 2000), mastered: false, createdAt: nowM, updatedAt: nowM });
+      });
+      showToast("错题已保存", { target: "mistake-feedback", tone: "ok" });
+      return true;
+    }
+    var mkDel = t.closest("[data-g-mk-del]");
+    if (mkDel) {
+      var mid = mkDel.getAttribute("data-g-mk-del");
+      ctx.store.mutate(function (st) { st.mistakes = st.mistakes.filter(function (m) { return m.id !== mid; }); });
+      return true;
+    }
+    return false;
+  }
+
+  function handleGenericInput(e) {
+    var el = e.target;
+    if (el.id === "g-share-member") { ui.gShareMember = el.value; ui.gShareDrySnapshot = null; return true; }
+    if (el.id === "g-share-track") { ui.gShareTrack = el.value; ui.gShareEdited.track = true; ui.gShareDrySnapshot = null; return true; }
+    if (el.id === "g-share-summary") { ui.gShareSummary = el.value; ui.gShareEdited.summary = true; ui.gShareDrySnapshot = null; return true; }
+    if (el.id === "g-share-blocker") { ui.gShareBlocker = el.value; ui.gShareEdited.blocker = true; ui.gShareDrySnapshot = null; return true; }
+    return false;
+  }
+
+  function handleGenericChange(e) {
+    var ctx = appState.ctx;
+    if (!ctx || !ctx.store) return false;
+    var el = e.target;
+
+    if (el.id === "g-share-channel") { ui.gShareChannel = el.value; ui.gShareDrySnapshot = null; render(); return true; }
+    if (ctx.plan.mode !== "generic") return false;
+
+    if (el.id === "g-eff-date") { ctx.store.uiMutate(function (st) { st.selectedDate = el.value; }); return true; }
+    if (el.id === "g-timer-track") { ctx.store.mutate(function (st) { st.timer.trackId = el.value; }); return true; }
+    if (el.hasAttribute("data-g-task-toggle")) {
+      var tid = el.getAttribute("data-g-task-toggle");
+      ctx.store.mutate(function (st) { st.tasks[tid] = { status: el.checked ? "done" : "todo", updatedAt: new Date().toISOString() }; });
+      return true;
+    }
+    if (el.hasAttribute("data-g-daily")) {
+      var df = el.getAttribute("data-g-daily");
+      var dCur = S.computeGenericMetrics(ctx.plan, ctx.store.state).date;
+      commitField(function (st) {
+        if (!st.dailyNotes[dCur]) st.dailyNotes[dCur] = { win: "", blocker: "" };
+        st.dailyNotes[dCur][df] = el.value.slice(0, 1000);
+      });
+      return true;
+    }
+    if (el.hasAttribute("data-g-ev-done")) {
+      var eid = el.getAttribute("data-g-ev-done");
+      ctx.store.mutate(function (st) {
+        if (!st.events[eid]) st.events[eid] = { completed: false, actualDate: null, elapsedMinutes: null, score: null, note: "" };
+        st.events[eid].completed = !!el.checked;
+      });
+      return true;
+    }
+    if (el.hasAttribute("data-g-ev-field")) {
+      var parts = el.getAttribute("data-g-ev-field").split(":");
+      var evId = parts[0], field = parts[1];
+      var evDef = ctx.plan.eventsById[evId];
+      commitField(function (st) {
+        if (!st.events[evId]) st.events[evId] = { completed: false, actualDate: null, elapsedMinutes: null, score: null, note: "" };
+        if (field === "score") {
+          if (el.value === "") st.events[evId].score = null;
+          else {
+            var sc = Number(el.value);
+            if (Number.isFinite(sc) && sc >= 0 && (evDef.maxScore === null || sc <= evDef.maxScore)) {
+              st.events[evId].score = Math.round(sc * 100) / 100;
+            }
+          }
+        } else if (field === "elapsedMinutes") {
+          if (el.value === "") st.events[evId].elapsedMinutes = null;
+          else {
+            var em = parseInt(el.value, 10);
+            if (Number.isInteger(em) && em >= 1 && em <= 1440) st.events[evId].elapsedMinutes = em;
+          }
+        } else if (field === "actualDate") {
+          st.events[evId].actualDate = (el.value && P.isValidIsoDate(el.value) && el.value <= S.todayIso()) ? el.value : null;
+        } else {
+          st.events[evId][field] = el.value.slice(0, 2000);
+        }
+      });
+      return true;
+    }
+    if (el.hasAttribute("data-g-mk-toggle")) {
+      var mid = el.getAttribute("data-g-mk-toggle");
+      ctx.store.mutate(function (st) { st.mistakes.forEach(function (m) { if (m.id === mid) m.mastered = !!el.checked; }); });
+      return true;
+    }
+    return false;
+  }
+
+  /* =========================================================================
+   * P1 ZERO-FRICTION IMPORT, 3-LAYER PREVIEW/EDITOR & PLAN PICKER (P1 + P2)
+   * ========================================================================= */
+
+  var SAMPLE_SYNTAX_TEXT = "# 期末复习\n## 高数\n- [ ] ! 重做积分错题\n- [x] 整理公式卡\n## 英语\n1. 阅读一篇真题 @2028-02-29";
+
+  function nextSeqId(items, prefix) {
+    var used = Object.create(null);
+    (items || []).forEach(function (x) { if (x && x.id) used[x.id] = true; });
+    var n = (items || []).length + 1;
+    while (used[prefix + n]) n++;
+    return prefix + n;
+  }
+
+  function createEmptyDraft(opts) {
+    var o = opts || {};
+    var frozenToday = S.todayIso();
+    return {
+      stage: "input", // "input" | "preview" | "saving"
+      source: o.source || "text", // "text" | "file" | "edit"
+      editingInstanceId: o.editingInstanceId || null,
+      focusSection: o.focusSection || "",
+      frozenToday: frozenToday,
+      rawText: o.rawText || "",
+      lastParsedRaw: null,
+      allowEmptyTasks: !!o.allowEmptyTasks,
+      parserOpts: {
+        tabAsSingleRow: false,
+        h3Modes: Object.create(null),
+        skipDuplicateLines: Object.create(null),
+        dateLiteralLines: Object.create(null),
+        lineDateOverrides: Object.create(null)
+      },
+      plan: o.plan || null,
+      rows: [],
+      lineMap: Object.create(null),
+      parserIssues: [],
+      issues: [],
+      taskPage: 0,
+      selectedTaskIds: Object.create(null),
+      expandedTaskId: null,
+      pendingInstanceId: null,
+      dirty: !!o.dirty,
+      persistError: ""
+    };
+  }
+
+  function revalidateDraft(d) {
+    if (!d || !d.plan) return;
+    if (d.plan.mode === "builtin") {
+      var vb = P.validatePlan(d.plan);
+      d.issues = vb.issues;
+      return;
+    }
+    var val = P.validatePlan(d.plan, { lineMap: d.lineMap });
+    var warnings = (d.parserIssues || []).filter(function (x) { return x.severity === "warning"; });
+    var parseErrors = (d.parserIssues || []).filter(function (x) { return x.severity === "error"; });
+    d.issues = parseErrors.concat(val.issues).concat(warnings);
+  }
+
+  function parseRawIntoDraft(d) {
+    var res = P.parseChecklist(d.rawText, {
+      today: d.frozenToday,
+      start: d.frozenToday,
+      end: P.addIsoDays(d.frozenToday, 6),
+      allowEmptyTasks: d.allowEmptyTasks,
+      tabAsSingleRow: d.parserOpts.tabAsSingleRow,
+      h3Modes: d.parserOpts.h3Modes,
+      skipDuplicateLines: d.parserOpts.skipDuplicateLines,
+      dateLiteralLines: d.parserOpts.dateLiteralLines,
+      lineDateOverrides: d.parserOpts.lineDateOverrides
+    });
+    d.lastParsedRaw = d.rawText;
+    if (res.kind === "json_error") {
+      d.plan = null;
+      d.rows = [];
+      d.parserIssues = res.issues;
+      d.issues = res.issues;
+      return { ok: false, isBackupFile: !!res.isBackupFile };
+    }
+    if (res.kind === "json") {
+      if (res.draft && res.draft.mode === "builtin") {
+        appState.draft = null;
+        appState.overlayMode = "preview_builtin";
+        render();
+        return { ok: true, isBuiltin: true };
+      }
+      d.plan = res.draft || res.rawJson;
+      d.rows = [];
+      d.lineMap = Object.create(null);
+      d.parserIssues = [];
+      d.issues = res.issues;
+      return { ok: true };
+    }
+    if (res.kind === "error") {
+      d.plan = null;
+      d.rows = res.rows || [];
+      d.parserIssues = res.issues;
+      d.issues = res.issues;
+      return { ok: false };
+    }
+    d.plan = res.draft;
+    d.rows = res.rows || [];
+    d.lineMap = res.lineMap || Object.create(null);
+    d.parserIssues = (res.issues || []).filter(function (x) {
+      return x.code === "ALREADY_CHECKED" || x.code === "DUPLICATE" || x.code === "H3_AS_TASK" || x.code === "MULTI_COLUMN" || x.code === "BAD_DATE" || x.code === "EMPTY_TASK" || x.code === "EMPTY_HEADING" || x.code === "EMPTY_TRACK" || x.code === "DUPLICATE_TITLE" || x.code === "NO_TASKS";
+    });
+    d.issues = res.issues || [];
+    return { ok: true };
+  }
+
+  function startNewPlanFlow(isInitialFresh) {
+    if (isOperationBusy()) { showToast("当前操作完成后再新建", { tone: "warn" }); return; }
+    appState.draft = createEmptyDraft({ source: "text", dirty: false });
+    appState.overlayMode = "onboarding";
+    render();
+    if (!isInitialFresh && $("plan-raw-input")) $("plan-raw-input").focus();
+  }
+
+  function openDraftFromText(rawText, source) {
+    var d = createEmptyDraft({ source: source || "file", rawText: rawText, dirty: true });
+    var r = parseRawIntoDraft(d);
+    if (r.isBuiltin) return;
+    appState.draft = d;
+    if (d.plan) {
+      d.stage = "preview";
+      appState.overlayMode = "preview";
+    } else {
+      d.stage = "input";
+      appState.overlayMode = "onboarding";
+    }
+    render();
+  }
+
+  function openPlanEditorForActive(focusSection) {
+    var ctx = appState.ctx;
+    if (!ctx || !ctx.store || ctx.plan.mode !== "generic") {
+      showToast("内置示范定义不可修改，请新建空白副本或通用计划", { tone: "warn" });
+      return;
+    }
+    var planCopy = JSON.parse(JSON.stringify(ctx.store.instance.plan));
+    var d = createEmptyDraft({ source: "edit", editingInstanceId: ctx.id, focusSection: focusSection || "", plan: planCopy, dirty: false });
+    d.stage = "preview";
+    if (focusSection === "notebook") {
+      d.plan.notebook = d.plan.notebook || { enabled: true, topics: [] };
+      d.plan.notebook.enabled = true;
+      d.dirty = true;
+    }
+    revalidateDraft(d);
+    appState.draft = d;
+    appState.overlayMode = "preview";
+    render();
+  }
+
+  function handlePlanFileSelected(file) {
+    if (file.size > P.MAX_TEMPLATE_BYTES) {
+      showToast("文件太大（上限 512 KiB，当前 " + Math.ceil(file.size / 1024) + " KiB）", { tone: "danger", persist: true });
+      return;
+    }
+    var capEpoch = appState.ctx ? appState.ctx.epoch : appState.epoch;
+    var reader = new FileReader();
+    reader.onload = function () {
+      if ((appState.ctx ? appState.ctx.epoch : appState.epoch) !== capEpoch) return;
+      var buf = reader.result;
+      var text = "";
+      try {
+        text = new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(buf));
+      } catch (e) {
+        showToast("文件不是有效的 UTF-8 编码，请重新保存后再试", { tone: "danger", persist: true });
+        return;
+      }
+      var isJsonExt = /\.json$/i.test(file.name || "");
+      if (isJsonExt) {
+        var dec = P.decodePlanFile(text);
+        if (!dec.ok) {
+          if (dec.isBackupFile) {
+            openModal("这是个人备份，不是计划模板", "<p>这份文件包含个人学习记录。请去「从备份恢复」重新选择（不会自动覆盖现有计划）。</p>", [
+              { label: "知道了", cls: "btn-primary" }
+            ]);
+          } else {
+            showToast((dec.issues[0] && dec.issues[0].message) || "JSON 模板格式错误", { tone: "danger", persist: true });
+          }
+          return;
+        }
+        openDraftFromText(text, "file");
+        return;
+      }
+      openDraftFromText(text, "file");
+    };
+    reader.readAsArrayBuffer(file);
+  }
+
+  function openPlanPicker() {
+    if (isOperationBusy()) { showToast("当前操作完成后再切换", { tone: "warn" }); return; }
+    if (appState.overlayMode === "onboarding" || appState.overlayMode === "preview") {
+      tryLeaveOverlay(function () {
+        refreshPlanListMeta().then(function () { appState.overlayMode = "picker"; render(); });
+      });
+      return;
+    }
+    refreshPlanListMeta().then(function () {
+      appState.overlayMode = "picker";
+      render();
+    });
+  }
+
+  function renderOnboardingView() {
+    var d = appState.draft || createEmptyDraft();
+    var hasBack = hasActivePlan();
+    var errIssues = (d.issues || []).filter(function (x) { return x.severity === "error"; });
+    var issueHtml = errIssues.length > 0
+      ? '<div class="plan-issues">' + errIssues.map(function (iss) {
+          var fixBtn = iss.action === "goto_restore"
+            ? '<button type="button" class="btn btn-secondary btn-xs" data-ov-action="open_restore">去从备份恢复</button>'
+            : (iss.action === "tab_as_row"
+                ? '<button type="button" class="btn btn-secondary btn-xs" data-ov-action="tab_as_row">把整行当任务</button>'
+                : (iss.action === "allow_empty"
+                    ? '<button type="button" class="btn btn-secondary btn-xs" data-ov-action="toggle_empty_go">只记时长，先不加任务</button>'
+                    : ''));
+          return '<div class="plan-issue-item is-error"><span class="plan-issue-msg">' + (iss.line ? ('第 ' + iss.line + ' 行：') : '') + esc(iss.message) + '</span>' + fixBtn + '</div>';
+        }).join("") + '</div>'
+      : '';
+
+    return (
+      '<div class="plan-start">' +
+        '<section class="card">' +
+          '<div class="card-header">' +
+            '<div><h1 class="view-title" style="margin:0;">把要做的事粘进来，每行一件</h1><p class="view-sub" style="margin:4px 0 0;">从备忘录、聊天记录或 Markdown 直接粘贴，零门槛开始计时和打卡（完全离线）。</p></div>' +
+            (hasBack ? '<button type="button" class="btn btn-ghost btn-sm" data-ov-action="cancel_overlay">返回当前计划</button>' : '') +
+          '</div>' +
+          '<textarea id="plan-raw-input" class="textarea plan-start-textarea" placeholder="示例：\n背完 30 个英语单词\n刷完高数第 3 章错题\n整理实验报告">' + esc(d.rawText) + '</textarea>' +
+          issueHtml +
+          '<div class="plan-start-actions">' +
+            '<label class="field-row" style="cursor:pointer;font-size:13px;"><input id="chk-allow-empty" type="checkbox"' + (d.allowEmptyTasks ? ' checked' : '') + '><span>只记时长，先不加任务</span></label>' +
+            '<div class="field-row">' +
+              '<button id="btn-plan-preview" type="button" class="btn btn-primary">看一下安排</button>' +
+            '</div>' +
+          '</div>' +
+          '<details class="details-box" data-fold="syntax-help" style="margin-top:6px;margin-bottom:0;">' +
+            '<summary><span>可选标记写法（不写也能直接用）</span><span class="card-sub">分类、必做、截止日</span></summary>' +
+            '<pre class="mono" style="margin:6px 0 0;font-size:12px;white-space:pre-wrap;color:var(--ink-muted);">' + esc(SAMPLE_SYNTAX_TEXT) + '</pre>' +
+            '<button type="button" class="btn btn-ghost btn-xs" style="margin-top:6px;" data-ov-action="fill_sample">填入示例试试</button>' +
+          '</details>' +
+          '<div class="plan-start-secondary">' +
+            '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="pick_template_file">选队友发来的模板</button>' +
+            '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="preview_builtin">体验寒假示范</button>' +
+            '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="open_restore">从备份恢复</button>' +
+            ((appState.planItems.length > 0 || (appState.probe && appState.probe.legacy.status === "present"))
+              ? '<button type="button" class="btn btn-ghost btn-sm" data-ov-action="open_picker">查看已有计划</button>'
+              : '') +
+          '</div>' +
+        '</section>' +
+      '</div>'
+    );
+  }
+
+  function renderPlanPreviewView() {
+    var d = appState.draft;
+    if (!d || !d.plan) return renderOnboardingView();
+    var plan = d.plan;
+    var days = P.daysInclusive(plan.start, plan.end);
+    var daysVal = Number.isInteger(days) && days > 0 ? days : 1;
+    var reqCount = (plan.tasks || []).filter(function (t) { return !!t.required; }).length;
+    var errCount = d.issues.filter(function (x) { return x.severity === "error"; }).length;
+    var warnCount = d.issues.filter(function (x) { return x.severity === "warning"; }).length;
+    var isEditing = !!d.editingInstanceId;
+    var isPastTemplate = !isEditing && P.isValidIsoDate(plan.end) && plan.end < d.frozenToday;
+
+    // Issue list with one-click fixes
+    var issuesHtml = d.issues.length > 0
+      ? '<section class="card"><div class="card-header"><h2 class="card-title">' + (errCount > 0 ? ('还有 ' + errCount + ' 处要改') : ('有 ' + warnCount + ' 条提醒（可直接创建）')) + '</h2></div><div class="plan-issues">' +
+          d.issues.map(function (iss, idx) {
+            var fixHtml = "";
+            if (iss.action === "extend_end" || iss.action === "extend_start") fixHtml = '<button type="button" class="btn btn-secondary btn-xs" data-ov-fix="' + idx + '">顺延计划范围</button>';
+            else if (iss.action === "sync_target_from_tracks") fixHtml = '<button type="button" class="btn btn-secondary btn-xs" data-ov-fix="' + idx + '">按分类合计同步总目标</button>';
+            else if (iss.action === "sync_target_from_periods") fixHtml = '<button type="button" class="btn btn-secondary btn-xs" data-ov-fix="' + idx + '">按阶段合计同步总目标</button>';
+            else if (iss.action === "enable_notebook") fixHtml = '<button type="button" class="btn btn-secondary btn-xs" data-ov-fix="' + idx + '">开启错题本</button>';
+            else if (iss.action === "skip_duplicate") fixHtml = '<button type="button" class="btn btn-secondary btn-xs" data-ov-fix="' + idx + '">跳过第 ' + iss.line + ' 行</button>';
+            else if (iss.action === "h3_toggle") fixHtml = '<button type="button" class="btn btn-secondary btn-xs" data-ov-fix="' + idx + '">作为分类</button>';
+            else if (iss.action === "fix_line_date") fixHtml = '<button type="button" class="btn btn-secondary btn-xs" data-ov-fix="' + idx + '">保留为文字</button>';
+            else if (iss.action === "fix_required_rest") fixHtml = '<button type="button" class="btn btn-secondary btn-xs" data-ov-fix="' + idx + '">取消必做</button>';
+            else if (iss.action === "tab_as_row") fixHtml = '<button type="button" class="btn btn-secondary btn-xs" data-ov-fix="' + idx + '">整行当任务</button>';
+            return '<div class="plan-issue-item' + (iss.severity === "error" ? ' is-error' : '') + '">' +
+              '<button type="button" class="btn btn-ghost btn-xs plan-issue-msg" style="text-align:left;justify-content:flex-start;" data-ov-jump-issue="' + idx + '">' +
+                (iss.line ? ('[第 ' + iss.line + ' 行] ') : '') + esc(iss.message) +
+              '</button>' + fixHtml + '</div>';
+          }).join("") +
+        '</div></section>'
+      : '';
+
+    // Paginated task rows (50/page)
+    var totalTasks = (plan.tasks || []).length;
+    var pageSize = 50;
+    var totalPages = Math.max(1, Math.ceil(totalTasks / pageSize));
+    if (d.taskPage >= totalPages) d.taskPage = totalPages - 1;
+    var startIdx = d.taskPage * pageSize;
+    var pageTasks = (plan.tasks || []).slice(startIdx, startIdx + pageSize);
+    var selectedCount = Object.keys(d.selectedTaskIds).filter(function (k) { return d.selectedTaskIds[k]; }).length;
+    var periodOpts = (plan.periods && plan.periods.length > 0)
+      ? plan.periods.map(function (p) { return { id: p.id, name: p.name }; })
+      : Array.from({ length: Math.min(Math.ceil(daysVal / 7), 52) }, function (_, i) { return { id: "auto_" + (i + 1), name: "第 " + (i + 1) + " 周" }; });
+
+    var lineByTaskId = Object.create(null);
+    var warnByTaskId = Object.create(null);
+    (d.rows || []).forEach(function (r) {
+      if (r.taskId) { lineByTaskId[r.taskId] = r.sourceLine; if (r.warning) warnByTaskId[r.taskId] = r.warning; }
+    });
+
+    var tasksHtml =
+      '<section class="card">' +
+        '<div class="card-header">' +
+          '<h2 class="card-title">任务清单（' + totalTasks + ' 项 · ' + reqCount + ' 项必做）</h2>' +
+          '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="add_task">＋ 添加任务</button>' +
+        '</div>' +
+        (selectedCount > 0 ? (
+          '<div class="field-row" style="margin-bottom:8px;padding:8px;background:var(--surface-2);border-radius:var(--radius-sm);">' +
+            '<span class="badge badge-primary">已选 ' + selectedCount + ' 项</span>' +
+            '<select id="batch-track-sel" class="select select-sm">' + plan.tracks.map(function (tr) { return '<option value="' + esc(tr.id) + '">' + esc(tr.name) + '</option>'; }).join("") + '</select>' +
+            '<button type="button" class="btn btn-secondary btn-xs" data-ov-action="batch_track">批量改方向</button>' +
+            '<select id="batch-period-sel" class="select select-sm"><option value="">随时可做</option>' + periodOpts.map(function (po) { return '<option value="' + esc(po.id) + '">' + esc(po.name) + '</option>'; }).join("") + '</select>' +
+            '<button type="button" class="btn btn-secondary btn-xs" data-ov-action="batch_period">批量改阶段</button>' +
+          '</div>'
+        ) : '') +
+        (totalTasks === 0
+          ? '<div class="empty-state">当前没有任务（将按纯计时/节点模式创建），也可点上方「＋ 添加任务」。</div>'
+          : '<div style="display:flex;flex-direction:column;gap:8px;">' + pageTasks.map(function (tk, offset) {
+              var idx = startIdx + offset;
+              var sl = lineByTaskId[tk.id];
+              var wr = warnByTaskId[tk.id];
+              var isExp = d.expandedTaskId === tk.id;
+              return (
+                '<div class="plan-row' + (wr ? ' has-warn' : '') + '" data-ov-task-idx="' + idx + '">' +
+                  '<div class="plan-row-top">' +
+                    '<input type="checkbox" data-ov-sel-task="' + esc(tk.id) + '"' + (d.selectedTaskIds[tk.id] ? ' checked' : '') + ' title="多选批量分配">' +
+                    (sl ? '<span class="badge badge-mono">L' + sl + '</span>' : '<span class="badge badge-mono">#' + (idx + 1) + '</span>') +
+                    '<input class="input input-sm plan-row-title" type="text" maxlength="160" data-ov-tk-field="' + idx + ':title" value="' + esc(tk.title) + '">' +
+                    '<select class="select select-sm" data-ov-tk-field="' + idx + ':trackId">' +
+                      plan.tracks.map(function (tr) { return '<option value="' + esc(tr.id) + '"' + (tk.trackId === tr.id ? ' selected' : '') + '>' + esc(tr.name) + '</option>'; }).join("") +
+                    '</select>' +
+                    '<label class="badge" style="cursor:pointer;"><input type="checkbox" data-ov-tk-field="' + idx + ':required"' + (tk.required ? ' checked' : '') + '> 必做</label>' +
+                    '<button type="button" class="btn btn-ghost btn-xs" data-ov-tk-expand="' + esc(tk.id) + '">' + (isExp ? '收起' : '日期/阶段') + '</button>' +
+                    '<button type="button" class="btn btn-ghost btn-xs" data-ov-tk-del="' + idx + '">删</button>' +
+                  '</div>' +
+                  (wr ? '<div class="muted" style="font-size:12px;color:var(--warn-text);">提示：' + esc(wr) + '</div>' : '') +
+                  (isExp ? (
+                    '<div class="plan-row-meta">' +
+                      '<label>截止日 <input type="date" class="input input-sm mono" data-ov-tk-field="' + idx + ':due" value="' + esc(tk.due || "") + '"></label>' +
+                      '<label>阶段 <select class="select select-sm" data-ov-tk-field="' + idx + ':periodId"><option value="">随时可做</option>' +
+                        periodOpts.map(function (po) { return '<option value="' + esc(po.id) + '"' + (tk.periodId === po.id ? ' selected' : '') + '>' + esc(po.name) + '</option>'; }).join("") +
+                      '</select></label>' +
+                      '<label>估时 <input type="text" class="input input-sm mono" style="width:92px;" data-ov-tk-field="' + idx + ':estimateMinutes" value="' + esc(tk.estimateMinutes ? (tk.estimateMinutes + "分钟") : "") + '" placeholder="如 45 或 1h"></label>' +
+                    '</div>'
+                  ) : '') +
+                '</div>'
+              );
+            }).join("") + '</div>') +
+        (totalPages > 1 ? (
+          '<div class="plan-pager">' +
+            '<button type="button" class="btn btn-secondary btn-xs" data-ov-page="' + (d.taskPage - 1) + '"' + (d.taskPage <= 0 ? ' disabled' : '') + '>上一页</button>' +
+            '<span class="mono" style="font-size:12px;">第 ' + (d.taskPage + 1) + ' / ' + totalPages + ' 页（共 ' + totalTasks + ' 项）</span>' +
+            '<button type="button" class="btn btn-secondary btn-xs" data-ov-page="' + (d.taskPage + 1) + '"' + (d.taskPage >= totalPages - 1 ? ' disabled' : '') + '>下一页</button>' +
+          '</div>'
+        ) : '') +
+      '</section>';
+
+    // Layer 3: More arrangements (targets, buffer, tracks, periods, rest, events, notebook, timer presets)
+    var moreOpen = !!(d.focusSection || (plan.events && plan.events.length) || (plan.notebook && plan.notebook.enabled) || plan.targetMinutes || plan.bufferMinutes);
+    var moreHtml =
+      '<details class="details-box" data-fold="ov-more"' + (moreOpen ? ' open' : '') + '>' +
+        '<summary><span>更多安排（目标时长、分类、阶段、休息日、考试/节点、错题本、计时预设）</span></summary>' +
+        '<div style="display:flex;flex-direction:column;gap:12px;margin-top:10px;">' +
+          '<div class="grid-3" style="gap:8px;">' +
+            '<label class="field-group"><span class="field-label">总目标时长（选填，如 10h 或 600）</span><input class="input input-sm mono" data-ov-root="targetMinutes" value="' + esc(plan.targetMinutes ? P.formatMinutesZh(plan.targetMinutes) : "") + '" placeholder="留空表示不设总目标"></label>' +
+            '<label class="field-group"><span class="field-label">备用时间（选填，默认 0）</span><input class="input input-sm mono" data-ov-root="bufferMinutes" value="' + esc(plan.bufferMinutes ? P.formatMinutesZh(plan.bufferMinutes) : "") + '" placeholder="如 1h 或留空"></label>' +
+            '<label class="field-group"><span class="field-label">计时预设（分钟，逗号隔开）</span><input class="input input-sm mono" data-ov-root="timerMinutes" value="' + esc((plan.timerMinutes || []).join(",")) + '" placeholder="如 25,50"></label>' +
+          '</div>' +
+
+          '<div class="settings-box">' +
+            '<div class="card-header" style="margin-bottom:6px;"><strong style="font-size:13px;">学习方向（' + plan.tracks.length + ' 个）</strong><button type="button" class="btn btn-secondary btn-xs" data-ov-action="add_track">＋ 加方向</button></div>' +
+            plan.tracks.map(function (tr, i) {
+              return '<div class="field-row" style="margin-bottom:4px;">' +
+                '<input type="color" value="' + esc(tr.color || "#68b0b8") + '" data-ov-tr="' + i + ':color" style="width:28px;height:28px;border:0;background:transparent;">' +
+                '<input class="input input-sm" style="flex:1;" maxlength="24" data-ov-tr="' + i + ':name" value="' + esc(tr.name) + '">' +
+                '<input class="input input-sm mono" style="width:105px;" data-ov-tr="' + i + ':targetMinutes" value="' + esc(tr.targetMinutes ? (tr.targetMinutes + "m") : "") + '" placeholder="方向目标(选填)">' +
+                (plan.tracks.length > 1 ? '<button type="button" class="btn btn-ghost btn-xs" data-ov-tr-del="' + i + '">删</button>' : '') +
+              '</div>';
+            }).join("") +
+          '</div>' +
+
+          '<div class="settings-box">' +
+            '<div class="card-header" style="margin-bottom:6px;"><strong style="font-size:13px;">阶段划分（' + (plan.periods.length ? ('自定义 ' + plan.periods.length + ' 段') : '自动按 7 天分周') + '）</strong>' +
+              '<div class="field-row">' +
+                '<button type="button" class="btn btn-secondary btn-xs" data-ov-action="add_period">＋ 加自定义阶段</button>' +
+                (plan.periods.length > 0 ? '<button type="button" class="btn btn-ghost btn-xs" data-ov-action="clear_periods">改回自动分周</button>' : '') +
+              '</div>' +
+            '</div>' +
+            plan.periods.map(function (p, i) {
+              return '<div class="field-row" style="margin-bottom:4px;">' +
+                '<input class="input input-sm" style="width:120px;" maxlength="40" data-ov-pd="' + i + ':name" value="' + esc(p.name) + '">' +
+                '<input type="date" class="input input-sm mono" data-ov-pd="' + i + ':start" value="' + esc(p.start) + '">' +
+                '<input type="date" class="input input-sm mono" data-ov-pd="' + i + ':end" value="' + esc(p.end) + '">' +
+                '<input class="input input-sm mono" style="width:92px;" data-ov-pd="' + i + ':targetMinutes" value="' + esc(p.targetMinutes ? (p.targetMinutes + "m") : "") + '" placeholder="阶段目标">' +
+                '<button type="button" class="btn btn-ghost btn-xs" data-ov-pd-del="' + i + '">删</button>' +
+              '</div>';
+            }).join("") +
+          '</div>' +
+
+          '<div class="settings-box">' +
+            '<div class="card-header" style="margin-bottom:6px;"><strong style="font-size:13px;">休息日（' + (plan.rest || []).length + ' 段）</strong><button type="button" class="btn btn-secondary btn-xs" data-ov-action="add_rest">＋ 加休息日</button></div>' +
+            (plan.rest || []).map(function (r, i) {
+              return '<div class="field-row" style="margin-bottom:4px;">' +
+                '<input type="date" class="input input-sm mono" data-ov-rs="' + i + ':start" value="' + esc(r.start) + '">' +
+                '<input type="date" class="input input-sm mono" data-ov-rs="' + i + ':end" value="' + esc(r.end) + '">' +
+                '<input class="input input-sm" style="width:96px;" maxlength="24" data-ov-rs="' + i + ':label" value="' + esc(r.label || "休息") + '">' +
+                '<label class="badge" style="cursor:pointer;"><input type="checkbox" data-ov-rs="' + i + ':countStudy"' + (r.countStudy !== false ? ' checked' : '') + '> 自愿计入目标</label>' +
+                '<button type="button" class="btn btn-ghost btn-xs" data-ov-rs-del="' + i + '">删</button>' +
+              '</div>';
+            }).join("") +
+          '</div>' +
+
+          '<div class="settings-box">' +
+            '<div class="card-header" style="margin-bottom:6px;"><strong style="font-size:13px;">考试与里程碑节点（' + (plan.events || []).length + ' 项）</strong>' +
+              '<div class="field-row"><button type="button" class="btn btn-secondary btn-xs" data-ov-action="add_exam">＋ 加考试</button><button type="button" class="btn btn-secondary btn-xs" data-ov-action="add_milestone">＋ 加节点</button></div>' +
+            '</div>' +
+            (plan.events || []).map(function (ev, i) {
+              return '<div class="field-row" style="margin-bottom:4px;">' +
+                '<span class="badge">' + (ev.type === "exam" ? "考试" : "节点") + '</span>' +
+                '<input class="input input-sm" style="flex:1;min-width:120px;" maxlength="80" data-ov-ev="' + i + ':title" value="' + esc(ev.title) + '">' +
+                '<input type="date" class="input input-sm mono" data-ov-ev="' + i + ':date" value="' + esc(ev.date) + '">' +
+                (ev.type === "exam"
+                  ? '<input type="number" class="input input-sm mono" style="width:76px;" min="1" max="1440" data-ov-ev="' + i + ':limitMinutes" value="' + esc(ev.limitMinutes || "") + '" placeholder="限时分">' +
+                    '<input type="number" class="input input-sm mono" style="width:76px;" step="0.01" min="0.01" max="10000" data-ov-ev="' + i + ':maxScore" value="' + esc(ev.maxScore || "") + '" placeholder="满分">'
+                  : '') +
+                '<button type="button" class="btn btn-ghost btn-xs" data-ov-ev-del="' + i + '">删</button>' +
+              '</div>';
+            }).join("") +
+          '</div>' +
+
+          '<div class="settings-box">' +
+            '<div class="card-header" style="margin-bottom:6px;">' +
+              '<label class="field-row" style="cursor:pointer;"><input type="checkbox" id="ov-nb-enabled"' + (plan.notebook && plan.notebook.enabled ? ' checked' : '') + '><strong style="font-size:13px;">开启错题本</strong></label>' +
+              (plan.notebook && plan.notebook.enabled ? '<button type="button" class="btn btn-secondary btn-xs" data-ov-action="add_nb_topic">＋ 加错题分类</button>' : '') +
+            '</div>' +
+            (plan.notebook && plan.notebook.enabled
+              ? (plan.notebook.topics || []).map(function (tp, i) {
+                  return '<div class="field-row" style="margin-bottom:4px;">' +
+                    '<input class="input input-sm" style="flex:1;" maxlength="32" data-ov-nbt="' + i + '" value="' + esc(tp.name) + '">' +
+                    '<button type="button" class="btn btn-ghost btn-xs" data-ov-nbt-del="' + i + '">删</button>' +
+                  '</div>';
+                }).join("")
+              : '<div class="muted" style="font-size:12px;">开启后可单独记录错题，无需强制建考试。</div>') +
+          '</div>' +
+        '</div>' +
+      '</details>';
+
+    var topCard =
+      '<section class="card">' +
+        '<div class="grid-2" style="gap:10px;margin-bottom:10px;">' +
+          '<label class="field-group"><span class="field-label">计划名称</span><input id="ov-plan-title" class="input input-sm" type="text" maxlength="60" value="' + esc(plan.title) + '"></label>' +
+          '<div class="grid-3" style="gap:8px;">' +
+            '<label class="field-group"><span class="field-label">开始日</span><input id="ov-plan-start" class="input input-sm mono" type="date" value="' + esc(plan.start) + '"></label>' +
+            '<label class="field-group"><span class="field-label">结束日</span><input id="ov-plan-end" class="input input-sm mono" type="date" value="' + esc(plan.end) + '"></label>' +
+            '<label class="field-group"><span class="field-label">共几天</span><input id="ov-plan-days" class="input input-sm mono" type="number" min="1" max="3650" value="' + daysVal + '"></label>' +
+          '</div>' +
+        '</div>' +
+        (isPastTemplate
+          ? '<div class="banner banner-warn" style="padding:8px 10px;"><div>这份模板的日期在过去（' + esc(plan.start + " – " + plan.end) + '）。</div><button type="button" class="btn btn-secondary btn-xs" data-ov-action="shift_to_today">从今天重新开始</button></div>'
+          : '') +
+      '</section>';
+
+    var sideCard =
+      '<aside class="plan-preview-side">' +
+        '<section class="card">' +
+          '<h2 class="card-title" style="margin-bottom:8px;">' + (isEditing ? '保存计划调整' : '确认安排') + '</h2>' +
+          '<div class="muted" style="font-size:13px;line-height:1.65;margin-bottom:10px;">' +
+            '<strong>' + esc(plan.title || "我的学习计划") + '</strong><br>' +
+            esc(plan.start + " 至 " + plan.end) + '（共 ' + daysVal + ' 天）<br>' +
+            totalTasks + ' 项任务 · ' + reqCount + ' 项必做 · ' + plan.tracks.length + ' 个方向' +
+            (plan.targetMinutes ? ('<br>目标：' + esc(P.formatMinutesZh(plan.targetMinutes))) : '<br>目标时长：未设（随时可补）') +
+          '</div>' +
+          (d.persistError
+            ? '<div class="banner banner-danger" style="padding:8px 10px;margin-bottom:8px;font-size:12.5px;">' + esc(d.persistError) + '</div>'
+            : '') +
+          '<p class="muted" style="font-size:12px;margin:0 0 8px;">' + (isEditing ? '保留原任务与记录编号；涉及已有数据的破坏性删除将提示新建空白副本。' : '会新建一份计划，现有记录不变。') + '</p>' +
+          '<div style="display:flex;flex-direction:column;gap:8px;">' +
+            '<button id="btn-ov-commit" type="button" class="btn btn-primary"' + (errCount > 0 || d.stage === "saving" ? ' disabled' : '') + '>' +
+              (d.stage === "saving" ? '正在保存…' : (isEditing ? '保存修改' : '创建并开始')) +
+            '</button>' +
+            (d.persistError
+              ? '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="export_draft_fallback">' + (errCount === 0 ? '下载当前有效模板' : '复制原文') + '</button>'
+              : '') +
+            (d.source === "text" ? '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="back_to_input">返回修改原文</button>' : '') +
+            '<button type="button" class="btn btn-ghost btn-sm" data-ov-action="cancel_overlay">取消</button>' +
+          '</div>' +
+        '</section>' +
+      '</aside>';
+
+    return (
+      '<div class="plan-preview">' +
+        '<div class="plan-preview-main">' + topCard + issuesHtml + tasksHtml + moreHtml + '</div>' +
+        sideCard +
+      '</div>'
+    );
+  }
+
+  function renderBuiltinPreviewView() {
+    var hasLegacy = !!(appState.probe && appState.probe.legacy && appState.probe.legacy.status === "present");
+    var rev = P.getBuiltinRevision("route-b-140h") || "2026-12-26";
+    return (
+      '<div class="plan-start">' +
+        '<section class="card">' +
+          '<div class="card-header"><h1 class="view-title" style="margin:0;">2027 寒假 50 天示范（路线 B 修订版）</h1><span class="badge badge-mono">版本 ' + esc(rev) + '</span></div>' +
+          '<p class="muted" style="margin:8px 0 12px;">这是原作者的工科竞赛寒假完整示范（<strong>2027-01-10 至 2027-02-28</strong>，不自动把历史日期移动到今年）：</p>' +
+          '<ul class="phase-bullets" style="margin-bottom:14px;">' +
+            '<li><strong>140 小时承诺 + 24 小时单列备用</strong>（蓝桥 70h + STM32 50h + 成图 14h + V2.0 ≤6h）</li>' +
+            '<li><strong>专属模块与规则</strong>：1/31 模考 1 熔断判定、V2.0 6h 硬上限、春节 2/5–2/13 零强制、4 态能力验收、全年赛程与 GPA 红线</li>' +
+            '<li><strong>严格隔离</strong>：新建空白副本拥有独立 ID，不继承原版个人飞书 6 表、群授权或本地题库</li>' +
+          '</ul>' +
+          '<div class="field-row">' +
+            (hasLegacy
+              ? '<button type="button" class="btn btn-primary" data-ov-action="open_legacy">打开原计划</button>' +
+                '<button type="button" class="btn btn-secondary" data-ov-action="create_builtin_copy">新建空白进度副本</button>'
+              : '<button type="button" class="btn btn-primary" data-ov-action="create_builtin_copy">使用本机示范，新建空白副本</button>' +
+                '<button type="button" class="btn btn-secondary" data-ov-action="init_legacy_demo">建立原版示范存档</button>') +
+            '<button type="button" class="btn btn-ghost" data-ov-action="cancel_overlay">返回</button>' +
+          '</div>' +
+        '</section>' +
+      '</div>'
+    );
+  }
+
+  function renderPlanPickerView() {
+    var hasLegacy = !!(appState.probe && appState.probe.legacy && appState.probe.legacy.status === "present");
+    var activeId = appState.ctx ? appState.ctx.id : "";
+    var list = (appState.planItems || []).slice();
+    // Sort: active first, then updatedAt desc, then id
+    list.sort(function (a, b) {
+      if (a.id === activeId) return -1;
+      if (b.id === activeId) return 1;
+      var ta = String(a.updatedAt || ""), tb = String(b.updatedAt || "");
+      if (tb !== ta) return tb.localeCompare(ta);
+      return a.id.localeCompare(b.id);
+    });
+    var titleCounts = Object.create(null);
+    list.forEach(function (x) { titleCounts[x.title] = (titleCounts[x.title] || 0) + 1; });
+    var storageLbl = (appState.repo && appState.repo.label) || "仅此浏览器";
+
+    var rowsHtml = "";
+    if (hasLegacy) {
+      rowsHtml +=
+        '<div class="plan-picker-item' + (activeId === "legacy" ? ' is-active' : '') + '">' +
+          '<div class="plan-picker-info">' +
+            '<div class="plan-picker-title">2027 寒假学习计划 <span class="song-seal song-seal-xs">丙午</span>' + (activeId === "legacy" ? '<span class="badge badge-primary">当前</span>' : '') + '<span class="badge">原版存档</span></div>' +
+            '<div class="plan-picker-sub"><span>2027-01-10 至 2027-02-28</span><span>保留个人 6 表同步与全部专属规则</span></div>' +
+          '</div>' +
+          '<div class="field-row">' +
+            '<button type="button" class="btn btn-primary btn-sm" data-pick-open="legacy">' + (activeId === "legacy" ? '继续使用' : '打开') + '</button>' +
+            '<button type="button" class="btn btn-secondary btn-sm" data-pick-tpl="legacy">导出纯模板</button>' +
+          '</div>' +
+        '</div>';
+    }
+
+    list.forEach(function (item) {
+      var tail = titleCounts[item.title] > 1 ? (" #" + item.id.slice(-4)) : "";
+      rowsHtml +=
+        '<div class="plan-picker-item' + (activeId === item.id ? ' is-active' : '') + (item.damaged ? ' is-damaged' : '') + '">' +
+          '<div class="plan-picker-info">' +
+            '<div class="plan-picker-title">' + esc(item.title + tail) +
+              (activeId === item.id ? '<span class="badge badge-primary">当前</span>' : '') +
+              (item.mode === "builtin" ? '<span class="badge">示范副本</span>' : '') +
+              (item.damaged ? '<span class="badge badge-danger">文件损坏</span>' : '') +
+            '</div>' +
+            '<div class="plan-picker-sub">' +
+              (item.start && item.end ? ('<span>' + esc(item.start + " 至 " + item.end) + '</span>') : '') +
+              '<span>' + esc(storageLbl) + '</span>' +
+              (item.updatedAt ? ('<span>最近修改：' + esc(formatShortTime(item.updatedAt)) + '</span>') : '') +
+            '</div>' +
+          '</div>' +
+          '<div class="field-row">' +
+            (!item.damaged ? '<button type="button" class="btn btn-primary btn-sm" data-pick-open="' + esc(item.id) + '">' + (activeId === item.id ? '继续使用' : '打开') + '</button>' : '') +
+            (!item.damaged && item.mode === "generic" ? '<button type="button" class="btn btn-secondary btn-sm" data-pick-tpl="' + esc(item.id) + '">导出纯模板</button>' : '') +
+            (item.hasPreReset ? '<button type="button" class="btn btn-ghost btn-sm" data-pick-prereset="' + esc(item.id) + '">恢复前一份进度</button>' : '') +
+          '</div>' +
+        '</div>';
+    });
+
+    return (
+      '<div class="plan-start">' +
+        '<section class="card">' +
+          '<div class="card-header">' +
+            '<div><h1 class="view-title" style="margin:0;">我的学习计划</h1><p class="view-sub" style="margin:4px 0 0;">每份计划独立保存，互不干扰。首版不做物理删除以防误删。</p></div>' +
+            (hasActivePlan() ? '<button type="button" class="btn btn-ghost btn-sm" data-ov-action="cancel_overlay">返回当前计划</button>' : '') +
+          '</div>' +
+          '<div class="field-row" style="margin-bottom:12px;">' +
+            '<button type="button" class="btn btn-primary btn-sm" data-ov-action="start_new">＋ 新建计划</button>' +
+            '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="pick_template_file">导入模板文件</button>' +
+            '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="preview_builtin">体验寒假示范</button>' +
+            '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="open_restore">从备份恢复</button>' +
+          '</div>' +
+          '<div class="plan-picker">' + (rowsHtml || '<div class="empty-state">还没有已保存的计划，点上方「＋ 新建计划」立刻开始。</div>') + '</div>' +
+        '</section>' +
+      '</div>'
+    );
+  }
+
+  function commitPlanDraft() {
+    var d = appState.draft;
+    if (!d || !d.plan || d.stage === "saving") return;
+    revalidateDraft(d);
+    if (d.issues.some(function (x) { return x.severity === "error"; })) {
+      render();
+      showToast("请先解决标红的错误项", { tone: "danger" });
+      return;
+    }
+    var val = P.validatePlan(d.plan, { lineMap: d.lineMap });
+    if (!val.ok || !val.plan) {
+      d.issues = val.issues;
+      render();
+      return;
+    }
+
+    if (appState.probe && appState.probe.host && appState.probe.host.legacyBackendOutdated) {
+      d.persistError = "请先重启更新后的电脑服务（当前旧后端不支持多计划接口），或点击下方导出纯模板。";
+      render();
+      return;
+    }
+    if (!appState.repo || appState.repo.readOnlyUnavailable) {
+      d.persistError = "此环境无法保存进度，原计划未变。可点击下方下载纯模板。";
+      render();
+      return;
+    }
+
+    // Edit-in-place impact check (Spec 3.5)
+    if (d.editingInstanceId && appState.ctx && appState.ctx.id === d.editingInstanceId) {
+      var impact = S.assessPlanEditImpact(appState.ctx.plan, val.plan, appState.ctx.store.state);
+      if (!impact.safeInPlace) {
+        openModal(
+          "这些调整会影响已有学习记录",
+          '<p style="margin:0 0 8px;">为防静默截断或改写历史数据，检测到以下影响：</p><ul class="phase-bullets">' +
+            impact.impacts.map(function (m) { return '<li>' + esc(m) + '</li>'; }).join("") +
+          '</ul><p class="muted" style="margin:8px 0 0;">首版不覆盖历史，请按新安排新建一份空白副本，或返回修改。</p>',
+          [
+            { label: "返回修改", cls: "btn-secondary", defaultFocus: true },
+            { label: "按新安排建空白副本", cls: "btn-primary", onClick: function () {
+              d.editingInstanceId = null;
+              commitCreateNewInstance(d, val.plan, true);
+            }}
+          ]
+        );
+        return;
+      }
+      d.stage = "saving";
+      d.persistError = "";
+      render();
+      var nextComp = P.compilePlan(val.plan, appState.ctx.permissions);
+      appState.ctx.store.updatePlanDefinition(val.plan, nextComp).then(function (r) {
+        if (r && r.ok) {
+          appState.draft = null;
+          appState.overlayMode = "";
+          refreshPlanListMeta();
+          render();
+          showToast("已保存计划安排", { tone: "ok" });
+        } else {
+          d.stage = "preview";
+          d.persistError = (r && r.message) || "还没保存成功，原计划没变。";
+          render();
+        }
+      });
+      return;
+    }
+
+    // Duplicate plan check on new creation (Spec 3.5)
+    var newSig = P.canonicalPlanSignature(val.plan);
+    var dupChecks = (appState.planItems || []).filter(function (x) { return !x.damaged && x.mode === "generic"; });
+    Promise.all(dupChecks.map(function (item) {
+      return appState.repo.read(item.id).then(function (inst) {
+        return { id: item.id, title: item.title, sig: P.canonicalPlanSignature(inst.plan) };
+      }).catch(function () { return null; });
+    })).then(function (loaded) {
+      var exact = loaded.find(function (x) { return x && x.sig === newSig; });
+      if (exact) {
+        openModal(
+          "已有这份计划",
+          '<p>本机已经有一份内容完全相同的计划「<strong>' + esc(exact.title) + '</strong>」。要打开原进度还是重新开始一份空白计划？</p>',
+          [
+            { label: "打开原进度", cls: "btn-primary", defaultFocus: true, onClick: function () {
+              appState.draft = null;
+              appState.overlayMode = "";
+              requestSwitch(exact.id);
+            }},
+            { label: "重新开始（新建空白副本）", cls: "btn-secondary", onClick: function () {
+              commitCreateNewInstance(d, val.plan, true);
+            }}
+          ]
+        );
+        return;
+      }
+      commitCreateNewInstance(d, val.plan, false);
+    });
+  }
+
+  function commitCreateNewInstance(d, validatedPlan, skipDup) {
+    d.stage = "saving";
+    d.persistError = "";
+    render();
+    var existingSet = Object.create(null);
+    (appState.planItems || []).forEach(function (x) { existingSet[x.id] = true; });
+    var built = S.buildNewInstance(validatedPlan, existingSet);
+    // Reuse stable pendingInstanceId across retries / double-clicks so only ONE instance is ever created!
+    if (d.pendingInstanceId) built.instance.id = d.pendingInstanceId;
+    else d.pendingInstanceId = built.instance.id;
+
+    appState.repo.create(built.instance).then(function () {
+      var createdId = built.instance.id;
+      appState.draft = null;
+      appState.overlayMode = "";
+      refreshPlanListMeta().then(function () {
+        requestSwitch(createdId).then(function () {
+          showToast("计划已创建，可以开始学习了", { tone: "ok" });
+        });
+      });
+    }).catch(function (err) {
+      if (err && err.code === "CONFLICT" && d.pendingInstanceId) {
+        // Previous timeout actually succeeded -> activate that instance cleanly!
+        var cid = d.pendingInstanceId;
+        appState.draft = null;
+        appState.overlayMode = "";
+        refreshPlanListMeta().then(function () { requestSwitch(cid); });
+        return;
+      }
+      d.stage = "preview";
+      d.persistError = "还没保存成功，原计划没变。" + ((err && err.message) ? ("（" + err.message + "）") : "");
+      render();
+    });
+  }
+
+  function createBuiltinCopyAndSwitch() {
+    if (!appState.repo || appState.repo.readOnlyUnavailable) {
+      showToast("此环境无法保存新计划，请先检查本地服务或浏览器存储", { tone: "danger", persist: true });
+      return;
+    }
+    var refPlan = {
+      kind: "study-plan",
+      schemaVersion: 1,
+      mode: "builtin",
+      templateId: "route-b-140h",
+      revision: P.getBuiltinRevision("route-b-140h") || "2026-12-26"
+    };
+    var existingSet = Object.create(null);
+    (appState.planItems || []).forEach(function (x) { existingSet[x.id] = true; });
+    var built = S.buildNewInstance(refPlan, existingSet);
+    appState.repo.create(built.instance).then(function () {
+      appState.overlayMode = "";
+      refreshPlanListMeta().then(function () {
+        requestSwitch(built.instance.id);
+        showToast("已新建独立的寒假示范空白副本（不连接个人 6 表）", { tone: "ok" });
+      });
+    }).catch(function (err) {
+      showToast((err && err.message) || "创建示范副本失败", { tone: "danger", persist: true });
+    });
+  }
+
+  function applyDraftFix(idx) {
+    var d = appState.draft;
+    if (!d || !d.issues[idx]) return;
+    var iss = d.issues[idx];
+    var p = d.plan;
+    if (iss.action === "tab_as_row") {
+      d.parserOpts.tabAsSingleRow = true;
+      parseRawIntoDraft(d);
+    } else if (iss.action === "skip_duplicate" && iss.line) {
+      d.parserOpts.skipDuplicateLines[iss.line] = true;
+      parseRawIntoDraft(d);
+    } else if (iss.action === "h3_toggle" && iss.line) {
+      d.parserOpts.h3Modes[iss.line] = "track";
+      parseRawIntoDraft(d);
+    } else if (iss.action === "fix_line_date" && iss.line) {
+      d.parserOpts.dateLiteralLines[iss.line] = true;
+      parseRawIntoDraft(d);
+    } else if (p && iss.action === "extend_end") {
+      var mEnd = /^\/tasks\/(\d+)/.exec(iss.path || "");
+      if (mEnd && p.tasks[Number(mEnd[1])] && p.tasks[Number(mEnd[1])].due) p.end = p.tasks[Number(mEnd[1])].due;
+      revalidateDraft(d);
+    } else if (p && iss.action === "extend_start") {
+      var mStart = /^\/tasks\/(\d+)/.exec(iss.path || "");
+      if (mStart && p.tasks[Number(mStart[1])] && p.tasks[Number(mStart[1])].due) p.start = p.tasks[Number(mStart[1])].due;
+      revalidateDraft(d);
+    } else if (p && iss.action === "sync_target_from_tracks") {
+      var sumT = (p.tracks || []).reduce(function (a, x) { return a + (Number(x.targetMinutes) || 0); }, 0);
+      if (sumT > 0) p.targetMinutes = sumT;
+      revalidateDraft(d);
+    } else if (p && iss.action === "sync_target_from_periods") {
+      var sumP = (p.periods || []).reduce(function (a, x) { return a + (Number(x.targetMinutes) || 0); }, 0);
+      if (sumP > 0) p.targetMinutes = sumP;
+      revalidateDraft(d);
+    } else if (p && iss.action === "enable_notebook") {
+      p.notebook.enabled = true;
+      revalidateDraft(d);
+    } else if (p && iss.action === "fix_required_rest") {
+      var mReq = /^\/tasks\/(\d+)/.exec(iss.path || "");
+      if (mReq && p.tasks[Number(mReq[1])]) p.tasks[Number(mReq[1])].required = false;
+      revalidateDraft(d);
+    }
+    d.dirty = true;
+    render();
+  }
+
+  function handleOverlayClick(e) {
+    var t = e.target;
+    var d = appState.draft;
+
+    // Legacy recovery / origin actions
+    var legPick = t.closest("[data-legacy-pick]");
+    if (legPick) {
+      var src = legPick.getAttribute("data-legacy-pick");
+      var leg = appState.probe.legacy;
+      var bakDisk = S.createLegacyConflictBackup("disk", leg.diskRawText || JSON.stringify(leg.diskRawObj));
+      var bakLocal = S.createLegacyConflictBackup("local", leg.localRawText || JSON.stringify(leg.localRawObj));
+      if (!bakDisk.ok || !bakLocal.ok) {
+        showToast("无法写入冲突保护快照（空间不足），已中止覆盖，请先点击下载原文", { tone: "danger", persist: true });
+        return true;
+      }
+      leg.effectiveRawObj = src === "disk" ? leg.diskRawObj : leg.localRawObj;
+      leg.effectiveSource = src;
+      leg.status = "present";
+      leg.originInfo = S.inspectLegacyOrigin(leg.effectiveRawObj);
+      loadAndActivateTarget("legacy").then(function () {
+        if (src === "local" && store && store.isLegacy) store.mutate(function () {});
+        showToast("已按所选基准打开，并保留双方原文快照", { tone: "ok" });
+      });
+      return true;
+    }
+    var legDl = t.closest("[data-legacy-dl]");
+    if (legDl) {
+      var which = legDl.getAttribute("data-legacy-dl");
+      var leg2 = appState.probe.legacy;
+      var rawOut = which === "disk" ? leg2.diskRawText : (which === "local" ? leg2.localRawText : JSON.stringify(leg2.effectiveRawObj, null, 2));
+      if (rawOut) triggerDownloadFile("legacy_" + which + "_" + S.todayIso() + ".json", rawOut);
+      return true;
+    }
+    if (t.closest("[data-legacy-retry]")) { bootWorkbench(); return true; }
+    var legOrig = t.closest("[data-legacy-origin]");
+    if (legOrig) {
+      var chosen = legOrig.getAttribute("data-legacy-origin");
+      S.saveLegacyOriginChoice(chosen);
+      appState.probe.legacy.originInfo.templateKey = chosen;
+      appState.probe.legacy.originInfo.status = chosen === "custom" ? "custom" : "builtin";
+      loadAndActivateTarget("legacy");
+      return true;
+    }
+
+    // Plan picker actions
+    var pickOpen = t.closest("[data-pick-open]");
+    if (pickOpen) {
+      var pid = pickOpen.getAttribute("data-pick-open");
+      appState.overlayMode = "";
+      requestSwitch(pid);
+      return true;
+    }
+    var pickTpl = t.closest("[data-pick-tpl]");
+    if (pickTpl) {
+      var tid = pickTpl.getAttribute("data-pick-tpl");
+      if (tid === "legacy") { exportPlanTemplateFlow({ mode: "builtin" }); return true; }
+      appState.repo.read(tid).then(function (inst) { exportPlanTemplateFlow(inst.plan); });
+      return true;
+    }
+    var pickPre = t.closest("[data-pick-prereset]");
+    if (pickPre) {
+      var prid = pickPre.getAttribute("data-pick-prereset");
+      appState.repo.readPreReset(prid).then(function (oldInst) {
+        var existingSet = Object.create(null);
+        (appState.planItems || []).forEach(function (x) { existingSet[x.id] = true; });
+        var built = S.buildNewInstance(oldInst.plan, existingSet, oldInst.progress);
+        return appState.repo.create(built.instance).then(function () {
+          refreshPlanListMeta().then(function () {
+            appState.overlayMode = "";
+            requestSwitch(built.instance.id);
+            showToast("已将重置前进度另存为新副本并打开", { tone: "ok" });
+          });
+        });
+      }).catch(function () { showToast("未能读取重置前副本", { tone: "danger" }); });
+      return true;
+    }
+
+    // Onboarding & Preview actions
+    if (t.id === "btn-plan-preview" && d) {
+      if ($("plan-raw-input")) d.rawText = $("plan-raw-input").value;
+      if ($("chk-allow-empty")) d.allowEmptyTasks = !!$("chk-allow-empty").checked;
+      var changed = d.lastParsedRaw !== null && d.lastParsedRaw !== d.rawText;
+      if (d.plan && !changed) {
+        d.stage = "preview";
+        appState.overlayMode = "preview";
+        render();
+        return true;
+      }
+      if (d.plan && changed) {
+        openModal("重新识别原文吗？", "<p>重新识别会替换你在预览里的调整。</p>", [
+          { label: "保留预览调整", cls: "btn-secondary", onClick: function () { d.rawText = d.lastParsedRaw; d.stage = "preview"; appState.overlayMode = "preview"; render(); } },
+          { label: "重新识别", cls: "btn-primary", onClick: function () {
+            var r2 = parseRawIntoDraft(d);
+            if (!r2.isBuiltin && d.plan) { d.stage = "preview"; appState.overlayMode = "preview"; }
+            render();
+          }}
+        ]);
+        return true;
+      }
+      var r = parseRawIntoDraft(d);
+      if (r.isBuiltin) return true;
+      if (d.plan) { d.stage = "preview"; appState.overlayMode = "preview"; }
+      render();
+      return true;
+    }
+
+    if (t.id === "btn-ov-commit") { commitPlanDraft(); return true; }
+
+    var fixBtn = t.closest("[data-ov-fix]");
+    if (fixBtn) { applyDraftFix(parseInt(fixBtn.getAttribute("data-ov-fix"), 10)); return true; }
+
+    var jumpIss = t.closest("[data-ov-jump-issue]");
+    if (jumpIss && d) {
+      var ii = d.issues[parseInt(jumpIss.getAttribute("data-ov-jump-issue"), 10)];
+      if (ii && ii.path) {
+        var tm = /^\/tasks\/(\d+)/.exec(ii.path);
+        if (tm) {
+          var tIdx = Number(tm[1]);
+          d.taskPage = Math.floor(tIdx / 50);
+          if (d.plan && d.plan.tasks[tIdx]) d.expandedTaskId = d.plan.tasks[tIdx].id;
+          render();
+          var rowEl = $("view-root").querySelector('[data-ov-task-idx="' + tIdx + '"] input');
+          if (rowEl) { rowEl.scrollIntoView({ block: "center" }); rowEl.focus(); }
+        } else if (ii.path === "/title" && $("ov-plan-title")) $("ov-plan-title").focus();
+        else if (ii.path === "/start" && $("ov-plan-start")) $("ov-plan-start").focus();
+        else if (ii.path === "/end" && $("ov-plan-end")) $("ov-plan-end").focus();
+      }
+      return true;
+    }
+
+    var pageBtn = t.closest("[data-ov-page]");
+    if (pageBtn && d) { d.taskPage = parseInt(pageBtn.getAttribute("data-ov-page"), 10); render(); return true; }
+
+    var expTk = t.closest("[data-ov-tk-expand]");
+    if (expTk && d) { var tid2 = expTk.getAttribute("data-ov-tk-expand"); d.expandedTaskId = d.expandedTaskId === tid2 ? null : tid2; render(); return true; }
+
+    var delTk = t.closest("[data-ov-tk-del]");
+    if (delTk && d && d.plan) { d.plan.tasks.splice(parseInt(delTk.getAttribute("data-ov-tk-del"), 10), 1); d.dirty = true; revalidateDraft(d); render(); return true; }
+
+    var delTr = t.closest("[data-ov-tr-del]");
+    if (delTr && d && d.plan && d.plan.tracks.length > 1) { d.plan.tracks.splice(parseInt(delTr.getAttribute("data-ov-tr-del"), 10), 1); d.dirty = true; revalidateDraft(d); render(); return true; }
+    var delPd = t.closest("[data-ov-pd-del]");
+    if (delPd && d && d.plan) { d.plan.periods.splice(parseInt(delPd.getAttribute("data-ov-pd-del"), 10), 1); d.dirty = true; revalidateDraft(d); render(); return true; }
+    var delRs = t.closest("[data-ov-rs-del]");
+    if (delRs && d && d.plan) { d.plan.rest.splice(parseInt(delRs.getAttribute("data-ov-rs-del"), 10), 1); d.dirty = true; revalidateDraft(d); render(); return true; }
+    var delEv = t.closest("[data-ov-ev-del]");
+    if (delEv && d && d.plan) { d.plan.events.splice(parseInt(delEv.getAttribute("data-ov-ev-del"), 10), 1); d.dirty = true; revalidateDraft(d); render(); return true; }
+    var delNbt = t.closest("[data-ov-nbt-del]");
+    if (delNbt && d && d.plan) { d.plan.notebook.topics.splice(parseInt(delNbt.getAttribute("data-ov-nbt-del"), 10), 1); d.dirty = true; revalidateDraft(d); render(); return true; }
+
+    var act = t.closest("[data-ov-action]");
+    if (!act) return false;
+    var aName = act.getAttribute("data-ov-action");
+
+    if (aName === "start_new") { startNewPlanFlow(false); return true; }
+    if (aName === "open_picker") { openPlanPicker(); return true; }
+    if (aName === "pick_template_file") { $("file-plan-import").value = ""; $("file-plan-import").click(); return true; }
+    if (aName === "open_restore") { $("file-import").value = ""; $("file-import").click(); return true; }
+    if (aName === "preview_builtin") { appState.overlayMode = "preview_builtin"; render(); return true; }
+    if (aName === "open_legacy") { appState.overlayMode = ""; requestSwitch("legacy"); return true; }
+    if (aName === "create_builtin_copy") { createBuiltinCopyAndSwitch(); return true; }
+    if (aName === "init_legacy_demo") {
+      var rawDef = P.getBuiltinRouteB();
+      var comp = P.compileRouteB(rawDef, { isLegacy: true, diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable) });
+      var ls = new S.LegacyStore({ definition: rawDef, diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable) });
+      ls.mutate(function () {});
+      if (appState.probe) { appState.probe.legacy.status = "present"; appState.probe.legacy.effectiveRawObj = ls.state; }
+      activateContext(ls, comp, "legacy");
+      showToast("已建立原版寒假示范存档", { tone: "ok" });
+      return true;
+    }
+    if (aName === "cancel_overlay") {
+      if (hasActivePlan()) tryLeaveOverlay(function () { appState.overlayMode = ""; render(); });
+      else { appState.draft = null; appState.overlayMode = (appState.planItems.length > 0 || (appState.probe && appState.probe.legacy.status === "present")) ? "picker" : "onboarding"; render(); }
+      return true;
+    }
+    if (aName === "fill_sample" && d) { d.rawText = SAMPLE_SYNTAX_TEXT; d.dirty = true; render(); return true; }
+    if (aName === "tab_as_row" && d) { d.parserOpts.tabAsSingleRow = true; parseRawIntoDraft(d); if (d.plan) { d.stage = "preview"; appState.overlayMode = "preview"; } render(); return true; }
+    if (aName === "toggle_empty_go" && d) { d.allowEmptyTasks = true; parseRawIntoDraft(d); if (d.plan) { d.stage = "preview"; appState.overlayMode = "preview"; } render(); return true; }
+    if (aName === "back_to_input" && d) { d.stage = "input"; appState.overlayMode = "onboarding"; render(); return true; }
+    if (aName === "export_draft_fallback" && d) {
+      var valF = d.plan ? P.validatePlan(d.plan) : { ok: false };
+      if (valF.ok && valF.plan) exportPlanTemplateFlow(valF.plan);
+      else copyTextWithFeedback(d.rawText || "", "已复制原始清单文字", "原文");
+      return true;
+    }
+    if (aName === "shift_to_today" && d && d.plan) {
+      var diff = P.diffIsoDays(d.plan.start, d.frozenToday);
+      if (Number.isInteger(diff) && diff !== 0) { d.plan = P.shiftPlanDates(d.plan, diff); d.dirty = true; revalidateDraft(d); render(); }
+      return true;
+    }
+    if (aName === "add_task" && d && d.plan) {
+      d.plan.tasks.push({ id: nextSeqId(d.plan.tasks, "t"), title: "新任务", trackId: d.plan.tracks[0].id, required: false });
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+    if (aName === "batch_track" && d && d.plan && $("batch-track-sel")) {
+      var btId = $("batch-track-sel").value;
+      d.plan.tasks.forEach(function (tk) { if (d.selectedTaskIds[tk.id]) tk.trackId = btId; });
+      d.selectedTaskIds = Object.create(null); d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+    if (aName === "batch_period" && d && d.plan && $("batch-period-sel")) {
+      var bpId = $("batch-period-sel").value || null;
+      d.plan.tasks.forEach(function (tk) { if (d.selectedTaskIds[tk.id]) tk.periodId = bpId; });
+      d.selectedTaskIds = Object.create(null); d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+    if (aName === "add_track" && d && d.plan) {
+      var trId = nextSeqId(d.plan.tracks, "c");
+      d.plan.tracks.push({ id: trId, name: "方向 " + (d.plan.tracks.length + 1), color: P.DEFAULT_TRACK_COLORS[d.plan.tracks.length % P.DEFAULT_TRACK_COLORS.length] });
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+    if (aName === "add_period" && d && d.plan) {
+      var lastP = d.plan.periods[d.plan.periods.length - 1];
+      var ps = lastP ? P.addIsoDays(lastP.end, 1) : d.plan.start;
+      if (ps > d.plan.end) ps = d.plan.end;
+      d.plan.periods.push({ id: nextSeqId(d.plan.periods, "p"), name: "阶段 " + (d.plan.periods.length + 1), start: ps, end: d.plan.end });
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+    if (aName === "clear_periods" && d && d.plan) {
+      d.plan.periods = [];
+      d.plan.tasks.forEach(function (tk) { if (tk.periodId && tk.periodId.indexOf("auto_") !== 0) tk.periodId = null; });
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+    if (aName === "add_rest" && d && d.plan) {
+      d.plan.rest.push({ start: d.plan.end, end: d.plan.end, label: "休息", countStudy: true });
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+    if (aName === "add_exam" && d && d.plan) {
+      d.plan.events.push({ id: nextSeqId(d.plan.events, "e"), type: "exam", title: "模拟测验", date: d.plan.end, trackId: d.plan.tracks[0].id });
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+    if (aName === "add_milestone" && d && d.plan) {
+      d.plan.events.push({ id: nextSeqId(d.plan.events, "e"), type: "milestone", title: "阶段节点", date: d.plan.end });
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+    if (aName === "add_nb_topic" && d && d.plan) {
+      d.plan.notebook.enabled = true;
+      d.plan.notebook.topics.push({ id: nextSeqId(d.plan.notebook.topics, "k"), name: "分类 " + (d.plan.notebook.topics.length + 1) });
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+    return false;
+  }
+
+  function handleOverlayInput(e) {
+    var d = appState.draft;
+    if (!d) return false;
+    if (e.target.id === "plan-raw-input") { d.rawText = e.target.value; d.dirty = true; return true; }
+    return false;
+  }
+
+  function handleOverlayChange(e) {
+    var d = appState.draft;
+    if (!d) return false;
+    var el = e.target;
+    if (el.id === "chk-allow-empty") { d.allowEmptyTasks = !!el.checked; return true; }
+    if (!d.plan) return false;
+    var p = d.plan;
+
+    if (el.id === "ov-plan-title") { p.title = el.value; d.dirty = true; revalidateDraft(d); render(); return true; }
+    if (el.id === "ov-plan-start" || el.id === "ov-plan-end" || el.id === "ov-plan-days") {
+      var oldStart = p.start, oldEnd = p.end;
+      var oldDays = P.daysInclusive(oldStart, oldEnd) || 1;
+      var newStart = oldStart, newEnd = oldEnd;
+      if (el.id === "ov-plan-start" && P.isValidIsoDate(el.value)) {
+        newStart = el.value;
+        newEnd = P.addIsoDays(newStart, oldDays - 1);
+      } else if (el.id === "ov-plan-end" && P.isValidIsoDate(el.value)) {
+        newEnd = el.value;
+      } else if (el.id === "ov-plan-days") {
+        var nd = parseInt(el.value, 10);
+        if (Number.isInteger(nd) && nd >= 1 && nd <= 3650) newEnd = P.addIsoDays(oldStart, nd - 1);
+      }
+      var hasDatedItems = (p.tasks || []).some(function (t) { return !!t.due; }) || (p.periods && p.periods.length > 0) || (p.events && p.events.length > 0) || (p.rest && p.rest.length > 0);
+      var delta = P.diffIsoDays(oldStart, newStart);
+      if (el.id === "ov-plan-start" && hasDatedItems && Number.isInteger(delta) && delta !== 0) {
+        openModal(
+          "已修改开始日期（移动 " + delta + " 天）",
+          "<p>计划内包含显式截止日、阶段、休息日或考试节点，请选择日期处理方式：</p>",
+          [
+            { label: "取消", cls: "btn-secondary", onClick: function () { render(); } },
+            { label: "只改计划范围", cls: "btn-secondary", onClick: function () { p.start = newStart; p.end = newEnd; d.dirty = true; revalidateDraft(d); render(); } },
+            { label: "全部顺延相同天数", cls: "btn-primary", onClick: function () { d.plan = P.shiftPlanDates(p, delta); d.dirty = true; revalidateDraft(d); render(); } }
+          ]
+        );
+        return true;
+      }
+      p.start = newStart; p.end = newEnd;
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+
+    if (el.hasAttribute("data-ov-sel-task")) { d.selectedTaskIds[el.getAttribute("data-ov-sel-task")] = !!el.checked; render(); return true; }
+
+    if (el.hasAttribute("data-ov-tk-field")) {
+      var tp = el.getAttribute("data-ov-tk-field").split(":");
+      var tk = p.tasks[Number(tp[0])];
+      if (!tk) return true;
+      var fld = tp[1];
+      if (fld === "required") tk.required = !!el.checked;
+      else if (fld === "due") tk.due = el.value || null;
+      else if (fld === "periodId") tk.periodId = el.value || null;
+      else if (fld === "estimateMinutes") {
+        var pe = P.parseDurationInputToMinutes(el.value);
+        if (!pe.ok) { showToast(pe.error, { tone: "danger" }); return true; }
+        tk.estimateMinutes = pe.value;
+      } else tk[fld] = el.value;
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+
+    if (el.hasAttribute("data-ov-root")) {
+      var rf = el.getAttribute("data-ov-root");
+      if (rf === "targetMinutes" || rf === "bufferMinutes") {
+        var pr = P.parseDurationInputToMinutes(el.value);
+        if (!pr.ok) { showToast(pr.error, { tone: "danger" }); return true; }
+        p[rf] = rf === "bufferMinutes" ? (pr.value || 0) : pr.value;
+      } else if (rf === "timerMinutes") {
+        p.timerMinutes = el.value.trim() ? el.value.split(/[,，\s]+/).filter(Boolean).map(function (s) { return Number(s); }) : [];
+      }
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+
+    if (el.hasAttribute("data-ov-tr")) {
+      var trp = el.getAttribute("data-ov-tr").split(":");
+      var trObj = p.tracks[Number(trp[0])];
+      if (trObj) {
+        if (trp[1] === "targetMinutes") {
+          var ptr = P.parseDurationInputToMinutes(el.value);
+          if (!ptr.ok) { showToast(ptr.error, { tone: "danger" }); return true; }
+          trObj.targetMinutes = ptr.value;
+        } else trObj[trp[1]] = el.value;
+      }
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+
+    if (el.hasAttribute("data-ov-pd")) {
+      var pdp = el.getAttribute("data-ov-pd").split(":");
+      var pdObj = p.periods[Number(pdp[0])];
+      if (pdObj) {
+        if (pdp[1] === "targetMinutes") {
+          var ppd = P.parseDurationInputToMinutes(el.value);
+          if (!ppd.ok) { showToast(ppd.error, { tone: "danger" }); return true; }
+          pdObj.targetMinutes = ppd.value;
+        } else pdObj[pdp[1]] = el.value;
+      }
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+
+    if (el.hasAttribute("data-ov-rs")) {
+      var rsp = el.getAttribute("data-ov-rs").split(":");
+      var rsObj = p.rest[Number(rsp[0])];
+      if (rsObj) rsObj[rsp[1]] = rsp[1] === "countStudy" ? !!el.checked : el.value;
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+
+    if (el.hasAttribute("data-ov-ev")) {
+      var evp = el.getAttribute("data-ov-ev").split(":");
+      var evObj = p.events[Number(evp[0])];
+      if (evObj) {
+        if (evp[1] === "limitMinutes") evObj.limitMinutes = el.value === "" ? null : parseInt(el.value, 10);
+        else if (evp[1] === "maxScore") evObj.maxScore = el.value === "" ? null : Number(el.value);
+        else evObj[evp[1]] = el.value;
+      }
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+
+    if (el.id === "ov-nb-enabled") { p.notebook.enabled = !!el.checked; d.dirty = true; revalidateDraft(d); render(); return true; }
+    if (el.hasAttribute("data-ov-nbt")) {
+      var nbi = Number(el.getAttribute("data-ov-nbt"));
+      if (p.notebook.topics[nbi]) p.notebook.topics[nbi].name = el.value;
+      d.dirty = true; revalidateDraft(d); render(); return true;
+    }
+    return false;
+  }
+
+  /* ---------- Boot (strictly read-only probe before activating any Store!) ---------- */
+
+  function bootWorkbench() {
     bindGlobalEvents();
     if (typeof ResizeObserver === "function" && $("view-root")) {
       var lastWide = $("view-root").clientWidth >= 880;
@@ -6155,17 +9693,59 @@
         }
       }).observe($("view-root"));
     }
-    ensureTimerTicker();
-    render();
-    // Static PWA and Android assets have no desktop PowerShell endpoints.
-    if (isPhoneClient() || hasAndroidNative()) {
-      renderStorageStatus();
-      refreshFeishuStatus();
-    } else {
-      store.initDiskSync().then(function () {
-        loadTopics();
-        refreshFeishuStatus();
-      });
-    }
-  });
+
+    S.onExternalPlanChanged(function (msg) {
+      if (!appState.ctx || appState.ctx.id !== msg.id || appState.ctx.store.isLegacy) return;
+      if (msg.revision > appState.ctx.store.instance.revision) {
+        if (!appState.ctx.store.dirty) {
+          loadAndActivateTarget(msg.id).then(function () {
+            showToast("另一个窗口已更新此计划，已自动刷新", { tone: "info" });
+          });
+        } else {
+          appState.ctx.store.lastConflict = { code: "CONFLICT", currentRevision: msg.revision };
+          renderStorageStatus();
+          showToast("另一个窗口已保存更新，请点击左下角处理冲突", { tone: "warn", persist: true });
+        }
+      }
+    });
+
+    var urlIntent = P.parseStartupUrlIntent();
+    S.probeStorage().then(function (probe) {
+      appState.probe = probe;
+      appState.repo = probe.host.repo;
+      appState.planItems = (probe.plans && probe.plans.items) || [];
+
+      var decision = S.resolveActive(probe, urlIntent);
+      if (decision.action === "open") {
+        return loadAndActivateTarget(decision.id, urlIntent.view).catch(function () {
+          appState.overlayMode = "picker";
+          render();
+        });
+      }
+      if (decision.action === "legacy_recovery") {
+        appState.overlayMode = "legacy_recovery";
+        render();
+        return;
+      }
+      if (decision.action === "legacy_origin") {
+        appState.overlayMode = "legacy_origin";
+        render();
+        return;
+      }
+      if (decision.action === "preview_builtin") {
+        appState.overlayMode = "preview_builtin";
+        render();
+        return;
+      }
+      if (decision.action === "picker") {
+        appState.overlayMode = "picker";
+        render();
+        return;
+      }
+      // Fresh start -> zero-friction onboarding input screen!
+      startNewPlanFlow(true);
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", bootWorkbench);
 })(window);

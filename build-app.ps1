@@ -227,34 +227,40 @@ if ($PackTeammateZip) {
 
     $quickStart = @"
 ============================================================
-  2027 寒假执行台 · 队友 1 分钟上手指南（零依赖 · 零杀毒误报）
+  学习工作台 · 1 分钟上手指南（零依赖 · 零杀毒误报 · 完全离线）
 ============================================================
 
 1. 解压整个文件夹到任意位置（不要直接在压缩包预览里双击运行）。
 2. 首次启动：双击「安装桌面应用.bat」
-   - 自动在桌面和当前目录生成带专属应用图标的「2027寒假执行台」入口并直接弹出无边框独立应用窗口；
-   - 以后直接双击桌面「2027寒假执行台」图标即可启动，用完点软件左下角「关闭应用」自动保存并停服。
+   - 自动在桌面和当前目录生成带专属应用图标的入口并直接弹出无边框独立应用窗口；
+   - 以后直接双击桌面图标即可启动，用完点软件左下角「保存并退出…」自动保存并停服。
    - 本包不含任何无签名 .exe，全部走系统自带微软签名宿主，不会触发 Windows Defender 误报删除。
-3. 接入飞书队友群进度同步（30 秒图形化配置，不用碰黑框）：
-   - 点左侧「6 飞书联动」→ 点右上角「⚙ 连接配置」；
-   - 填你的「成员昵称」，把群里分享的自定义机器人「Webhook 地址」和「签名校验 Secret」粘进密码框，点「保存队友群 Webhook」；
-   - 回到「② 队友群今日进度同步」，先点「预检（Dry-Run）」，通过后点「推送今日进度到队友群」即可！
-4. 安全与隐私约定：
-   - 本分发包不含任何他人数据或密钥；你的学习记录保存在本机 data/state.json；
-   - Webhook 密钥只写入你本机 Windows 用户级环境变量，绝不写进任何代码或 JSON；
-   - 推群卡片仅包含：成员昵称 / 日期 / 主线方向 / 有效学时 / 今日完成摘要 / 当前卡点，绝不外泄错题本与本地路径。
-5. 自定义自己的计划模板（可选）：
-   - 复制 src\plans\custom.example.js 为 src\plans\custom.js 并在 index.html 引入即可。
+3. 零门槛开始你的学习计划（三步就开跑）：
+   - 首次打开直接把要做的事逐行粘贴进来（支持 # 标题、## 方向、! 必做、@YYYY-MM-DD 截止日，不写标记也能直接用）；
+   - 点「看一下安排」核对日期和任务 → 点「创建并开始」立刻进入今日学习计时或打卡；
+   - 也可导入队友发来的 .plan.json 纯模板，或点「体验寒假示范」查看内置 2027 寒假 140h 路线 B 示范。
+4. 接入飞书队友群进度同步（可选，默认关闭发群）：
+   - 点左侧「分享进度 / 飞书同步」可离线复制 6 项脱敏摘要；
+   - 如需发群，点「设备共用群设置」填入群机器人 Webhook，先点「预检（不发送）」，确认无误后再发送。
+5. 安全与隐私约定：
+   - 本分发包不含任何他人数据或密钥；你的通用计划保存在本机 data/user-plans-v1/（原版示范保存在 data/state.json）；
+   - 纯模板（*.plan.json）仅含任务与日期安排，个人备份（*.study-backup.json）含学习记录，请勿误发给队友；
+   - Webhook 密钥只写入本机 Windows 用户级环境变量，绝不写进任何代码、模板或备份文件。
 "@
     $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText((Join-Path $PkgDir "队友1分钟上手.txt"), $quickStart, $Utf8NoBom)
 
     # Mandatory pre-zip privacy gate: verify zero personal files & zero leaked tokens/paths!
-    foreach ($forbidden in @("data\eda-topics", "data\feishu-config.json", "data\state.json", "data\state.backup.json", "HANDOFF.md", "src\plans\custom.js")) {
+    foreach ($forbidden in @("data\eda-topics", "data\feishu-config.json", "data\state.json", "data\state.backup.json", "data\user-plans-v1", "data\legacy-conflict-snapshots", "HANDOFF.md", "src\plans\custom.js")) {
         if (Test-Path (Join-Path $PkgDir $forbidden)) {
             Remove-Item $StageRoot -Recurse -Force
             throw "隐私门禁拦截：分发包中发现禁止包含的个人文件 $forbidden"
         }
+    }
+    $forbiddenGlobs = Get-ChildItem -Path $PkgDir -Recurse -File | Where-Object { $_.Name -match '\.(plan|study-backup)\.json$|\.pre-reset\.bak$' }
+    if ($forbiddenGlobs) {
+        Remove-Item $StageRoot -Recurse -Force
+        throw ("隐私门禁拦截：分发包中发现禁止包含的个人计划/备份文件 {0}" -f $forbiddenGlobs[0].Name)
     }
     $textFiles = Get-ChildItem -Path $PkgDir -Recurse -File | Where-Object { $_.Extension -notin @(".ico", ".png", ".webp", ".jpg") }
     foreach ($tf in $textFiles) {

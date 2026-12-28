@@ -3,10 +3,15 @@ data/state.json
 data/state.backup.json
 data/state*.json
 data/.tmp_*
+data/user-plans-v1/
+data/legacy-conflict-snapshots/
 
 # Private EDA papers, projects and local manifest
 data/eda-topics/
 *workbench_backup_*.json
+*.plan.json
+*.study-backup.json
+*.pre-reset.bak
 
 # Personal Feishu bindings & local secrets (use *.example.json / .env.example instead)
 data/feishu-config.json

@@ -447,20 +447,29 @@ function Limit-CleanText([string]$Val, [int]$MaxLen, [string]$Fallback) {
     return $s
 }
 
-function Invoke-FeishuTeamPush($Payload) {
+function Invoke-FeishuTeamPush($Payload, [switch]$Isolated) {
     $cfg = Load-FeishuConfig
     if ($cfg.configCorrupt) { return @{ ok = $false; error = $cfg.configError } }
 
     $dryRun = ($null -ne $Payload.PSObject.Properties["dryRun"] -and [bool]$Payload.dryRun)
-    $syncToTable = ($null -ne $Payload.PSObject.Properties["syncToTable"] -and [bool]$Payload.syncToTable)
+    $syncToTable = if ($Isolated) { $false } else { ($null -ne $Payload.PSObject.Properties["syncToTable"] -and [bool]$Payload.syncToTable) }
     $channel = if ($null -ne $Payload.PSObject.Properties["channel"] -and [string]$Payload.channel -in @("webhook", "lark_im")) {
         [string]$Payload.channel
+    } elseif ($Isolated) {
+        return @{ ok = $false; error = "请明确选择发送渠道（webhook 或 lark_im）" }
     } elseif ($cfg.team -and $cfg.team.pushChannel -in @("webhook", "lark_im")) {
         [string]$cfg.team.pushChannel
     } else { "webhook" }
 
     # Strict allowlist: ONLY 6 public teammate fields are accepted; mistakes/fuse/localPath are never forwarded
-    $memberName = Limit-CleanText -Val $(if ($Payload.memberName) { [string]$Payload.memberName } else { [string]$cfg.team.memberName }) -MaxLen 32 -Fallback ""
+    $rawMember = if ($null -ne $Payload.PSObject.Properties["memberName"] -and $Payload.memberName) {
+        [string]$Payload.memberName
+    } elseif ($Isolated) {
+        ""
+    } else {
+        [string]$cfg.team.memberName
+    }
+    $memberName = Limit-CleanText -Val $rawMember -MaxLen 32 -Fallback ""
     if ([string]::IsNullOrWhiteSpace($memberName)) {
         return @{ ok = $false; error = "请先填写成员昵称（用于在队友群中标识你的进度卡片）" }
     }
@@ -640,6 +649,19 @@ function Invoke-FeishuTeamPush($Payload) {
     }
 
     $nowIso = (Get-Date).ToString("o")
+    if ($Isolated) {
+        return @{
+            ok           = $true
+            channel      = $channel
+            sent         = $true
+            webhookSent  = ($channel -eq "webhook")
+            signed       = ($channel -eq "webhook" -and $webhookSigned)
+            tableSynced  = $false
+            tableMessage = ""
+            lastPushAt   = $nowIso
+        }
+    }
+
     $cfg.team.memberName = $memberName
     $cfg.team.pushChannel = $channel
     $cfg.team.lastPushAt = $nowIso
@@ -1532,6 +1554,47 @@ function Handle-FeishuApiRequest($Request, $Response, [string]$Path) {
         return $true
     }
 
+    if ($Path -eq "/api/feishu/team/summary" -and $Request.HttpMethod -eq "POST") {
+        $origin = $Request.Headers["Origin"]
+        if ($origin -and $origin -ne $Request.Url.GetLeftPart([UriPartial]::Authority)) {
+            Send-Json -Response $Response -StatusCode 403 -JsonText '{"ok":false,"error":"仅允许同源工作台发送摘要"}'
+            return $true
+        }
+        $body = Read-RequestBodySafe $Request
+        try {
+            $inObj = $body | ConvertFrom-Json
+        } catch {
+            Send-Json -Response $Response -StatusCode 400 -JsonText '{"ok":false,"error":"摘要请求体不是合法 JSON"}'
+            return $true
+        }
+        if (-not $inObj) {
+            Send-Json -Response $Response -StatusCode 400 -JsonText '{"ok":false,"error":"摘要请求体为空"}'
+            return $true
+        }
+        $allowedSummaryKeys = @("channel", "memberName", "date", "mainTrack", "effectiveHours", "completedSummary", "blocker", "dryRun", "syncToTable")
+        foreach ($prop in $inObj.PSObject.Properties) {
+            if ($prop.Name -cnotin $allowedSummaryKeys) {
+                Send-Json -Response $Response -StatusCode 400 -JsonText ('{"ok":false,"error":"包含不允许的字段：' + $prop.Name + '"}')
+                return $true
+            }
+        }
+        if ($null -eq $inObj.PSObject.Properties["channel"] -or ([string]$inObj.channel -cnotin @("webhook", "lark_im"))) {
+            Send-Json -Response $Response -StatusCode 400 -JsonText '{"ok":false,"error":"必须显式指定合法的发送方式（webhook 或 lark_im）"}'
+            return $true
+        }
+        if ($null -eq $inObj.PSObject.Properties["dryRun"] -or $inObj.dryRun -isnot [bool]) {
+            Send-Json -Response $Response -StatusCode 400 -JsonText '{"ok":false,"error":"dryRun 必须为布尔值"}'
+            return $true
+        }
+        if ($null -ne $inObj.PSObject.Properties["syncToTable"] -and ($inObj.syncToTable -isnot [bool] -or $inObj.syncToTable -ne $false)) {
+            Send-Json -Response $Response -StatusCode 400 -JsonText '{"ok":false,"error":"隔离摘要接口不允许写入团队多维表格"}'
+            return $true
+        }
+        $res = Invoke-FeishuTeamPush -Payload $inObj -Isolated
+        Send-Json -Response $Response -StatusCode 200 -JsonText ($res | ConvertTo-Json -Depth 10 -Compress)
+        return $true
+    }
+
     if ($Path -eq "/api/feishu/team/push" -and $Request.HttpMethod -eq "POST") {
         $body = Read-RequestBodySafe $Request
         $inObj = $body | ConvertFrom-Json
@@ -1562,6 +1625,16 @@ function Handle-FeishuApiRequest($Request, $Response, [string]$Path) {
     if ($Path -eq "/api/feishu/base/push" -and $Request.HttpMethod -eq "POST") {
         $body = Read-RequestBodySafe $Request
         $inObj = $body | ConvertFrom-Json
+        if (-not $inObj) {
+            Send-Json -Response $Response -StatusCode 400 -JsonText '{"ok":false,"error":"同步请求体无效"}'
+            return $true
+        }
+        foreach ($fk in @("plan", "kind", "instanceVersion", "progressVersion")) {
+            if ($null -ne $inObj.PSObject.Properties[$fk]) {
+                Send-Json -Response $Response -StatusCode 400 -JsonText '{"ok":false,"error":"通用计划禁止调用原版个人 6 表写入接口"}'
+                return $true
+            }
+        }
         $res = Invoke-FeishuBasePush $inObj
         Send-Json -Response $Response -StatusCode 200 -JsonText ($res | ConvertTo-Json -Depth 8 -Compress)
         return $true

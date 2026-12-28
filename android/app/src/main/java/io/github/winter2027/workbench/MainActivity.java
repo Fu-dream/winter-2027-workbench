@@ -72,6 +72,7 @@ public class MainActivity extends Activity {
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
     private String pendingExportContent;
+    private String pendingExportFilename;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private long lastBackPressMs = 0L;
@@ -162,13 +163,15 @@ public class MainActivity extends Activity {
                 try (OutputStream os = getContentResolver().openOutputStream(dest)) {
                     if (os != null) {
                         os.write(pendingExportContent.getBytes(StandardCharsets.UTF_8));
-                        Toast.makeText(this, "备份 JSON 已保存", Toast.LENGTH_SHORT).show();
+                        boolean isTpl = pendingExportFilename != null && pendingExportFilename.endsWith(".plan.json");
+                        Toast.makeText(this, isTpl ? "计划模板已保存" : "备份 JSON 已保存", Toast.LENGTH_SHORT).show();
                     }
                 } catch (Exception e) {
                     Toast.makeText(this, "保存失败：" + e.getMessage(), Toast.LENGTH_SHORT).show();
                 }
             }
             pendingExportContent = null;
+            pendingExportFilename = null;
         }
     }
 
@@ -311,14 +314,16 @@ public class MainActivity extends Activity {
         public void saveExportFile(final String filename, final String content) {
             mainHandler.post(() -> {
                 pendingExportContent = content;
+                pendingExportFilename = filename != null && !filename.isEmpty() ? filename : "winter2027_backup.json";
                 Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("application/json");
-                intent.putExtra(Intent.EXTRA_TITLE, filename != null && !filename.isEmpty() ? filename : "winter2027_backup.json");
+                intent.putExtra(Intent.EXTRA_TITLE, pendingExportFilename);
                 try {
                     startActivityForResult(intent, REQ_EXPORT_FILE);
                 } catch (Exception e) {
                     pendingExportContent = null;
+                    pendingExportFilename = null;
                     Toast.makeText(MainActivity.this, "系统未提供文件保存器", Toast.LENGTH_SHORT).show();
                 }
             });
