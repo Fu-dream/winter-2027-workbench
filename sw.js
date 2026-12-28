@@ -1,7 +1,8 @@
 /* Zero-dependency offline-first Service Worker for Winter 2027 Workbench PWA.
  * Network-first for static shell assets; never caches or intercepts /api/* or cross-origin requests.
  */
-const CACHE_NAME = "winter-2027-workbench-v8";
+const CACHE_PREFIX = "winter-2027-workbench-";
+const CACHE_NAME = CACHE_PREFIX + "v9";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -24,14 +25,13 @@ self.addEventListener("install", (event) => {
     caches.open(CACHE_NAME)
       .then((cache) => cache.addAll(SHELL_ASSETS))
       .then(() => self.skipWaiting())
-      .catch(() => self.skipWaiting())
   );
 });
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });

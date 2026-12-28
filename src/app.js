@@ -8,12 +8,69 @@
   var DATA = global.WORKBENCH_DATA;
   var S = global.WorkbenchStore;
 
+  // Phone navigation and disclosures stay in memory. The stored views remain the same six.
+  var phoneScreen = global.matchMedia("(max-width: 768px)");
+  var phonePages = {
+    today:    { title: "今日执行", seal: "日课", guide: "选任务计时，记下学时，睡前收尾。" },
+    schedule: { title: "周计划",   seal: "伍拾", guide: "看每周目标，点热力图上的日期去打卡。" },
+    exams:    { title: "考场错题", seal: "试剑", guide: "练真题、记成绩，集中复盘错题。" },
+    v2:       { title: "V2.0 预研", seal: "格物", guide: "先看首考是否放行，再记录预研结论。" },
+    roadmap:  { title: "全年与红线", seal: "宏图", guide: "查比赛时间，按成绩调整每周竞赛投入。" },
+    feishu:   { title: "飞书同步", seal: "传书", guide: "核对今日摘要，脱敏后发到队友群。" }
+  };
+
+  function isPhoneClient() {
+    return phoneScreen.matches && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(global.location.hostname);
+  }
+
+  function phoneFold(key, title, content) {
+    return '<details class="details-box phone-fold" data-fold="' + esc(key) + '">' +
+      '<summary><span>' + esc(title) + '</span></summary>' + content + '</details>';
+  }
+
+  function foldOnPhone(key, title, content) {
+    return phoneScreen.matches ? phoneFold(key, title, content) : content;
+  }
+
+  function phonePanels(label, active, panels) {
+    return '<div class="phone-segments" role="group" aria-label="' + esc(label) + '">' +
+      panels.map(function (p) {
+        return '<button type="button" data-pane="' + p.id + '" aria-controls="panel-' + p.id +
+          '" aria-pressed="' + (p.id === active) + '">' + esc(p.label) + '</button>';
+      }).join("") + '</div>' +
+      panels.map(function (p) {
+        return '<div class="phone-panel" id="panel-' + p.id + '"' + (p.id === active ? '' : ' hidden') + '>' + p.html + '</div>';
+      }).join("");
+  }
+
+  function selectPhonePanel(id) {
+    if (!phoneScreen.matches || !$("panel-" + id)) return;
+    ui.phonePanel[store.state.activeView] = id;
+    $("view-root").querySelectorAll("[data-pane]").forEach(function (button) {
+      var selected = button.dataset.pane === id;
+      button.setAttribute("aria-pressed", String(selected));
+      $(button.getAttribute("aria-controls")).hidden = !selected;
+    });
+  }
+
+  function revealDayEntry() {
+    var entry = phoneScreen.matches && document.querySelector(".day-entry");
+    if (entry) entry.scrollIntoView({ block: "nearest" });
+  }
+
+  function fuseLabel(m) {
+    return { passed: "已放行", tripped: "已熔断", incomplete: "缺用时" }[m.fuse.status] || "待首考";
+  }
+
   var store = new S.Store();
   var ui = {
+    phonePanel: {},
+    showWeekTasks: false,
+    folds: Object.create(null),
     scheduleFilter: "all",
     mistakeFilter: "all",
     d1Expanded: true,
-    expandedExamId: "ex_m1",
+    expandedExamId: undefined,
     topics: {},
     timerInterval: null,
     feishuReportKind: "daily",
@@ -605,7 +662,7 @@
     var localTeamReady = fs.available && !cfg.configCorrupt && (teamChannel === "webhook" ? fs.teamWebhookReady : (fs.auth && fs.auth.userLoggedIn && cfgTeam.chatBound));
     var androidStatus = readAndroidNativeStatus();
     var androidTeamReady = !fs.available && !!(androidStatus && androidStatus.webhookReady);
-    var cloudReady = !fs.available && !androidTeamReady && hasCloudRelay();
+    var cloudReady = !fs.available && !hasAndroidNative() && hasCloudRelay();
     var canPushNow = localTeamReady || androidTeamReady || cloudReady;
     var channelNote = localTeamReady
       ? ("✅ 本机飞书已就绪（" + (teamChannel === "lark_im" ? ("群直推:" + esc(cfgTeam.groupName || "队友群")) : "群机器人 Webhook") + "）")
@@ -714,7 +771,7 @@
       });
     }
 
-    openModal("今日收尾 · " + m.effDate + "（" + m.phaseInfo.label + "）", bodyHtml, buttons);
+    openModal("今日收尾 · " + m.effDate + (phoneScreen.matches ? "" : "（" + m.phaseInfo.label + "）"), bodyHtml, buttons);
   }
 
   function esc(str) {
@@ -1004,7 +1061,7 @@
       navItems[i].classList.toggle("active", active);
       if (active) {
         navItems[i].setAttribute("aria-current", "page");
-        $("mobile-view-title").textContent = navItems[i].querySelector(".nav-label").textContent;
+        $("mobile-view-title").textContent = phoneScreen.matches ? phonePages[state.activeView].title : navItems[i].querySelector(".nav-label").textContent;
       } else {
         navItems[i].removeAttribute("aria-current");
       }
@@ -1055,6 +1112,10 @@
         '</div>';
     });
     $("sidebar-tracks").innerHTML = html;
+    var progress = $("phone-progress");
+    progress.innerHTML = '<span>主线 <b>' + m.committedLogged + ' / ' + m.committedTarget + 'h</b></span>' +
+      '<span class="' + (m.fuse.v2Cancelled ? 'danger' : '') + '">V2.0 ' + esc(fuseLabel(m)) + '  ›</span>';
+    progress.setAttribute("aria-label", progress.textContent + "，查看周计划");
 
     var fuseEl = $("sidebar-fuse-card");
     fuseEl.className = "sidebar-fuse " + (m.fuse.status === "tripped" ? "fuse-tripped" : (m.fuse.status === "passed" ? "fuse-passed" : ""));
@@ -1099,8 +1160,9 @@
     ];
 
     var d1AllDone = m.d1Done === m.d1Total;
-    var showD1Body = ui.d1Expanded;
+    var showD1Body = phoneScreen.matches || ui.d1Expanded;
 
+    var mockDay = MOCK_EXAM_DATES[m.effDate];
     var topAlert = "";
     if (!m.phaseInfo.inPlan) {
       topAlert = '<div class="banner banner-info"><div><strong>当前日期不在计划内（1/10–2/28）</strong>，学时不计入 140h。点「跳至 D1」可预览或补录。</div></div>';
@@ -1110,7 +1172,7 @@
       topAlert = '<div class="banner banner-info"><div><strong>返校准备期（2/27–2/28 · 0h）</strong>：整理宿舍、导出备份、核对 3/1–3/7 车队核查单，不排新学习任务，不计入 140h。</div></div>';
     } else if (m.effDate === DATA.meta.w7RestDay) {
       topAlert = '<div class="banner banner-ok"><div><strong>🌿 W7 指定休整日（2/24）</strong>：2/25 是蓝桥模考 2 终验，今天按计划休整养神；如自愿补学，学时仍正常计入 W7。</div></div>';
-    } else if (m.effDate === "2027-01-31" || m.effDate === "2027-02-21" || m.effDate === "2027-02-25") {
+    } else if (mockDay) {
       topAlert = '<div class="banner banner-danger"><div><strong>⚡ 硬验收模考日（' + esc(m.effDate) + '）</strong>：按规则，模考当日停其他学习任务，断网限时完卷并过 6 项交卷核查，次日复盘！</div><button class="btn btn-primary btn-sm" data-goto="exams" type="button">进入考场页</button></div>';
     }
 
@@ -1130,25 +1192,15 @@
     var hm = computeHeatmapData(state, m);
     var weekDays = hm.days.filter(function (d) { return d.weekId === w.id; });
 
-    return (
-      '<div class="view-header">' +
-        '<div>' +
-          '<div class="eyebrow">岁次丙午 · ' + esc(m.effDate) + ' · ' + esc(m.phaseInfo.label) + (hm.currentStreak > 0 ? (' · 连续 ' + hm.currentStreak + ' 天') : '') + '</div>' +
-          '<h1 class="view-title">今日执行与学时打卡 <span class="song-seal" aria-hidden="true">日课</span></h1>' +
-          '<p class="view-sub">上午 EDA 2.3–2.5h · 下午 STM32 1.7–2h · 睡前客观题 20min · 每周自选休 1 天</p>' +
-        '</div>' +
-        '<div class="header-controls date-controls">' +
-          '<label class="field-label" for="input-eff-date">日期</label>' +
-          '<input id="input-eff-date" class="input input-sm mono" type="date" value="' + esc(m.effDate) + '" min="2026-12-26" max="2027-12-31">' +
-          (state.selectedDate ? '<button id="btn-reset-date" class="btn btn-secondary btn-sm" type="button">回今天</button>' : '') +
-          '<button class="btn btn-secondary btn-sm" data-set-date="2027-01-10" type="button" title="跳至 1 月 10 日">跳至 D1</button>' +
-          '<button id="btn-finish-day" class="btn btn-primary btn-sm" type="button" title="今日复盘收尾并一键推飞书 (E)">✦ 今日收尾</button>' +
-        '</div>' +
-      '</div>' +
-
-      topAlert +
-      reviewBanner +
-
+    var phone = phoneScreen.matches;
+    var dateFields =
+      '<label class="field-label" for="input-eff-date">日期</label>' +
+      '<input id="input-eff-date" class="input input-sm mono" type="date" value="' + esc(m.effDate) + '" min="2026-12-26" max="2027-12-31">' +
+      (state.selectedDate ? '<button id="btn-reset-date" class="btn btn-secondary btn-sm" type="button">回今天</button>' : '') +
+      '<button class="btn btn-secondary btn-sm" data-set-date="2027-01-10" type="button" title="跳至 1 月 10 日">跳至 D1</button>';
+    var finish =
+      '<button id="btn-finish-day" class="btn btn-primary btn-sm" type="button" title="今日复盘收尾并一键推飞书 (E)">✦ 今日收尾</button>';
+    var kpis =
       '<div class="grid-4">' +
         '<div class="kpi-tile">' +
           '<div class="kpi-label">承诺学时</div>' +
@@ -1166,96 +1218,214 @@
           '<div class="kpi-foot">其中硬门槛 ' + m.gateDone + '/' + m.gateTotal + '</div>' +
         '</div>' +
         '<div class="kpi-tile">' +
-          '<div class="kpi-label">1/31 熔断判定</div>' +
+          '<div class="kpi-label">' + (phone ? '首考判定' : '1/31 熔断判定') + '</div>' +
           '<div class="kpi-value ' + (m.fuse.status === 'tripped' ? 'danger' : (m.fuse.status === 'passed' ? 'ok' : 'warn')) + '">' +
-            (m.fuse.status === 'tripped' ? '已熔断' : (m.fuse.status === 'passed' ? '已放行' : (m.fuse.status === 'incomplete' ? '缺用时' : '待首考'))) +
+            fuseLabel(m) +
           '</div>' +
           '<div class="kpi-foot">3/1–4/11 禁 V2 投板</div>' +
         '</div>' +
+      '</div>';
+
+    var quick =
+      '<section class="card quick-card">' +
+      (phone ? '' : (
+        '<div class="card-header">' +
+          '<h2 class="card-title">学时快记</h2>' +
+          '<button type="button" class="btn btn-secondary btn-sm timer-jump" data-jump=".timer-card">' + (timer.running ? '计时中 ↓' : '专注计时 ↓') + '</button>' +
+          '<span class="card-sub">' + esc(m.effDate) + ' · ' + esc(m.accountingWeek ? m.accountingWeek.code : "计划外 · 不计 140h") + '</span>' +
+        '</div>'
+      )) +
+      '<div class="field-row quick-fields">' +
+        '<select id="quick-track" aria-label="记账主线" class="select select-sm">' +
+          DATA.tracks.map(function (tr) {
+            var suffix = tr.id === "v2" && !m.fuse.v2Unlocked ? "（锁定）" : "";
+            return '<option value="' + tr.id + '">' + esc(tr.name + suffix) + '</option>';
+          }).join("") +
+        '</select>' +
+        '<label class="hours-input"><input id="quick-hours" class="input input-sm mono" type="number" step="0.25" min="0.05" max="24" value="1" aria-label="小时数"><span aria-hidden="true">h</span></label>' +
+        '<input id="quick-note" class="input input-sm" type="text" aria-label="学习内容" placeholder="做了什么？选填">' +
+        '<button id="btn-quick-log" class="btn btn-primary btn-sm" type="button">记一笔</button>' +
+      '</div>' +
+      '<div class="field-row hour-presets">' +
+        '<span class="muted" style="font-size:12px;">时长</span>' +
+        '<button class="btn btn-secondary btn-sm" data-fill-hours="0.5" type="button">0.5h</button>' +
+        '<button class="btn btn-secondary btn-sm" data-fill-hours="1" type="button">1.0h</button>' +
+        '<button class="btn btn-secondary btn-sm" data-fill-hours="2" type="button">2.0h</button>' +
+        '<button class="btn btn-secondary btn-sm" data-fill-hours="2.5" type="button">2.5h</button>' +
+      '</div>' +
+      '</section>';
+
+    function presetRow(items) {
+      return '<div class="preset-row">' + items.map(function (p) {
+        var active = timer.presetLabel === p.label ? " active" : "";
+        var label = phone ? ({ p25: "25m", p50: "50m" }[p.id] || p.label) : p.label;
+        return '<button type="button" class="preset-pill' + active + '" data-preset-label="' + esc(p.label) + '" data-preset-mode="' + p.mode + '" data-preset-sec="' + p.sec + '" data-preset-track="' + p.track + '">' + esc(label) + '</button>';
+      }).join("") + '</div>';
+    }
+    var examPreset = presets.slice(3).some(function (p) { return timer.presetLabel === p.label; });
+    var focus =
+      '<section class="card timer-card">' +
+      (phone ? '' : (
+        '<div class="card-header">' +
+          '<h2 class="card-title">专注计时</h2>' +
+          '<span class="badge badge-mono">' + esc(timer.presetLabel) + '</span>' +
+        '</div>'
+      )) +
+      (timer.taskTitle
+        ? '<div class="timer-focus-tag">' +
+            '<span class="focus-dot' + (timer.running ? ' is-running' : '') + '" aria-hidden="true"></span>' +
+            '<span class="timer-focus-name">聚焦任务：' + esc(timer.taskTitle) + '</span>' +
+            '<button id="btn-timer-clear-task" class="btn btn-ghost btn-xs" type="button" aria-label="解除任务聚焦">✕</button>' +
+          '</div>'
+        : '') +
+      presetRow(phone ? [presets[0], presets[2], presets[1]] : presets) +
+      '<div id="live-timer-readout" class="timer-display' + (timer.running ? ' running' : '') + '">' + formatHms(timerSec) + '</div>' +
+      '<div class="field-row timer-actions">' +
+        '<select id="timer-track" aria-label="专注主线" class="select select-sm">' +
+          DATA.tracks.map(function (tr) {
+            var suffix = tr.id === "v2" && !m.fuse.v2Unlocked ? (m.fuse.v2Cancelled ? "（已熔断禁记）" : "（待1/31放行）") : "";
+            return '<option value="' + tr.id + '"' + (timer.track === tr.id ? ' selected' : '') + '>' + esc(tr.name + suffix) + '</option>';
+          }).join("") +
+        '</select>' +
+        '<button id="btn-timer-toggle" class="btn btn-secondary btn-sm" type="button">' + (timer.running ? '暂停计时' : '开始专注') + '</button>' +
+        '<button id="btn-timer-commit" class="btn btn-secondary btn-sm" type="button">写入学时 (' + elapsedMin + 'm)</button>' +
+        '<button id="btn-timer-reset" class="btn btn-ghost btn-sm" type="button">清零</button>' +
+      '</div>' +
+      (phone ? phoneFold("presets", examPreset ? "模考计时 · " + timer.presetLabel : "更多模考计时", presetRow(presets.slice(3))) : '') +
+      '</section>';
+
+    var gates =
+      (showD1Body ? (
+        '<div class="check-list">' +
+        DATA.d1Gates.map(function (g) {
+          var checked = !!state.d1Gates[g.id];
+          var aux = state.auxTaskStates[g.id] || (checked ? "independent" : "todo");
+          return (
+            '<label class="check-item' + (checked ? ' is-done' : '') + '" style="cursor:pointer;">' +
+              '<input type="checkbox" data-d1-id="' + g.id + '"' + (checked ? ' checked' : '') + '>' +
+              '<div class="check-body">' +
+                '<div class="check-title">' + esc(g.title) + (aux !== "todo" && aux !== "independent" ? (' <span class="badge badge-warn">' + esc(CAP_TO_LABEL[aux]) + '</span>') : '') + '</div>' +
+                '<div class="check-desc">' + esc(g.desc) + '</div>' +
+              '</div>' +
+            '</label>'
+          );
+        }).join("") +
+        '</div>'
+      ) : '<div class="card-sub">' + (d1AllDone ? '环境、硬件与离线包已全部核查。' : '还有 ' + (m.d1Total - m.d1Done) + ' 项待核查。') + '</div>');
+    var notes =
+      '<div class="field-group" style="margin-bottom:10px;">' +
+        '<label class="field-label" for="note-win">今天独立跑通 / 掌握了什么？</label>' +
+        '<textarea id="note-win" class="textarea" data-daily-field="win" placeholder="例：独立按手册建出 LQFP48 封装；串口改 PWM 占空比在逻辑分析仪实测生效">' + esc(noteObj.win) + '</textarea>' +
+      '</div>' +
+      '<div class="field-group">' +
+        '<label class="field-label" for="note-blocker">卡点 / 明天第一件事接哪里？</label>' +
+        '<textarea id="note-blocker" class="textarea" data-daily-field="blocker" placeholder="例：编码器 16 位溢出换算还有点糊，明天先写 signed int16 差值验证">' + esc(noteObj.blocker) + '</textarea>' +
+      '</div>';
+    var logs =
+      (sortedLogs.length === 0
+        ? '<div class="empty-state">暂无学时。用「学时快记」记一笔，或从飞书拉取打卡。</div>'
+        : '<div class="check-list">' + sortedLogs.map(function (log) {
+            var tr = getTrackMeta(log.track);
+            var cls = S.classifyTimeLog(log, m.fuse);
+            var badgeCls = cls.kind === "review" ? "badge-danger" : (cls.kind === "v2_ineligible" ? "badge-warn" : "");
+            return (
+              '<div class="log-row">' +
+                '<div class="log-left">' +
+                  '<span class="badge badge-mono">' + esc((log.date || "无日期").slice(5)) + '</span>' +
+                  '<span class="badge ' + badgeCls + '" style="' + (badgeCls ? '' : ('border-color:' + tr.color + ';color:' + tr.color + ';')) + '">' + esc(tr.short) + '</span>' +
+                  '<span class="log-note" title="' + esc(log.note + " | " + cls.reason) + '">' + esc(log.note || cls.reason) + '</span>' +
+                '</div>' +
+                '<span class="log-hours">+' + log.hours + 'h</span>' +
+                '<button class="btn btn-ghost btn-sm" data-del-log="' + esc(log.id) + '" type="button" title="仅删除本地记录">✕</button>' +
+              '</div>'
+            );
+          }).join("") + '</div>');
+    var rhythm =
+      (weekDays.length ? (
+        '<div class="week-rhythm-strip" role="group" aria-label="本周每日学时节奏">' +
+          weekDays.map(function (d) {
+            var cls = "rhythm-pill hm-l" + d.level + (d.iso === m.effDate ? " is-selected" : "") + (d.isHoliday ? " is-holiday" : "") + (d.mockLabel ? " is-mock" : "");
+            var st = d.level > 0 && d.color ? (' style="--hm-color:' + d.color + ';"') : "";
+            return '<button type="button" class="' + cls + '"' + st + ' data-heatmap-date="' + esc(d.iso) + '" title="' + esc(formatHeatmapTooltip(d)) + '"><span>' + esc(d.shortDate) + '</span><span class="mono">' + (d.hours > 0 ? (d.hours + 'h') : (d.isRest ? '休' : (d.isHoliday ? '春' : '·'))) + '</span></button>';
+          }).join("") +
+        '</div>'
+      ) : '');
+
+    if (phone) {
+      var day = !m.phaseInfo.inPlan ? "计划外 · 不计 140h" : (w.isHoliday ? "春节 · 零强制" :
+        (w.isReturn ? "返校 · 零强制" : (m.effDate === DATA.meta.w7RestDay ? "休整日" : "D" + m.dayNumber + " · 已记 " + tb.committed + "h")));
+      var calendar = phoneFold("date", m.effDate.slice(5).replace("-", "/") + " · " + day,
+        '<div class="header-controls date-controls">' + dateFields + '</div>' +
+        '<p class="muted">' + esc(m.phaseInfo.label) + ' · ' + (m.daysToLanqiao > 0 ? '距蓝桥省赛 ' + m.daysToLanqiao + ' 天' :
+          (m.daysToLanqiao === 0 ? '今天省赛' : '蓝桥省赛已开始')) + '</p>' + topAlert);
+      var pending = w.tasks.filter(function (t) {
+        return (!state.tasks[t.id] || state.tasks[t.id].status !== "independent") && !(t.fuseControlled && m.fuse.v2Cancelled);
+      });
+      var mock = mockDay && DATA.exams.find(function (ex) { return ex.isMock && ex.targetDate === m.effDate; });
+      var restDay = w.isHoliday || w.isReturn || m.effDate === DATA.meta.w7RestDay;
+      var upcoming = restDay ? [] : pending.slice(0, 2);
+      if (mock) upcoming = pending.filter(function (t) { return t.track === mock.type; }).slice(0, 1);
+      var canExpand = w.tasks.length > upcoming.length;
+      var visibleTasks = canExpand && ui.showWeekTasks ? w.tasks : upcoming;
+      var weeklyTitle = !m.phaseInfo.inPlan ? "本周待办 · 预览" : (mock ? "今日模考" : (restDay ? "休整安排" : "本周待办"));
+      var emptyLabel = w.isHoliday ? "春节休息，今天没有必做任务。" :
+        (w.isReturn ? "返校整理，记得备份进度。" : (restDay ? "今天休息，为明天的模考留足精力。" : "本周没有待办任务"));
+      return (
+        '<section class="card day-overview" aria-label="进度总览">' +
+          '<div class="day-line">' + calendar + finish + '</div>' + kpis +
+        '</section>' +
+        '<section class="card weekly-tasks">' +
+          '<div class="card-header"><h2 class="card-title">' + weeklyTitle + '</h2>' +
+            '<button class="btn btn-ghost btn-sm" data-goto="schedule" type="button" aria-label="查看周计划">' +
+              (w.plannedHours ? esc(w.code.split(" · ")[0]) + ' · ' + m.loggedByWeek[w.id].total + '/' + w.plannedHours + 'h' : '查看周计划') + '  ›</button>' +
+            (canExpand ? '<button type="button" id="btn-week-tasks" class="btn btn-ghost btn-sm" aria-controls="week-task-list" aria-expanded="' + ui.showWeekTasks + '">' +
+              (ui.showWeekTasks ? '收起' : '全部 ' + w.tasks.length + ' 项') + '</button>' : '') +
+          '</div>' +
+          '<div class="check-list" id="week-task-list">' +
+            (visibleTasks.length ? visibleTasks.map(function (t) { return renderTaskRow(t, state, m); }).join("") :
+              (mock ? '' : '<div class="empty-state">' + emptyLabel + '</div>')) +
+            (mock ? '<button type="button" class="btn btn-secondary" data-jump-exam="' + esc(mock.id) + '">今天只做模考 · 去录入与核查 →</button>' : '') +
+          '</div>' +
+          (canExpand && ui.showWeekTasks ? '<p class="muted">点右侧状态，按实际完成方式切换。</p>' : '') +
+        '</section>' +
+        '<section class="card day-entry">' +
+          phonePanels("记录方式", ui.phonePanel.today || (timer.running ? "timer" : "quick"), [
+            { id: "quick", label: "快速记学时", html: quick },
+            { id: "timer", label: "专注计时", html: focus }
+          ]) +
+        '</section>' +
+        phoneFold("daily", "今日复盘快记", notes +
+          '<button class="btn btn-secondary" type="button" data-open-finish-day="true">查看收尾汇总</button>') +
+        phoneFold("logs", "近期学时流水 · " + state.timeLogs.length + " 条" + (m.reviewLogs.length ? " · " + m.reviewLogs.length + " 条待核对" : ""), reviewBanner + logs) +
+        phoneFold("gates", "D1 准备检查 · " + m.d1Done + " / " + m.d1Total, gates) +
+        (rhythm ? phoneFold("rhythm", "本周每日学时", rhythm) : '')
+      );
+    }
+
+    return (
+      '<div class="view-header">' +
+        '<div>' +
+          '<div class="eyebrow">岁次丙午 · ' + esc(m.effDate) + ' · ' + esc(m.phaseInfo.label) + (hm.currentStreak > 0 ? (' · 连续 ' + hm.currentStreak + ' 天') : '') + '</div>' +
+          '<h1 class="view-title">今日执行与学时打卡 <span class="song-seal" aria-hidden="true">日课</span></h1>' +
+          '<p class="view-sub">上午 EDA 2.3–2.5h · 下午 STM32 1.7–2h · 睡前客观题 20min · 每周自选休 1 天</p>' +
+        '</div>' +
+        '<div class="header-controls date-controls">' +
+          dateFields + finish +
+        '</div>' +
       '</div>' +
 
+      topAlert +
+      reviewBanner +
+      kpis +
       '<div class="grid-65 today-grid">' +
         '<div class="today-column">' +
-          '<section class="card quick-card">' +
-            '<div class="card-header">' +
-              '<h2 class="card-title">学时快记</h2>' +
-              '<button type="button" class="btn btn-secondary btn-sm timer-jump" data-jump=".timer-card">' + (timer.running ? '计时中 ↓' : '专注计时 ↓') + '</button>' +
-              '<span class="card-sub">' + esc(m.effDate) + ' · ' + esc(m.accountingWeek ? m.accountingWeek.code : "计划外 · 不计 140h") + '</span>' +
-            '</div>' +
-            '<div class="field-row quick-fields">' +
-              '<select id="quick-track" aria-label="记账主线" class="select select-sm">' +
-                DATA.tracks.map(function (tr) {
-                  var suffix = tr.id === "v2" && !m.fuse.v2Unlocked ? "（锁定）" : "";
-                  return '<option value="' + tr.id + '">' + esc(tr.name + suffix) + '</option>';
-                }).join("") +
-              '</select>' +
-              '<label class="hours-input"><input id="quick-hours" class="input input-sm mono" type="number" step="0.25" min="0.05" max="24" value="1" aria-label="小时数"><span aria-hidden="true">h</span></label>' +
-              '<input id="quick-note" class="input input-sm" type="text" aria-label="学习内容" placeholder="做了什么？选填">' +
-              '<button id="btn-quick-log" class="btn btn-primary btn-sm" type="button">记一笔</button>' +
-            '</div>' +
-            '<div class="field-row hour-presets">' +
-              '<span class="muted" style="font-size:12px;">时长</span>' +
-              '<button class="btn btn-secondary btn-sm" data-fill-hours="0.5" type="button">0.5h</button>' +
-              '<button class="btn btn-secondary btn-sm" data-fill-hours="1" type="button">1.0h</button>' +
-              '<button class="btn btn-secondary btn-sm" data-fill-hours="2" type="button">2.0h</button>' +
-              '<button class="btn btn-secondary btn-sm" data-fill-hours="2.5" type="button">2.5h</button>' +
-            '</div>' +
-          '</section>' +
-
-          '<section class="card timer-card">' +
-            '<div class="card-header">' +
-              '<h2 class="card-title">专注计时</h2>' +
-              '<span class="badge badge-mono">' + esc(timer.presetLabel) + '</span>' +
-            '</div>' +
-            (timer.taskTitle
-              ? '<div class="timer-focus-tag">' +
-                  '<span class="focus-dot' + (timer.running ? ' is-running' : '') + '" aria-hidden="true"></span>' +
-                  '<span class="timer-focus-name">聚焦任务：' + esc(timer.taskTitle) + '</span>' +
-                  '<button id="btn-timer-clear-task" class="btn btn-ghost btn-xs" type="button" aria-label="解除任务聚焦">✕</button>' +
-                '</div>'
-              : '') +
-            '<div class="preset-row">' +
-              presets.map(function (p) {
-                var active = timer.presetLabel === p.label ? " active" : "";
-                return '<button type="button" class="preset-pill' + active + '" data-preset-label="' + esc(p.label) + '" data-preset-mode="' + p.mode + '" data-preset-sec="' + p.sec + '" data-preset-track="' + p.track + '">' + esc(p.label) + '</button>';
-              }).join("") +
-            '</div>' +
-            '<div id="live-timer-readout" class="timer-display' + (timer.running ? ' running' : '') + '">' + formatHms(timerSec) + '</div>' +
-            '<div class="field-row timer-actions">' +
-              '<select id="timer-track" aria-label="专注主线" class="select select-sm">' +
-                DATA.tracks.map(function (tr) {
-                  var suffix = tr.id === "v2" && !m.fuse.v2Unlocked ? (m.fuse.v2Cancelled ? "（已熔断禁记）" : "（待1/31放行）") : "";
-                  return '<option value="' + tr.id + '"' + (timer.track === tr.id ? ' selected' : '') + '>' + esc(tr.name + suffix) + '</option>';
-                }).join("") +
-              '</select>' +
-              '<button id="btn-timer-toggle" class="btn btn-secondary btn-sm" type="button">' + (timer.running ? '暂停计时' : '开始专注') + '</button>' +
-              '<button id="btn-timer-commit" class="btn btn-secondary btn-sm" type="button">写入学时 (' + elapsedMin + 'm)</button>' +
-              '<button id="btn-timer-reset" class="btn btn-ghost btn-sm" type="button">清零</button>' +
-            '</div>' +
-          '</section>' +
-
+          quick + focus +
           '<section class="card">' +
             '<div class="card-header">' +
               '<h2 class="card-title">D1 前置闭环门禁 <span class="badge ' + (d1AllDone ? 'badge-success' : 'badge-warn') + '">' + m.d1Done + '/' + m.d1Total + '</span></h2>' +
               '<button id="btn-toggle-d1" aria-expanded="' + showD1Body + '" class="btn btn-ghost btn-sm" type="button">' + (showD1Body ? '收起' : '展开') + '</button>' +
             '</div>' +
-            (showD1Body ? (
-              '<div class="check-list">' +
-              DATA.d1Gates.map(function (g) {
-                var checked = !!state.d1Gates[g.id];
-                var aux = state.auxTaskStates[g.id] || (checked ? "independent" : "todo");
-                return (
-                  '<label class="check-item' + (checked ? ' is-done' : '') + '" style="cursor:pointer;">' +
-                    '<input type="checkbox" data-d1-id="' + g.id + '"' + (checked ? ' checked' : '') + '>' +
-                    '<div class="check-body">' +
-                      '<div class="check-title">' + esc(g.title) + (aux !== "todo" && aux !== "independent" ? (' <span class="badge badge-warn">' + esc(CAP_TO_LABEL[aux]) + '</span>') : '') + '</div>' +
-                      '<div class="check-desc">' + esc(g.desc) + '</div>' +
-                    '</div>' +
-                  '</label>'
-                );
-              }).join("") +
-              '</div>'
-            ) : '<div class="card-sub">' + (d1AllDone ? '环境、硬件与离线包已全部核查。' : '还有 ' + (m.d1Total - m.d1Done) + ' 项待核查。') + '</div>') +
+            gates +
           '</section>' +
         '</div>' +
 
@@ -1265,15 +1435,7 @@
               '<h2 class="card-title">本周任务 · ' + esc(w.code) + ' <span class="badge badge-mono">' + m.loggedByWeek[w.id].total + '/' + w.plannedHours + 'h</span></h2>' +
               '<button class="btn btn-ghost btn-sm" data-goto="schedule" type="button">查看周计划 →</button>' +
             '</div>' +
-            (weekDays.length ? (
-              '<div class="week-rhythm-strip" role="group" aria-label="本周每日学时节奏">' +
-                weekDays.map(function (d) {
-                  var cls = "rhythm-pill hm-l" + d.level + (d.iso === m.effDate ? " is-selected" : "") + (d.isHoliday ? " is-holiday" : "") + (d.mockLabel ? " is-mock" : "");
-                  var st = d.level > 0 && d.color ? (' style="--hm-color:' + d.color + ';"') : "";
-                  return '<button type="button" class="' + cls + '"' + st + ' data-heatmap-date="' + esc(d.iso) + '" title="' + esc(formatHeatmapTooltip(d)) + '"><span>' + esc(d.shortDate) + '</span><span class="mono">' + (d.hours > 0 ? (d.hours + 'h') : (d.isRest ? '休' : (d.isHoliday ? '春' : '·'))) + '</span></button>';
-                }).join("") +
-              '</div>'
-            ) : '') +
+            rhythm +
             '<div class="check-list">' +
               w.tasks.map(function (t) { return renderTaskRow(t, state, m); }).join("") +
             '</div>' +
@@ -1285,14 +1447,7 @@
               '<h2 class="card-title">今日复盘快记（' + esc(m.effDate) + '）</h2>' +
               '<button class="btn btn-ghost btn-sm" data-open-finish-day="true" type="button">收尾汇总 →</button>' +
             '</div>' +
-            '<div class="field-group" style="margin-bottom:10px;">' +
-              '<label class="field-label" for="note-win">今天独立跑通 / 掌握了什么？</label>' +
-              '<textarea id="note-win" class="textarea" data-daily-field="win" placeholder="例：独立按手册建出 LQFP48 封装；串口改 PWM 占空比在逻辑分析仪实测生效">' + esc(noteObj.win) + '</textarea>' +
-            '</div>' +
-            '<div class="field-group">' +
-              '<label class="field-label" for="note-blocker">卡点 / 明天第一件事接哪里？</label>' +
-              '<textarea id="note-blocker" class="textarea" data-daily-field="blocker" placeholder="例：编码器 16 位溢出换算还有点糊，明天先写 signed int16 差值验证">' + esc(noteObj.blocker) + '</textarea>' +
-            '</div>' +
+            notes +
           '</section>' +
 
           '<section class="card">' +
@@ -1300,24 +1455,7 @@
               '<h2 class="card-title">近期学时流水</h2>' +
               '<span class="card-sub">按核算日倒序 · 共 ' + state.timeLogs.length + ' 条</span>' +
             '</div>' +
-            (sortedLogs.length === 0
-              ? '<div class="empty-state">暂无学时。用「学时快记」记一笔，或从飞书拉取打卡。</div>'
-              : '<div class="check-list">' + sortedLogs.map(function (log) {
-                  var tr = getTrackMeta(log.track);
-                  var cls = S.classifyTimeLog(log, m.fuse);
-                  var badgeCls = cls.kind === "review" ? "badge-danger" : (cls.kind === "v2_ineligible" ? "badge-warn" : "");
-                  return (
-                    '<div class="log-row">' +
-                      '<div class="log-left">' +
-                        '<span class="badge badge-mono">' + esc((log.date || "无日期").slice(5)) + '</span>' +
-                        '<span class="badge ' + badgeCls + '" style="' + (badgeCls ? '' : ('border-color:' + tr.color + ';color:' + tr.color + ';')) + '">' + esc(tr.short) + '</span>' +
-                        '<span class="log-note" title="' + esc(log.note + " | " + cls.reason) + '">' + esc(log.note || cls.reason) + '</span>' +
-                      '</div>' +
-                      '<span class="log-hours">+' + log.hours + 'h</span>' +
-                      '<button class="btn btn-ghost btn-sm" data-del-log="' + esc(log.id) + '" type="button" title="仅删除本地记录">✕</button>' +
-                    '</div>'
-                  );
-                }).join("") + '</div>') +
+            logs +
           '</section>' +
         '</div>' +
       '</div>'
@@ -1350,7 +1488,7 @@
           : (lockedPending
               ? '<span class="badge badge-warn">待首考放行</span>'
               : '<div class="task-row-actions">' +
-                  '<button type="button" class="focus-task-btn' + (isFocusing ? ' is-running' : (isBound ? ' is-bound' : '')) + '" data-focus-task="' + esc(t.id) + '" aria-label="' + esc((isFocusing ? "暂停专注：" : "专注计时：") + t.title) + '" title="' + (isFocusing ? "暂停当前专注" : "直连专注计时器") + '">' + (isFocusing ? '■' : '▶') + '</button>' +
+                  '<button type="button" class="focus-task-btn' + (isFocusing ? ' is-running' : (isBound ? ' is-bound' : '')) + '" data-focus-task="' + esc(t.id) + '" aria-label="' + esc((isFocusing ? "暂停专注：" : "专注计时：") + t.title) + '" title="' + (isFocusing ? "暂停当前专注" : "直连专注计时器") + '">' + (phoneScreen.matches ? (isFocusing ? 'Ⅱ 暂停' : '▶ 计时') : (isFocusing ? '■' : '▶')) + '</button>' +
                   '<button type="button" class="cap-btn" data-task-cycle="' + esc(t.id) + '" aria-label="' + esc(t.title + "，当前" + cap.label + "，切换状态") + '" data-state="' + esc(stObj.status) + '" title="点击切换能力归因状态">' + esc(cap.label) + '</button>' +
                 '</div>')) +
       '</div>'
@@ -1397,6 +1535,27 @@
       var rawPct = w.plannedHours > 0 ? Math.round((wl.total / w.plannedHours) * 1000) / 10 : 0;
       var barPct = Math.min(100, rawPct);
 
+      var body =
+        '<div class="week-body">' +
+          (w.plannedHours > 0
+            ? '<div class="progress-bar"><div class="progress-fill" style="width:' + barPct + '%;background:var(--primary);"></div></div>'
+            : '') +
+          '<div class="week-summary-grid">' +
+            '<div class="week-summary-box"><div class="week-summary-label">EDA &amp; 成图主线</div>' + esc(w.summary.eda) + '</div>' +
+            '<div class="week-summary-box"><div class="week-summary-label">STM32 &amp; V2.0 主线</div>' + esc(w.summary.stm32) + '</div>' +
+          '</div>' +
+          '<div class="check-list">' +
+            tasks.map(function (t) { return renderTaskRow(t, state, m); }).join("") +
+          '</div>' +
+        '</div>';
+      if (phoneScreen.matches) {
+        return '<details class="' + cardCls + ' phone-week" data-fold="week-' + esc(w.id) + '"' + (isCurr ? ' open' : '') + '>' +
+          '<summary><span>' + esc(w.code) + '<small>' + esc(w.dateLabel) + (isCurr ? ' · 本周' : '') + '</small></span>' +
+            '<span>' + (w.plannedHours ? wl.total + ' / ' + w.plannedHours + 'h' : '零强制') + '</span></summary>' +
+          '<div class="week-info">' + esc(w.restNote) + (w.milestone ? ' · ' + esc(w.milestone.label) : '') +
+            '<br>' + esc(planBadges.join(" · ")) + (wtc.total ? ' · 独立 ' + wtc.done + '/' + wtc.total : '') +
+          '</div>' + body + '</details>';
+      }
       return (
         '<article class="' + cardCls + '">' +
           '<div class="week-head">' +
@@ -1413,37 +1572,17 @@
               '<span class="badge badge-mono">' + (wtc.total === 0 ? '零强制' : ('独立 ' + wtc.done + '/' + wtc.total)) + '</span>' +
             '</div>' +
           '</div>' +
-          '<div class="week-body">' +
-            (w.plannedHours > 0
-              ? '<div class="progress-bar"><div class="progress-fill" style="width:' + barPct + '%;background:var(--primary);"></div></div>'
-              : '') +
-            '<div class="week-summary-grid">' +
-              '<div class="week-summary-box"><div class="week-summary-label">EDA &amp; 成图主线</div>' + esc(w.summary.eda) + '</div>' +
-              '<div class="week-summary-box"><div class="week-summary-label">STM32 &amp; V2.0 主线</div>' + esc(w.summary.stm32) + '</div>' +
-            '</div>' +
-            '<div class="check-list">' +
-              tasks.map(function (t) { return renderTaskRow(t, state, m); }).join("") +
-            '</div>' +
-          '</div>' +
+          body +
         '</article>'
       );
     }).join("");
 
-    return (
-      '<div class="view-header">' +
-        '<div>' +
-          '<div class="eyebrow">五十日规划 · 140H 承诺 + 24H 机动</div>' +
-          '<h1 class="view-title">50 天分周执行矩阵 <span class="song-seal" aria-hidden="true">伍拾</span></h1>' +
-          '<p class="view-sub">承诺 140h，机动 24h 另计。春节与返校零强制，学时与独立验收分开核算。</p>' +
-        '</div>' +
-        '<div class="filter-tabs">' +
-          (hasCurrent ? '<button class="btn btn-secondary btn-sm" data-jump=".week-card.is-current" type="button">定位本周 ↓</button>' : '') +
-          filters.map(function (f) {
-            return '<button type="button" class="tab-btn' + (ui.scheduleFilter === f.id ? ' active' : '') + '" data-sched-filter="' + f.id + '">' + esc(f.label) + '</button>';
-          }).join("") +
-        '</div>' +
-      '</div>' +
-
+    var filterButtons =
+      filters.map(function (f) {
+        return '<button type="button" class="tab-btn' + (ui.scheduleFilter === f.id ? ' active' : '') + '" data-sched-filter="' + f.id + '">' + esc(f.label) + '</button>';
+      }).join("");
+    var locate = (hasCurrent ? '<button class="btn btn-secondary btn-sm" data-jump=".week-card.is-current" type="button">定位本周 ↓</button>' : '');
+    var progress =
       '<div class="grid-4">' +
         DATA.tracks.slice(0, 4).map(function (tr) {
           var target = m.targetByTrack[tr.id];
@@ -1458,11 +1597,29 @@
             '</div>'
           );
         }).join("") +
+      '</div>';
+    var weeks =
+      '<div style="display:flex;flex-direction:column;gap:12px;">' + (weekCards || '<div class="empty-state">该主线暂无周任务，可切换到全部主线。</div>') + '</div>';
+
+    if (phoneScreen.matches) {
+      var track = filters.find(function (f) { return f.id === ui.scheduleFilter; });
+      return renderHeatmapCard(state, m) +
+        '<div class="card plan-progress">' + progress + '</div>' +
+        '<div class="week-filters">' + phoneFold("week-filter", "按主线筛选 · " + track.label,
+          '<div class="filter-tabs">' + filterButtons + '</div>') + locate + '</div>' + weeks;
+    }
+    return (
+      '<div class="view-header">' +
+        '<div>' +
+          '<div class="eyebrow">五十日规划 · 140H 承诺 + 24H 机动</div>' +
+          '<h1 class="view-title">50 天分周执行矩阵 <span class="song-seal" aria-hidden="true">伍拾</span></h1>' +
+          '<p class="view-sub">承诺 140h，机动 24h 另计。春节与返校零强制，学时与独立验收分开核算。</p>' +
+        '</div>' +
+        '<div class="filter-tabs">' +
+          locate + filterButtons +
+        '</div>' +
       '</div>' +
-
-      renderHeatmapCard(state, m) +
-
-      '<div style="display:flex;flex-direction:column;gap:12px;">' + (weekCards || '<div class="empty-state">该主线暂无周任务，可切换到全部主线。</div>') + '</div>'
+      progress + renderHeatmapCard(state, m) + weeks
     );
   }
 
@@ -1578,13 +1735,19 @@
               (totalMin > 0 ? (totalMin + 'm · ') : '') + '交卷' + sgCount + '/6</span>');
   }
 
+  function expandedExam() {
+    // Only an explicit open/close should override the default when the screen rotates.
+    if (ui.expandedExamId !== undefined) return ui.expandedExamId;
+    return phoneScreen.matches ? null : "ex_m1";
+  }
+
   function renderExamsView(state, m) {
     var qsg = state.quickSubmitGuard;
     var qsgDone = Object.keys(qsg).filter(function (k) { return !!qsg[k]; }).length;
 
     var examListHtml = DATA.exams.map(function (ex) {
       var rec = state.exams[ex.id];
-      var isExp = ui.expandedExamId === ex.id;
+      var isExp = expandedExam() === ex.id;
       var pack = ex.type === "lanqiao" ? ui.topics[ex.id] : null;
       var locked = pack && pack.sealed && !state.unlockedMocks[ex.id];
 
@@ -1663,66 +1826,56 @@
       return ui.mistakeFilter === "all" || mk.topicId === ui.mistakeFilter;
     });
 
-    return (
-      '<div class="view-header">' +
-        '<div>' +
-          '<div class="eyebrow">闭卷实战 · LANQIAO EDA · 成图 180min</div>' +
-          '<h1 class="view-title">考场与模考 <span class="song-seal" aria-hidden="true">试剑</span></h1>' +
-          '<p class="view-sub">第 18 届蓝桥杯 · 嘉立创 EDA Pro V4 · 客观题 15%（不定项零/满分）· 设计题 85% 机阅与人工复核</p>' +
+    var strategy =
+      '<div class="header-controls">' +
+        '<label class="field-label" for="select-fuse-override">熔断策略</label>' +
+        '<select id="select-fuse-override" class="select select-sm">' +
+          '<option value="auto"' + (state.fuseOverride === "auto" ? " selected" : "") + '>自动按 1/31 首考实证判定</option>' +
+          '<option value="force_trip"' + (state.fuseOverride === "force_trip" ? " selected" : "") + '>手动从严熔断（强制取消 V2.0 6h）</option>' +
+        '</select>' +
+      '</div>';
+    var papers =
+      '<section class="exam-list">' +
+        '<div class="card-header exam-tools">' +
+          '<h2 class="card-title">' + (phoneScreen.matches ? '勾选已考' : '真题与模考') + ' <span class="badge badge-mono">' +
+            m.examsDone + ' / ' + m.examsTotal + (phoneScreen.matches ? '' : ' 完成') + '</span></h2>' +
+          '<div class="field-row">' +
+            '<button type="button" class="btn btn-secondary btn-sm" data-jump-exam="ex_m1">模考 1</button>' +
+            '<button type="button" class="btn btn-secondary btn-sm" data-jump-exam="ex_m2">模考 2</button>' +
+            '<button type="button" class="btn btn-ghost btn-sm" data-jump=".submit-guard">交卷核查</button>' +
+            '<button type="button" class="btn btn-ghost btn-sm" data-jump=".mistakes">错题本</button>' +
+          '</div>' +
         '</div>' +
-        '<div class="header-controls">' +
-          '<label class="field-label" for="select-fuse-override">熔断策略</label>' +
-          '<select id="select-fuse-override" class="select select-sm">' +
-            '<option value="auto"' + (state.fuseOverride === "auto" ? " selected" : "") + '>自动按 1/31 首考实证判定</option>' +
-            '<option value="force_trip"' + (state.fuseOverride === "force_trip" ? " selected" : "") + '>手动从严熔断（强制取消 V2.0 6h）</option>' +
-          '</select>' +
+        examListHtml +
+      '</section>';
+    var guard =
+      '<section class="card submit-guard" style="align-self:start;border-color:' + (qsgDone === 6 ? 'var(--success-border)' : 'var(--danger-border)') + ';">' +
+        '<div class="card-header">' +
+          '<h2 class="card-title" style="color:' + (qsgDone === 6 ? 'var(--success-text)' : 'var(--danger-text)') + ';">⚠ 第 14 条防零分交卷核查</h2>' +
+          '<button id="btn-reset-qsg" class="btn btn-ghost btn-sm" type="button">重置</button>' +
         '</div>' +
-      '</div>' +
-
-      examFuseBanner(m) +
-
-      '<div class="grid-65">' +
-        '<section class="exam-list">' +
-          '<div class="card-header exam-tools">' +
-            '<h2 class="card-title">真题与模考 <span class="badge badge-mono">' + m.examsDone + ' / ' + m.examsTotal + ' 完成</span></h2>' +
-            '<div class="field-row">' +
-              '<button type="button" class="btn btn-secondary btn-sm" data-jump-exam="ex_m1">模考 1</button>' +
-              '<button type="button" class="btn btn-secondary btn-sm" data-jump-exam="ex_m2">模考 2</button>' +
-              '<button type="button" class="btn btn-ghost btn-sm" data-jump=".submit-guard">交卷核查</button>' +
-              '<button type="button" class="btn btn-ghost btn-sm" data-jump=".mistakes">错题本</button>' +
-            '</div>' +
-          '</div>' +
-          examListHtml +
-        '</section>' +
-
-        '<section class="card submit-guard" style="align-self:start;border-color:' + (qsgDone === 6 ? 'var(--success-border)' : 'var(--danger-border)') + ';">' +
-          '<div class="card-header">' +
-            '<h2 class="card-title" style="color:' + (qsgDone === 6 ? 'var(--success-text)' : 'var(--danger-text)') + ';">⚠ 第 14 条防零分交卷核查</h2>' +
-            '<button id="btn-reset-qsg" class="btn btn-ghost btn-sm" type="button">重置</button>' +
-          '</div>' +
-          '<p class="card-sub" style="margin:-6px 0 10px;">每套题必留最后 30 分钟逐条钩清，6/6 全亮绿方可交卷。</p>' +
-          '<div class="check-list">' +
-            DATA.submitGuardSteps.map(function (s) {
-              var on = !!qsg[s.id];
-              return (
-                '<label class="check-item' + (on ? ' is-done' : '') + '" style="cursor:pointer;">' +
-                  '<input type="checkbox" data-qsg-id="' + s.id + '"' + (on ? ' checked' : '') + '>' +
-                  '<div class="check-body">' +
-                    '<div class="check-title">' + esc(s.title) + '</div>' +
-                    '<div class="check-desc">' + esc(s.desc) + '</div>' +
-                  '</div>' +
-                '</label>'
-              );
-            }).join("") +
-          '</div>' +
-          '<div style="margin-top:12px;">' +
-            (qsgDone === 6
-              ? '<div class="banner banner-ok" style="padding:8px 12px;">✓ 6/6 核查闭环 · 准予提交！</div>'
-              : '<div class="banner banner-danger" style="padding:8px 12px;">未完成核查（' + qsgDone + '/6）· 严禁直接交卷</div>') +
-          '</div>' +
-        '</section>' +
-      '</div>' +
-
+        '<p class="card-sub" style="margin:-6px 0 10px;">每套题必留最后 30 分钟逐条钩清，6/6 全亮绿方可交卷。</p>' +
+        '<div class="check-list">' +
+          DATA.submitGuardSteps.map(function (s) {
+            var on = !!qsg[s.id];
+            return (
+              '<label class="check-item' + (on ? ' is-done' : '') + '" style="cursor:pointer;">' +
+                '<input type="checkbox" data-qsg-id="' + s.id + '"' + (on ? ' checked' : '') + '>' +
+                '<div class="check-body">' +
+                  '<div class="check-title">' + esc(s.title) + '</div>' +
+                  '<div class="check-desc">' + esc(s.desc) + '</div>' +
+                '</div>' +
+              '</label>'
+            );
+          }).join("") +
+        '</div>' +
+        '<div style="margin-top:12px;">' +
+          (qsgDone === 6
+            ? '<div class="banner banner-ok" style="padding:8px 12px;">✓ 6/6 核查闭环 · 准予提交！</div>'
+            : '<div class="banner banner-danger" style="padding:8px 12px;">未完成核查（' + qsgDone + '/6）· 严禁直接交卷</div>') +
+        '</div>' +
+      '</section>';
+    var rubric =
       '<section class="card">' +
         '<div class="card-header">' +
           '<h2 class="card-title">蓝桥杯 V4 官方大纲 6 大 P0 考点（含 2 处电路纠偏）</h2>' +
@@ -1745,17 +1898,20 @@
             );
           }).join("") +
         '</div>' +
-      '</section>' +
-
+      '</section>';
+    var mistakeFilters =
+      '<div class="filter-tabs">' +
+        '<button type="button" class="tab-btn' + (ui.mistakeFilter === "all" ? " active" : "") + '" data-mk-filter="all">全部</button>' +
+        DATA.rubricTopics.map(function (r) {
+          return '<button type="button" class="tab-btn' + (ui.mistakeFilter === r.id ? " active" : "") + '" data-mk-filter="' + r.id + '">' + esc(r.num + "." + r.title.split("/")[0].trim()) + '</button>';
+        }).join("") +
+      '</div>';
+    var mistakes =
       '<section class="card mistakes">' +
         '<div class="card-header">' +
-          '<h2 class="card-title">客观题 &amp; 画板失分错题本 <span class="badge badge-mono">' + state.mistakes.length + ' 条</span></h2>' +
-          '<div class="filter-tabs">' +
-            '<button type="button" class="tab-btn' + (ui.mistakeFilter === "all" ? " active" : "") + '" data-mk-filter="all">全部</button>' +
-            DATA.rubricTopics.map(function (r) {
-              return '<button type="button" class="tab-btn' + (ui.mistakeFilter === r.id ? " active" : "") + '" data-mk-filter="' + r.id + '">' + esc(r.num + "." + r.title.split("/")[0].trim()) + '</button>';
-            }).join("") +
-          '</div>' +
+          '<h2 class="card-title">' + (phoneScreen.matches ? '错题本' : '客观题 &amp; 画板失分错题本') +
+            ' <span class="badge badge-mono">' + state.mistakes.length + ' 条</span></h2>' +
+          (phoneScreen.matches ? phoneFold("mistake-filter", ui.mistakeFilter === "all" ? "按考点筛选" : "筛选 · " + TOPIC_ID_TO_LABEL[ui.mistakeFilter], mistakeFilters) : mistakeFilters) +
         '</div>' +
         '<div class="field-row mistake-fields" style="margin-bottom:12px;">' +
           '<select id="mk-topic" aria-label="错题分类" class="select select-sm">' +
@@ -1768,7 +1924,7 @@
           '<button id="btn-add-mistake" class="btn btn-primary btn-sm" type="button">加入错题本</button>' +
         '</div>' +
         (filteredMistakes.length === 0
-          ? '<div class="empty-state">该分类暂无错题。可在上方记录，或从飞书拉取手机错题。</div>'
+          ? (isPhoneClient() ? '<div class="empty-state">暂无错题，记下第一道易错题吧。</div>' : '<div class="empty-state">该分类暂无错题。可在上方记录，或从飞书拉取手机错题。</div>')
           : '<div class="check-list">' + filteredMistakes.map(function (mk) {
               var topic = DATA.rubricTopics.filter(function (r) { return r.id === mk.topicId; })[0];
               var topicTxt = topic ? (topic.num + "." + topic.title) : (mk.rawTopic ? ("待核:" + mk.rawTopic) : "待核对分类");
@@ -1786,8 +1942,28 @@
                 '</div>'
               );
             }).join("") + '</div>') +
-      '</section>' +
-      topicArchive()
+      '</section>';
+
+    if (phoneScreen.matches) {
+      var gate = phoneFold("fuse", "1/31 熔断规则 · " + fuseLabel(m), strategy + examFuseBanner(m));
+      return phonePanels("考场功能", ui.phonePanel.exams || "papers", [
+        { id: "papers", label: "真题模考", html: gate + papers + topicArchive() },
+        { id: "mistakes", label: "错题本", html: mistakes + phoneFold("rubric", "蓝桥六大考点与掌握度", rubric) },
+        { id: "guard", label: "交卷核查", html: guard }
+      ]);
+    }
+    return (
+      '<div class="view-header">' +
+        '<div>' +
+          '<div class="eyebrow">闭卷实战 · LANQIAO EDA · 成图 180min</div>' +
+          '<h1 class="view-title">考场与模考 <span class="song-seal" aria-hidden="true">试剑</span></h1>' +
+          '<p class="view-sub">第 18 届蓝桥杯 · 嘉立创 EDA Pro V4 · 客观题 15%（不定项零/满分）· 设计题 85% 机阅与人工复核</p>' +
+        '</div>' +
+        strategy +
+      '</div>' +
+      examFuseBanner(m) +
+      '<div class="grid-65">' + papers + guard + '</div>' +
+      rubric + mistakes + topicArchive()
     );
   }
 
@@ -1811,11 +1987,18 @@
         '</div>' +
       '</div>' +
 
-      (m.fuse.v2Cancelled
+      (phoneScreen.matches
+        ? '<div class="banner ' + (m.fuse.v2Cancelled ? 'banner-danger' : (locked ? 'banner-warn' : 'banner-ok')) + '">' +
+            '<div><strong>V2.0 ' + esc(fuseLabel(m)) + '</strong> · ' +
+              (m.fuse.v2Cancelled ? '预研已取消' : (locked ? '暂不能记学时或勾选任务' : '仅限 W6，总计不超过 6h')) +
+              '<br>3/1–4/11 禁投板焊调，不买尾货。</div>' +
+            (locked ? '<button class="btn btn-secondary btn-sm" data-jump-exam="ex_m1" type="button">查看首考</button>' : '') +
+          '</div>'
+        : (m.fuse.v2Cancelled
         ? '<div class="banner banner-danger"><div><strong>🔴 首考熔断锁定</strong>：1/31 模考 1 未过线，已取消 V2.0 6h 配额并禁止新增计划内预研投入与完成声明。</div><button class="btn btn-secondary btn-sm" data-goto="exams" type="button">去考场页查看</button></div>'
         : (!m.fuse.v2Unlocked
             ? '<div class="banner banner-warn"><div><strong>🔒 待 1/31 蓝桥首考放行</strong>：首考未完成或缺少用时证据前，禁止提前消耗 V2.0 配额或标记完成；3/1–4/11 全期禁投板焊调、不买尾货。</div><button class="btn btn-secondary btn-sm" data-goto="exams" type="button">去录入首考</button></div>'
-            : '<div class="banner banner-ok"><div><strong>🟢 首考已放行 · W6 可用额度 ' + m.v2Remaining + ' / 6.0h</strong>：三条红线仍有效——① 寒假全局严控 ≤6h，不产整板 Gerber；② 不提前买淘宝尾货；③ <strong>3/1–4/11 全期严禁投板焊调</strong>。</div></div>')) +
+            : '<div class="banner banner-ok"><div><strong>🟢 首考已放行 · W6 可用额度 ' + m.v2Remaining + ' / 6.0h</strong>：三条红线仍有效——① 寒假全局严控 ≤6h，不产整板 Gerber；② 不提前买淘宝尾货；③ <strong>3/1–4/11 全期严禁投板焊调</strong>。</div></div>'))) +
 
       (m.v2OverCap > 0 ? '<div class="banner banner-danger"><div><strong>⚠ 已超出 6.0h 全局硬上限（实投 ' + m.v2RawLogged + 'h，超限 +' + m.v2OverCap + 'h）</strong>：已锁定新增 V2.0 学时，原始流水保留留痕，请把精力拉回蓝桥杯与 STM32！</div></div>' : '') +
 
@@ -1834,36 +2017,39 @@
                     '<input type="checkbox" data-v2-done="' + t.id + '"' + (rec.done ? ' checked' : '') + (locked ? ' disabled' : '') + '>' +
                     '<div class="check-body">' +
                       '<div class="check-title">' + '①②③④⑤'.charAt(idx) + ' ' + esc(t.title) + ' <span class="badge badge-mono" style="margin-left:6px;">预算 ' + t.hours + 'h</span></div>' +
-                      '<div class="check-desc">' + esc(t.detail) + '</div>' +
+                      (phoneScreen.matches ? '' : '<div class="check-desc">' + esc(t.detail) + '</div>') +
                     '</div>' +
                   '</label>' +
                   (canLogMore
                     ? '<button class="btn btn-secondary btn-sm" data-v2-quicklog="' + t.id + '" data-v2-hours="0.5" type="button">+0.5h</button>'
                     : '') +
                 '</div>' +
-                '<textarea class="textarea" style="min-height:52px;" aria-label="' + esc(t.title + '核查结论') + '" data-v2-note="' + t.id + '" placeholder="记录核查结论（例：已核清 §3.1/§8 矛盾改法；已脱离 AI 手算 TPS54302 88.7k/12k 反馈分压…）"' + (m.fuse.v2Cancelled ? ' disabled' : '') + '>' + esc(rec.note) + '</textarea>' +
+                foldOnPhone("risk-" + t.id, rec.note ? "查看核查结论" : "核查要点与记录",
+                  (phoneScreen.matches ? '<p class="check-desc">' + esc(t.detail) + '</p>' : '') +
+                  '<textarea class="textarea" style="min-height:52px;" aria-label="' + esc(t.title + '核查结论') + '" data-v2-note="' + t.id + '" placeholder="记录核查结论（例：已核清 §3.1/§8 矛盾改法；已脱离 AI 手算 TPS54302 88.7k/12k 反馈分压…）"' + (m.fuse.v2Cancelled ? ' disabled' : '') + '>' + esc(rec.note) + '</textarea>') +
               '</div>'
             );
           }).join("") +
         '</div>' +
       '</div>' +
 
-      '<div class="card card-compact">' +
-        '<div class="card-header">' +
-          '<h2 class="card-title">待闭环硬件规格矛盾速查</h2>' +
-          '<span class="badge badge-danger">投板前必闭合</span>' +
-        '</div>' +
-        '<div class="table-wrap">' +
-          '<table class="data-table">' +
-            '<thead><tr><th>位置</th><th>现状冲突</th><th>预研核对结论要求</th></tr></thead>' +
-            '<tbody>' +
-              '<tr><td class="mono">§1 L39 / §5.1 L272</td><td>已定型为 ¥0 3P 短接拔销（J_STOP），替代蘑菇头急停与钥匙</td><td>统一保留安全拔销口径，避免新旧两套机械件混写</td></tr>' +
-              '<tr><td class="mono">§3.1 L111 / §8 L358</td><td>仍残留“串接 NC 急停 + RUN 钥匙 + 动力硬停辅助触点”与“测拔钥匙/硬停”</td><td>明确区分：拔销仅切断逻辑许可（撤扭矩滑行），不物理切断电机动力母线</td></tr>' +
-              '<tr><td class="mono">§7.1 L327–332</td><td>保留 5 项发板前实物放行项（真车架/驱动睡眠态/开关孔距/CubeMX/制造包）</td><td>3/1–3/7 回车队仅核平台是否真用 F407，3 月全月禁投板，4/12 后重评</td></tr>' +
-            '</tbody>' +
-          '</table>' +
-        '</div>' +
-      '</div>'
+      foldOnPhone("specs", "投板前必须核对的硬件规格",
+        '<div class="card card-compact">' +
+          '<div class="card-header">' +
+            '<h2 class="card-title">待闭环硬件规格矛盾速查</h2>' +
+            '<span class="badge badge-danger">投板前必闭合</span>' +
+          '</div>' +
+          '<div class="table-wrap">' +
+            '<table class="data-table">' +
+              '<thead><tr><th>位置</th><th>现状冲突</th><th>预研核对结论要求</th></tr></thead>' +
+              '<tbody>' +
+                '<tr><td class="mono">§1 L39 / §5.1 L272</td><td>已定型为 ¥0 3P 短接拔销（J_STOP），替代蘑菇头急停与钥匙</td><td>统一保留安全拔销口径，避免新旧两套机械件混写</td></tr>' +
+                '<tr><td class="mono">§3.1 L111 / §8 L358</td><td>仍残留“串接 NC 急停 + RUN 钥匙 + 动力硬停辅助触点”与“测拔钥匙/硬停”</td><td>明确区分：拔销仅切断逻辑许可（撤扭矩滑行），不物理切断电机动力母线</td></tr>' +
+                '<tr><td class="mono">§7.1 L327–332</td><td>保留 5 项发板前实物放行项（真车架/驱动睡眠态/开关孔距/CubeMX/制造包）</td><td>3/1–3/7 回车队仅核平台是否真用 F407，3 月全月禁投板，4/12 后重评</td></tr>' +
+              '</tbody>' +
+            '</table>' +
+          '</div>' +
+        '</div>')
     );
   }
 
@@ -1883,6 +2069,7 @@
         '</div>' +
         '<div class="header-controls">' +
           '<span class="badge ' + (gpaObj.tone === "ok" ? "badge-success" : (gpaObj.tone === "warn" ? "badge-warn" : "badge-danger")) + '">当前竞赛上限：' + esc(gpaObj.cap) + '</span>' +
+          (phoneScreen.matches ? '<button type="button" class="btn btn-secondary btn-sm" data-jump=".gpa-option.selected">调整竞赛上限 ↓</button>' : '') +
         '</div>' +
       '</div>' +
 
@@ -1891,8 +2078,14 @@
           '<h2 class="card-title">2027 六阶段赛程</h2><span class="card-sub">核验于 2026-12-26，未发赛程以当年官方通知为准</span>' +
         '</div>' +
         '<div class="timeline-grid">' +
-          DATA.annualPhases.map(function (p) {
+          DATA.annualPhases.map(function (p, idx) {
             var badgeCls = p.tone === "red" ? "badge-danger" : (p.tone === "blue" ? "badge-primary" : (p.tone === "amber" ? "badge-warn" : ""));
+            var steps =
+              '<ul class="phase-bullets">' +
+                p.bullets.map(function (b) { return '<li>' + esc(b) + '</li>'; }).join("") +
+              '</ul>';
+            if (phoneScreen.matches) return phoneFold("phase-" + idx, p.period + " · " + p.title,
+              '<span class="badge ' + badgeCls + '">' + esc(p.tag) + '</span>' + steps);
             return (
               '<div class="phase-card tone-' + p.tone + '">' +
                 '<div class="field-row" style="justify-content:space-between;">' +
@@ -1900,9 +2093,7 @@
                   '<span class="badge ' + badgeCls + '">' + esc(p.tag) + '</span>' +
                 '</div>' +
                 '<div style="font-size:14px;font-weight:600;color:var(--ink);">' + esc(p.title) + '</div>' +
-                '<ul class="phase-bullets">' +
-                  p.bullets.map(function (b) { return '<li>' + esc(b) + '</li>'; }).join("") +
-                '</ul>' +
+                steps +
               '</div>'
             );
           }).join("") +
@@ -1915,6 +2106,7 @@
             '<h2 class="card-title">开学 GPA 保护红线（个人自管）</h2>' +
             '<span class="badge badge-mono">均学分绩权重 1.0</span>' +
           '</div>' +
+          (phoneScreen.matches ? '<p class="card-sub">按 2026 细则，零挂科、无补考重修，四级 ≥425，均学分绩前 50%。</p>' : '') +
           '<div class="check-list" style="margin-bottom:12px;">' +
             DATA.gpaLevels.map(function (g) {
               var sel = state.gpaLevel === g.id;
@@ -1932,70 +2124,72 @@
           '</div>' +
         '</section>' +
 
-        '<section class="card">' +
-          '<div class="card-header">' +
-            '<h2 class="card-title">3 月首周核查 &amp; 暑期单一重线拍板</h2>' +
-            '<span class="badge badge-mono">' + mwDone + '/' + DATA.marchWeek1Checklist.length + '</span>' +
-          '</div>' +
-          '<div class="check-list" style="margin-bottom:12px;">' +
-            DATA.marchWeek1Checklist.map(function (item) {
-              var on = !!state.marchWeek1[item.id];
-              return (
-                '<label class="check-item' + (on ? ' is-done' : '') + '" style="cursor:pointer;">' +
-                  '<input type="checkbox" data-mw-id="' + item.id + '"' + (on ? ' checked' : '') + '>' +
-                  '<div class="check-body"><div class="check-title" style="font-size:12.5px;">' + esc(item.text) + '</div></div>' +
-                '</label>'
-              );
-            }).join("") +
-          '</div>' +
-          '<div class="divider"></div>' +
-          '<div class="grid-2" style="margin-top:10px;gap:8px;">' +
-            '<div class="field-group">' +
-              '<label for="dec-stage" class="field-label">暑期主线状态（3月底初定/4月底锁）</label>' +
-              '<select id="dec-stage" class="select select-sm">' +
-                '<option value="undecided"' + (dec.stage === "undecided" ? " selected" : "") + '>寒假暂不定死（只打共通底座）</option>' +
-                '<option value="preliminary"' + (dec.stage === "preliminary" ? " selected" : "") + '>3 月底已初定方向</option>' +
-                '<option value="locked"' + (dec.stage === "locked" ? " selected" : "") + '>4 月底已锁定暑期唯一重线</option>' +
+        foldOnPhone("summer", "开学核查与暑期方向 · " + mwDone + "/" + DATA.marchWeek1Checklist.length,
+          '<section class="card">' +
+            '<div class="card-header">' +
+              '<h2 class="card-title">3 月首周核查 &amp; 暑期单一重线拍板</h2>' +
+              '<span class="badge badge-mono">' + mwDone + '/' + DATA.marchWeek1Checklist.length + '</span>' +
+            '</div>' +
+            '<div class="check-list" style="margin-bottom:12px;">' +
+              DATA.marchWeek1Checklist.map(function (item) {
+                var on = !!state.marchWeek1[item.id];
+                return (
+                  '<label class="check-item' + (on ? ' is-done' : '') + '" style="cursor:pointer;">' +
+                    '<input type="checkbox" data-mw-id="' + item.id + '"' + (on ? ' checked' : '') + '>' +
+                    '<div class="check-body"><div class="check-title" style="font-size:12.5px;">' + esc(item.text) + '</div></div>' +
+                  '</label>'
+                );
+              }).join("") +
+            '</div>' +
+            '<div class="divider"></div>' +
+            '<div class="grid-2" style="margin-top:10px;gap:8px;">' +
+              '<div class="field-group">' +
+                '<label for="dec-stage" class="field-label">暑期主线状态（3月底初定/4月底锁）</label>' +
+                '<select id="dec-stage" class="select select-sm">' +
+                  '<option value="undecided"' + (dec.stage === "undecided" ? " selected" : "") + '>寒假暂不定死（只打共通底座）</option>' +
+                  '<option value="preliminary"' + (dec.stage === "preliminary" ? " selected" : "") + '>3 月底已初定方向</option>' +
+                  '<option value="locked"' + (dec.stage === "locked" ? " selected" : "") + '>4 月底已锁定暑期唯一重线</option>' +
+                '</select>' +
+              '</div>' +
+              '<div class="field-group">' +
+                '<label for="dec-choice" class="field-label">暑期唯一重型团队主线</label>' +
+                '<select id="dec-choice" class="select select-sm">' +
+                  '<option value=""' + (dec.choice === "" ? " selected" : "") + '>待 3–4 月核实后选择</option>' +
+                  '<option value="smartcar"' + (dec.choice === "smartcar" ? " selected" : "") + '>全国大学生智能汽车竞赛（第22届）</option>' +
+                  '<option value="nuedc"' + (dec.choice === "nuedc" ? " selected" : "") + '>全国大学生电子设计竞赛（国赛大年）</option>' +
+                '</select>' +
+              '</div>' +
+            '</div>' +
+            '<div class="field-group" style="margin-top:8px;">' +
+              '<label for="dec-v2" class="field-label">4/12 蓝桥后 V2.0 投板重评结论</label>' +
+              '<select id="dec-v2" class="select select-sm">' +
+                '<option value="pending"' + (dec.v2AfterApril === "pending" ? " selected" : "") + '>3/1–4/11 全期禁投板，4/12 后再重评</option>' +
+                '<option value="approve"' + (dec.v2AfterApril === "approve" ? " selected" : "") + '>4/12 后重评通过：启动补齐放行项与投板</option>' +
+                '<option value="defer_summer"' + (dec.v2AfterApril === "defer_summer" ? " selected" : "") + '>保护成图/国赛/期末，推迟至暑假集中做整板</option>' +
               '</select>' +
             '</div>' +
-            '<div class="field-group">' +
-              '<label for="dec-choice" class="field-label">暑期唯一重型团队主线</label>' +
-              '<select id="dec-choice" class="select select-sm">' +
-                '<option value=""' + (dec.choice === "" ? " selected" : "") + '>待 3–4 月核实后选择</option>' +
-                '<option value="smartcar"' + (dec.choice === "smartcar" ? " selected" : "") + '>全国大学生智能汽车竞赛（第22届）</option>' +
-                '<option value="nuedc"' + (dec.choice === "nuedc" ? " selected" : "") + '>全国大学生电子设计竞赛（国赛大年）</option>' +
-              '</select>' +
+            '<div class="field-group" style="margin-top:8px;">' +
+              '<label for="dec-note" class="field-label">组队 / 车队组别核查备注</label>' +
+              '<textarea id="dec-note" class="textarea" style="min-height:54px;" placeholder="记录车队 22 届组别、指导老师反馈、电赛队友情况…">' + esc(dec.note) + '</textarea>' +
             '</div>' +
-          '</div>' +
-          '<div class="field-group" style="margin-top:8px;">' +
-            '<label for="dec-v2" class="field-label">4/12 蓝桥后 V2.0 投板重评结论</label>' +
-            '<select id="dec-v2" class="select select-sm">' +
-              '<option value="pending"' + (dec.v2AfterApril === "pending" ? " selected" : "") + '>3/1–4/11 全期禁投板，4/12 后再重评</option>' +
-              '<option value="approve"' + (dec.v2AfterApril === "approve" ? " selected" : "") + '>4/12 后重评通过：启动补齐放行项与投板</option>' +
-              '<option value="defer_summer"' + (dec.v2AfterApril === "defer_summer" ? " selected" : "") + '>保护成图/国赛/期末，推迟至暑假集中做整板</option>' +
-            '</select>' +
-          '</div>' +
-          '<div class="field-group" style="margin-top:8px;">' +
-            '<label for="dec-note" class="field-label">组队 / 车队组别核查备注</label>' +
-            '<textarea id="dec-note" class="textarea" style="min-height:54px;" placeholder="记录车队 22 届组别、指导老师反馈、电赛队友情况…">' + esc(dec.note) + '</textarea>' +
-          '</div>' +
-        '</section>' +
+          '</section>') +
       '</div>' +
 
-      '<div class="grid-2">' +
-        '<section class="card">' +
-          '<div class="card-header"><h2 class="card-title" style="color:var(--danger-text);">✕ 寒假果断砍掉的事（防贪多烂尾）</h2></div>' +
-          '<ul class="phase-bullets">' +
-            DATA.subtractionRules.winterDrop.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join("") +
-          '</ul>' +
-        '</section>' +
-        '<section class="card">' +
-          '<div class="card-header"><h2 class="card-title" style="color:var(--danger-text);">✕ 3 月全期禁止的事（保蓝桥与 GPA）</h2></div>' +
-          '<ul class="phase-bullets">' +
-            DATA.subtractionRules.marchDrop.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join("") +
-          '</ul>' +
-        '</section>' +
-      '</div>'
+      foldOnPhone("rules", "寒假与三月的取舍",
+        '<div class="grid-2">' +
+          '<section class="card">' +
+            '<div class="card-header"><h2 class="card-title" style="color:var(--danger-text);">✕ 寒假果断砍掉的事（防贪多烂尾）</h2></div>' +
+            '<ul class="phase-bullets">' +
+              DATA.subtractionRules.winterDrop.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join("") +
+            '</ul>' +
+          '</section>' +
+          '<section class="card">' +
+            '<div class="card-header"><h2 class="card-title" style="color:var(--danger-text);">✕ 3 月全期禁止的事（保蓝桥与 GPA）</h2></div>' +
+            '<ul class="phase-bullets">' +
+              DATA.subtractionRules.marchDrop.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join("") +
+            '</ul>' +
+          '</section>' +
+        '</div>')
     );
   }
 
@@ -2105,6 +2299,13 @@
   }
 
   function renderTeamCardPreviewHtml(team) {
+    if (isPhoneClient()) {
+      return '<div class="team-card-title"><span>' + esc(team.memberName || "待填昵称") + ' · ' + esc(team.date) +
+        '</span><strong>' + team.effectiveHours + ' h</strong></div>' +
+        '<div class="team-card-row"><span>主线</span><b>' + esc(team.mainTrack || "综合推进") + '</b></div>' +
+        '<div class="team-card-row"><span>完成</span><b>' + esc(team.completedSummary || "今日按计划推进中") + '</b></div>' +
+        '<div class="team-card-row"><span>卡点</span><b>' + esc(team.blocker || "暂无阻塞") + '</b></div>';
+    }
     return (
       '<div class="team-card-title">📌 队友学习进度同步 · ' + esc(team.memberName || "（请先填成员昵称）") + '（' + esc(team.date) + '）</div>' +
       '<div class="team-card-meta">' +
@@ -2139,6 +2340,87 @@
     var canTeamDry = !busy && !cfg.configCorrupt && (fs.available || useAndroidNative || useCloudForTeam);
     var canTeamPush = !busy && !cfg.configCorrupt && ((fs.available && teamChannelReady) || androidReady || useCloudForTeam);
 
+    var teamFields =
+      '<div class="grid-2" style="gap:10px;margin-bottom:10px;">' +
+        '<div class="field-group">' +
+          '<label class="field-label" for="team-member-name">成员昵称（必填）</label>' +
+          '<input id="team-member-name" class="input input-sm" type="text" maxlength="32" placeholder="例：阿明 / 硬件组-小王" value="' + esc(team.memberName) + '">' +
+        '</div>' +
+        '<div class="field-group">' +
+          '<label class="field-label" for="team-main-track">今日主线（可调整）</label>' +
+          '<input id="team-main-track" class="input input-sm" type="text" maxlength="48" value="' + esc(team.mainTrack) + '">' +
+        '</div>' +
+      '</div>' +
+
+      '<div class="grid-2" style="gap:10px;margin-bottom:10px;">' +
+        '<div class="field-group">' +
+          '<label class="field-label" for="team-summary">完成摘要（默认按计划推进）</label>' +
+          '<textarea id="team-summary" class="textarea" style="min-height:68px;" maxlength="360" placeholder="例：完成第 2 套蓝桥真题交卷核查 + 串口控制 PWM 占空比实测">' + esc(team.completedSummary) + '</textarea>' +
+        '</div>' +
+        '<div class="field-group">' +
+          '<label class="field-label" for="team-blocker">卡点 / 明日接手（可选）</label>' +
+          '<textarea id="team-blocker" class="textarea" style="min-height:68px;" maxlength="240" placeholder="例：QFN 扇出过孔间距还需明天复核（切勿填写本地路径或私密链接）">' + esc(team.blocker) + '</textarea>' +
+        '</div>' +
+      '</div>';
+    var preview =
+      '<div id="team-card-preview" class="team-card-preview" style="margin-bottom:10px;">' +
+        renderTeamCardPreviewHtml(team) +
+      '</div>';
+    var lastResult =
+      (ui.teamLastLog
+        ? '<div class="banner banner-' + esc(ui.teamLastLogTone) + '" style="padding:8px 12px;font-size:12.5px;margin-bottom:10px;">' + esc(ui.teamLastLog) + '</div>'
+        : '');
+    var reportTabs =
+      '<div class="filter-tabs">' +
+        '<button type="button" class="tab-btn' + (ui.feishuReportKind === "daily" ? " active" : "") + '" data-fs-kind="daily">今日战报</button>' +
+        '<button type="button" class="tab-btn' + (ui.feishuReportKind === "fuse" ? " active" : "") + '" data-fs-kind="fuse">首考熔断</button>' +
+        '<button type="button" class="tab-btn' + (ui.feishuReportKind === "weekly" ? " active" : "") + '" data-fs-kind="weekly">本周周报</button>' +
+      '</div>';
+    var reportFields =
+      '<div class="field-group" style="margin-bottom:10px;">' +
+        '<input id="fs-preview-title" aria-label="战报标题" class="input input-sm" type="text" value="' + esc(rep.title) + '" style="margin-bottom:6px;">' +
+        '<textarea id="fs-preview-md" aria-label="战报正文" class="textarea mono" style="min-height:110px;font-size:12px;">' + esc(rep.markdown) + '</textarea>' +
+      '</div>';
+    var copyReport =
+      '<button id="btn-fs-copy-md" class="btn btn-secondary btn-sm" type="button">复制战报 Markdown</button>';
+    var settings = ui.fsSettingsOpen ? renderFeishuSettingsPanel(state, fs, cfg, cfgTeam, busy) : "";
+
+    if (isPhoneClient()) {
+      var native = hasAndroidNative();
+      var ready = native ? androidReady : cloudReady;
+      var channel = native ? "安卓直推" : "云中转";
+      var destination = androidReady && androidStatus.groupName ? androidStatus.groupName : "队友群";
+      var status = !fs.loaded ? "检查中…" : (ready ? "已配置" : "待配置");
+      if (native && !androidStatus) status = "原生连接不可用";
+      return (
+        '<section class="card phone-connect">' +
+          '<div role="status" class="phone-connection' + (ready ? ' ready' : '') + '">' +
+            '<span class="status-dot"></span>' + channel + ' · ' + status +
+          '</div>' +
+          '<button id="btn-toggle-fs-settings" type="button" aria-expanded="' + ui.fsSettingsOpen +
+            '" class="btn btn-sm ' + (ready || ui.fsSettingsOpen ? 'btn-secondary' : 'btn-primary') + '"' + (busy ? ' disabled' : '') + '>' +
+            (ui.fsSettingsOpen ? '收起配置' : (native ? '⚙ 配置 Webhook' : '⚙ 配置云中转')) + '</button>' +
+        '</section>' + settings +
+        '<section class="card team-sync phone-team">' +
+          '<div class="card-header"><h2 class="card-title">今日进度</h2><span class="card-sub">仅发下方摘要</span></div>' +
+          preview + phoneFold("team-edit", "编辑昵称与摘要", teamFields) + lastResult +
+          '<div class="field-row team-actions">' +
+            '<button id="btn-team-push" class="btn btn-primary" type="button"' + (!canTeamPush ? ' disabled' : '') + '>' +
+              (busy === "team_push" ? "推送中…" : "推送今日进度到" + esc(destination)) + '</button>' +
+            '<button id="btn-team-dryrun" class="btn btn-secondary btn-sm" type="button"' + (!canTeamDry ? ' disabled' : '') + '>' +
+              (busy === "team_dry" ? "预检中…" : "预检（不发送）") + '</button>' +
+            '<button id="btn-team-copy" class="btn btn-secondary btn-sm" type="button">复制摘要</button>' +
+          '</div>' +
+          '<div class="phone-push-hint">' + (ready ? '最近推送 · ' + esc(formatShortTime(state.teamProfile.lastPushAt)) :
+            '先配置' + (native ? '队友群 Webhook' : '云中转') + '，也可直接复制摘要。') + '</div>' +
+        '</section>' +
+        phoneFold("personal", "电脑版专属 · 个人私有 6 表同步",
+          '<div class="personal-sync"><p>在电脑启动本地工作台，打开「飞书联动」拉取和核对个人 6 表。群推送不会同步这些记录。</p>' +
+          (conflicts.length ? '<p>还有 ' + conflicts.length + ' 项冲突，请在电脑端核对。</p>' : '') + '</div>') +
+        phoneFold("report", "查看与复制个人战报", reportTabs + reportFields + copyReport)
+      );
+    }
+
     return (
       '<div class="view-header">' +
         '<div>' +
@@ -2169,7 +2451,7 @@
         ? '<div class="banner banner-danger"><div><strong>⚠ 配置文件损坏保护</strong>：' + esc(cfg.configError) + '</div></div>'
         : '') +
 
-      (ui.fsSettingsOpen ? renderFeishuSettingsPanel(state, fs, cfg, cfgTeam, busy) : '') +
+      settings +
 
       // PRIMARY CARD ①: Private Personal 6-Table Sync & Reconciliation
       '<section class="card card-lift personal-sync">' +
@@ -2297,31 +2579,7 @@
           ' 最近群同步：' + esc(formatShortTime(cfgTeam.lastPushAt || (state.teamProfile && state.teamProfile.lastPushAt))) +
         '</div>' +
 
-        '<div class="grid-2" style="gap:10px;margin-bottom:10px;">' +
-          '<div class="field-group">' +
-            '<label class="field-label" for="team-member-name">成员昵称（必填）</label>' +
-            '<input id="team-member-name" class="input input-sm" type="text" maxlength="32" placeholder="例：阿明 / 硬件组-小王" value="' + esc(team.memberName) + '">' +
-          '</div>' +
-          '<div class="field-group">' +
-            '<label class="field-label" for="team-main-track">今日主线（可调整）</label>' +
-            '<input id="team-main-track" class="input input-sm" type="text" maxlength="48" value="' + esc(team.mainTrack) + '">' +
-          '</div>' +
-        '</div>' +
-
-        '<div class="grid-2" style="gap:10px;margin-bottom:10px;">' +
-          '<div class="field-group">' +
-            '<label class="field-label" for="team-summary">完成摘要（默认按计划推进）</label>' +
-            '<textarea id="team-summary" class="textarea" style="min-height:68px;" maxlength="360" placeholder="例：完成第 2 套蓝桥真题交卷核查 + 串口控制 PWM 占空比实测">' + esc(team.completedSummary) + '</textarea>' +
-          '</div>' +
-          '<div class="field-group">' +
-            '<label class="field-label" for="team-blocker">卡点 / 明日接手（可选）</label>' +
-            '<textarea id="team-blocker" class="textarea" style="min-height:68px;" maxlength="240" placeholder="例：QFN 扇出过孔间距还需明天复核（切勿填写本地路径或私密链接）">' + esc(team.blocker) + '</textarea>' +
-          '</div>' +
-        '</div>' +
-
-        '<div id="team-card-preview" class="team-card-preview" style="margin-bottom:10px;">' +
-          renderTeamCardPreviewHtml(team) +
-        '</div>' +
+        teamFields + preview +
 
         (cfgTeam.tableBound
           ? '<label class="field-row" style="margin-bottom:10px;cursor:pointer;font-size:12.5px;">' +
@@ -2330,9 +2588,7 @@
             '</label>'
           : '<div class="muted" style="font-size:12px;margin-bottom:10px;">可选扩展：如需同步汇总到独立团队多维表格，可在 <code>配置飞书连接.bat</code> 选 [2] 绑定。</div>') +
 
-        (ui.teamLastLog
-          ? '<div class="banner banner-' + esc(ui.teamLastLogTone) + '" style="padding:8px 12px;font-size:12.5px;margin-bottom:10px;">' + esc(ui.teamLastLog) + '</div>'
-          : '') +
+        lastResult +
 
         '<div class="field-row team-actions">' +
           '<button id="btn-team-copy" class="btn btn-secondary btn-sm" type="button">复制脱敏摘要</button>' +
@@ -2346,11 +2602,7 @@
       '<section class="card">' +
         '<div class="card-header">' +
           '<h2 class="card-title">③ 个人私密战报</h2>' +
-          '<div class="filter-tabs">' +
-            '<button type="button" class="tab-btn' + (ui.feishuReportKind === "daily" ? " active" : "") + '" data-fs-kind="daily">今日战报</button>' +
-            '<button type="button" class="tab-btn' + (ui.feishuReportKind === "fuse" ? " active" : "") + '" data-fs-kind="fuse">首考熔断</button>' +
-            '<button type="button" class="tab-btn' + (ui.feishuReportKind === "weekly" ? " active" : "") + '" data-fs-kind="weekly">本周周报</button>' +
-          '</div>' +
+          reportTabs +
         '</div>' +
 
         '<div class="field-row channel-row" style="margin-bottom:10px;">' +
@@ -2370,13 +2622,10 @@
           '</div>'
         ) : '') +
 
-        '<div class="field-group" style="margin-bottom:10px;">' +
-          '<input id="fs-preview-title" aria-label="战报标题" class="input input-sm" type="text" value="' + esc(rep.title) + '" style="margin-bottom:6px;">' +
-          '<textarea id="fs-preview-md" aria-label="战报正文" class="textarea mono" style="min-height:110px;font-size:12px;">' + esc(rep.markdown) + '</textarea>' +
-        '</div>' +
+        reportFields +
 
         '<div class="field-row">' +
-          '<button id="btn-fs-copy-md" class="btn btn-secondary btn-sm" type="button">复制战报 Markdown</button>' +
+          copyReport +
           '<button id="btn-fs-push-now" class="btn btn-primary btn-sm" type="button"' + (!fs.available || !channelReady || busy ? ' disabled' : '') + '>' + (busy === "push" ? "发送中…" : (channelReady ? "确认推送到个人通道" : "当前通道未配置")) + '</button>' +
         '</div>' +
       '</section>' +
@@ -2406,6 +2655,8 @@
   function renderFeishuSettingsPanel(state, fs, cfg, cfgTeam, busy) {
     var tab = ui.fsSettingsTab === "personal" ? "personal" : (ui.fsSettingsTab === "cloud" ? "cloud" : "team");
     var anSt = readAndroidNativeStatus();
+    var phone = isPhoneClient();
+    if (phone) tab = hasAndroidNative() ? "team" : "cloud";
     var canSaveTeamWh = fs.available || !!anSt;
     var whReadyEff = anSt ? !!anSt.webhookReady : fs.teamWebhookReady;
     var whSignedEff = anSt ? !!anSt.webhookSigned : fs.teamWebhookSigned;
@@ -2416,14 +2667,16 @@
 
     return (
       '<section class="card settings-panel">' +
-        '<div class="card-header">' +
-          '<h2 class="card-title">飞书连接配置</h2>' +
-          '<div class="filter-tabs">' +
-            '<button type="button" class="tab-btn' + (tab === "team" ? " active" : "") + '" data-fs-cfg-tab="team">队友群与团队表</button>' +
-            '<button type="button" class="tab-btn' + (tab === "personal" ? " active" : "") + '" data-fs-cfg-tab="personal">个人 6 表与战报</button>' +
-            '<button type="button" class="tab-btn' + (tab === "cloud" ? " active" : "") + '" data-fs-cfg-tab="cloud">☁ 手机云中转</button>' +
-          '</div>' +
-        '</div>' +
+        (phone ? '<h2 class="card-title">' + (tab === "cloud" ? '配置云中转' : '配置队友群 Webhook') + '</h2>' : (
+          '<div class="card-header">' +
+            '<h2 class="card-title">飞书连接配置</h2>' +
+            '<div class="filter-tabs">' +
+              '<button type="button" class="tab-btn' + (tab === "team" ? " active" : "") + '" data-fs-cfg-tab="team">队友群与团队表</button>' +
+              '<button type="button" class="tab-btn' + (tab === "personal" ? " active" : "") + '" data-fs-cfg-tab="personal">个人 6 表与战报</button>' +
+              '<button type="button" class="tab-btn' + (tab === "cloud" ? " active" : "") + '" data-fs-cfg-tab="cloud">☁ 手机云中转</button>' +
+            '</div>' +
+          '</div>'
+        )) +
 
         (ui.fsSettingsLog
           ? '<div class="banner banner-' + esc(ui.fsSettingsLogTone) + '" style="padding:8px 12px;font-size:12.5px;margin-bottom:10px;">' + esc(ui.fsSettingsLog) + '</div>'
@@ -2431,25 +2684,30 @@
 
         (tab === "cloud" ? (
           '<div class="settings-box">' +
-            '<div class="settings-box-title">☁ 手机 4G/5G 云中转配置（方案 C · Cloudflare Worker）</div>' +
-            '<div class="muted" style="font-size:12px;">状态：' + (cloudReady ? '✅ 本设备浏览器已保存云中转配置' : '⚪ 未配置（按仓库 cloud/README.md 2 分钟部署后填入即可）') + '</div>' +
+            (phone ? '' : (
+              '<div class="settings-box-title">☁ 手机 4G/5G 云中转配置（方案 C · Cloudflare Worker）</div>' +
+              '<div class="muted" style="font-size:12px;">状态：' + (cloudReady ? '✅ 本设备浏览器已保存云中转配置' : '⚪ 未配置（按仓库 cloud/README.md 2 分钟部署后填入即可）') + '</div>'
+            )) +
             '<div class="grid-2" style="gap:8px;">' +
               '<div class="field-group"><label class="field-label" for="cfg-cloud-url">Cloudflare Worker 地址（HTTPS）</label><input id="cfg-cloud-url" class="input input-sm mono" type="url" autocomplete="off" placeholder="https://winter2027-relay.xxx.workers.dev" value="' + esc(relay.url) + '"></div>' +
               '<div class="field-group"><label class="field-label" for="cfg-cloud-member">成员昵称</label><input id="cfg-cloud-member" class="input input-sm" type="text" maxlength="32" placeholder="如：001 / 阿明" value="' + esc(curMember) + '"></div>' +
             '</div>' +
-            '<div class="field-group"><label class="field-label" for="cfg-cloud-token">云中转个人访问口令（RELAY_ACCESS_TOKEN，密码掩码）</label><input id="cfg-cloud-token" class="input input-sm mono" type="password" autocomplete="off" placeholder="' + (relay.token ? '已保存在本机浏览器（留空保持不变，填新值则覆盖）' : '输入你在 Cloudflare 设置的访问口令') + '"></div>' +
+            '<div class="field-group"><label class="field-label" for="cfg-cloud-token">' + (phone ? '个人访问口令' : '云中转个人访问口令（RELAY_ACCESS_TOKEN，密码掩码）') + '</label><input id="cfg-cloud-token" class="input input-sm mono" type="password" autocomplete="off" placeholder="' + (relay.token ? '已保存在本机浏览器（留空保持不变，填新值则覆盖）' : '输入你在 Cloudflare 设置的访问口令') + '"></div>' +
             '<div class="field-row">' +
               '<button id="btn-cfg-save-cloud" class="btn btn-primary btn-sm" type="button"' + (busy ? ' disabled' : '') + '>保存云中转</button>' +
               '<button id="btn-cfg-test-cloud" class="btn btn-secondary btn-sm" type="button"' + (busy ? ' disabled' : '') + '>' + (busy === "cloud_test" ? "连通测试中…" : "测试连通性") + '</button>' +
               (cloudReady ? '<button id="btn-cfg-clear-cloud" class="btn btn-ghost btn-sm" type="button"' + (busy ? ' disabled' : '') + '>清除本机云中转</button>' : '') +
             '</div>' +
-            '<div class="muted" style="font-size:11.5px;">🔒 隔离约定：Worker 地址与口令仅保存在当前浏览器独立键（<code>winter2027_cloud_relay_v1</code>），<strong>绝不写入 <code>state.json</code> 或 JSON 导出备份</strong>；真正的飞书 Webhook 与 Secret 仅存在 Cloudflare 加密环境变量中。</div>' +
+            (phone ? '<p class="muted">地址与口令仅保存在此浏览器，不随备份导出。</p>' :
+              '<div class="muted" style="font-size:11.5px;">🔒 隔离约定：Worker 地址与口令仅保存在当前浏览器独立键（<code>winter2027_cloud_relay_v1</code>），<strong>绝不写入 <code>state.json</code> 或 JSON 导出备份</strong>；真正的飞书 Webhook 与 Secret 仅存在 Cloudflare 加密环境变量中。</div>') +
           '</div>'
         ) : (tab === "team" ? (
           '<div class="grid-2" style="gap:12px;">' +
             '<div class="settings-box">' +
-              '<div class="settings-box-title">A. 队友群自定义机器人 Webhook（' + (anSt ? '📱 安卓原生直连 · 免云中转' : '推荐全队共用') + '）</div>' +
-              '<div class="muted" style="font-size:12px;">状态：' + (whReadyEff ? ('✅ 已就绪' + (whSignedEff ? '（已开启签名校验）' : '（未设签名校验）')) : '⚪ 未配置') + '</div>' +
+              (phone ? '' : (
+                '<div class="settings-box-title">A. 队友群自定义机器人 Webhook（' + (anSt ? '📱 安卓原生直连 · 免云中转' : '推荐全队共用') + '）</div>' +
+                '<div class="muted" style="font-size:12px;">状态：' + (whReadyEff ? ('✅ 已就绪' + (whSignedEff ? '（已开启签名校验）' : '（未设签名校验）')) : '⚪ 未配置') + '</div>'
+              )) +
               '<div class="grid-2" style="gap:8px;">' +
                 '<div class="field-group"><label class="field-label" for="cfg-team-member">成员昵称</label><input id="cfg-team-member" class="input input-sm" type="text" maxlength="32" placeholder="如：001 / 阿明" value="' + esc(curMember) + '"></div>' +
                 '<div class="field-group"><label class="field-label" for="cfg-team-group">队友群备注名</label><input id="cfg-team-group" class="input input-sm" type="text" maxlength="48" placeholder="如：寒假打卡群" value="' + esc(curGroup) + '"></div>' +
@@ -2463,17 +2721,19 @@
               '</div>' +
             '</div>' +
 
-            '<div class="settings-box">' +
-              '<div class="settings-box-title">B. 独立团队多维表格（可选 · 与个人 6 表物理隔离）</div>' +
-              '<div class="muted" style="font-size:12px;">状态：' + (cfgTeam.tableBound ? '✅ 已绑定独立团队进度表' : '⚪ 未启用（仅推群卡片）') + '</div>' +
-              '<div class="field-group"><label class="field-label" for="cfg-team-base">独立团队多维表格链接或 Base Token</label><input id="cfg-team-base" class="input input-sm mono" type="text" autocomplete="off" placeholder="粘贴飞书多维表格完整链接（含 ?table=tbl... 可自动识别）"></div>' +
-              '<div class="field-group"><label class="field-label" for="cfg-team-tid">数据表 Table ID（链接已含 ?table= 可留空）</label><input id="cfg-team-tid" class="input input-sm mono" type="text" autocomplete="off" placeholder="tbl 开头的表 ID"></div>' +
-              '<div class="muted" style="font-size:11.5px;">字段约定：<code>成员 / 日期 / 主线方向 / 有效学时 / 今日完成摘要 / 当前卡点</code>；系统硬拦截指向个人 6 表。</div>' +
-              '<div class="field-row">' +
-                '<button id="btn-cfg-save-team-tbl" class="btn btn-secondary btn-sm" type="button"' + (!fs.available || busy ? ' disabled' : '') + '>绑定独立团队表</button>' +
-                (cfgTeam.tableBound ? '<button id="btn-cfg-clear-team-tbl" class="btn btn-ghost btn-sm" type="button"' + (busy ? ' disabled' : '') + '>解绑团队表</button>' : '') +
-              '</div>' +
-            '</div>' +
+            (phone ? '' : (
+              '<div class="settings-box">' +
+                '<div class="settings-box-title">B. 独立团队多维表格（可选 · 与个人 6 表物理隔离）</div>' +
+                '<div class="muted" style="font-size:12px;">状态：' + (cfgTeam.tableBound ? '✅ 已绑定独立团队进度表' : '⚪ 未启用（仅推群卡片）') + '</div>' +
+                '<div class="field-group"><label class="field-label" for="cfg-team-base">独立团队多维表格链接或 Base Token</label><input id="cfg-team-base" class="input input-sm mono" type="text" autocomplete="off" placeholder="粘贴飞书多维表格完整链接（含 ?table=tbl... 可自动识别）"></div>' +
+                '<div class="field-group"><label class="field-label" for="cfg-team-tid">数据表 Table ID（链接已含 ?table= 可留空）</label><input id="cfg-team-tid" class="input input-sm mono" type="text" autocomplete="off" placeholder="tbl 开头的表 ID"></div>' +
+                '<div class="muted" style="font-size:11.5px;">字段约定：<code>成员 / 日期 / 主线方向 / 有效学时 / 今日完成摘要 / 当前卡点</code>；系统硬拦截指向个人 6 表。</div>' +
+                '<div class="field-row">' +
+                  '<button id="btn-cfg-save-team-tbl" class="btn btn-secondary btn-sm" type="button"' + (!fs.available || busy ? ' disabled' : '') + '>绑定独立团队表</button>' +
+                  (cfgTeam.tableBound ? '<button id="btn-cfg-clear-team-tbl" class="btn btn-ghost btn-sm" type="button"' + (busy ? ' disabled' : '') + '>解绑团队表</button>' : '') +
+                '</div>' +
+              '</div>'
+            )) +
           '</div>'
         ) : (
           '<div class="grid-2" style="gap:12px;">' +
@@ -2500,7 +2760,8 @@
           '</div>'
         ))) +
 
-        '<div class="muted" style="font-size:11.5px;margin-top:10px;">🔒 安全边界：密码框仅通过本机 <code>127.0.0.1</code> 写入 Windows 用户级环境变量（云中转口令仅存本设备独立浏览器存储），绝不写入源码或导出备份 JSON。</div>' +
+        (phone ? (tab === "team" ? '<p class="muted">连接信息保存在此应用内，不随备份导出。</p>' : '') :
+          '<div class="muted" style="font-size:11.5px;margin-top:10px;">🔒 安全边界：密码框仅通过本机 <code>127.0.0.1</code> 写入 Windows 用户级环境变量（云中转口令仅存本设备独立浏览器存储），绝不写入源码或导出备份 JSON。</div>') +
       '</section>'
     );
   }
@@ -2576,7 +2837,7 @@
       }
       return Promise.resolve();
     }
-    if (global.location.protocol !== "http:" && global.location.protocol !== "https:") {
+    if (isPhoneClient() || (global.location.protocol !== "http:" && global.location.protocol !== "https:")) {
       ui.feishu.loaded = true;
       ui.feishu.available = false;
       render();
@@ -2627,6 +2888,10 @@
     var summary = (ov.summary !== undefined ? ov.summary : (($("team-summary") && $("team-summary").value) || tData.completedSummary || "")).trim();
     var blocker = (ov.blocker !== undefined ? ov.blocker : (($("team-blocker") && $("team-blocker").value) || tData.blocker || "")).trim();
     if (!memberName) {
+      if (isPhoneClient() && $("team-member-name")) {
+        $("team-member-name").closest("details").open = true;
+        $("team-member-name").focus();
+      }
       showToast("请先填写成员昵称再" + (dryRun ? "预检" : "推送"));
       return;
     }
@@ -3133,19 +3398,29 @@
     var root = $("view-root");
     if (committingField) {
       if (state.activeView === "exams") {
-        var exam = DATA.exams.find(function (ex) { return ex.id === ui.expandedExamId; });
+        var exam = DATA.exams.find(function (ex) { return ex.id === expandedExam(); });
         var editor = root.querySelector(".exam-editor");
         var badge = editor && editor.closest(".exam-card").querySelector(".exam-actions .badge");
         if (badge && exam) badge.outerHTML = examStatus(exam, state.exams[exam.id], m);
         root.querySelector(".exam-fuse").outerHTML = examFuseBanner(m);
+        var fuseTitle = root.querySelector('[data-fold="fuse"] summary span');
+        if (fuseTitle) fuseTitle.textContent = "1/31 熔断规则 · " + fuseLabel(m);
       }
       return;
     }
 
     var sameView = root.dataset.page === state.activeView;
     var sameDate = !$("input-eff-date") || $("input-eff-date").defaultValue === m.effDate;
+    if (!sameDate || !sameView) {
+      ui.showWeekTasks = false;
+      ui.folds = Object.create(null);
+    }
     var key = sameView && root.contains(document.activeElement) ? focusKey(document.activeElement) : "";
-    var details = sameView && root.querySelector("details[open]");
+    // A mobile disclosure can temporarily disappear when rotating into the desktop layout.
+    var folds = ui.folds;
+    if (sameView && sameDate) root.querySelectorAll("details").forEach(function (el) {
+      folds[el.dataset.fold || "default"] = el.open;
+    });
     var draft = {};
     if (sameView && sameDate) {
       // Short-lived, unsaved entry fields only. No passwords or connection settings.
@@ -3161,7 +3436,15 @@
     else if (state.activeView === "feishu") root.innerHTML = renderFeishuView(state, m);
 
     Object.keys(draft).forEach(function (id) { if ($(id)) $(id).value = draft[id]; });
-    if (details && root.querySelector("details")) root.querySelector("details").open = true;
+    if (phoneScreen.matches && phonePages[state.activeView]) {
+      var page = phonePages[state.activeView];
+      root.insertAdjacentHTML("afterbegin", '<p class="phone-guide"><span class="song-seal" aria-hidden="true">' +
+        page.seal + '</span>' + esc(state.activeView === "feishu" && !isPhoneClient() ? "核对个人六张表，或发进度给队友。" : page.guide) + '</p>');
+    }
+    root.querySelectorAll("details").forEach(function (el) {
+      var id = el.dataset.fold || "default";
+      if (id in folds) el.open = folds[id];
+    });
     root.querySelectorAll(".tab-btn, .preset-row button, .gpa-option").forEach(function (button) {
       button.setAttribute("aria-pressed", String(button.matches(".active, .selected")));
     });
@@ -3330,34 +3613,17 @@
   /* ---------- Event Delegation ---------- */
 
   var narrowScreen = global.matchMedia("(max-width: 960px)");
-  var phoneScreen = global.matchMedia("(max-width: 768px)");
   var drawerReturn = null;
-  var navFrame = 0;
 
-  // Tasks and mistakes are sections of existing views, not new stored pages.
   function updateMobileNav() {
     var nav = $("mobile-nav");
-    if (!nav || !phoneScreen.matches || navFrame) return;
-    navFrame = global.requestAnimationFrame(function () {
-      navFrame = 0;
-      var page = store.state.activeView;
-      var tab = { schedule: "tasks", v2: "more", roadmap: "more" }[page] || page;
-      var section = page === "today" ? ".weekly-tasks" : (page === "exams" ? ".mistakes" : "");
-      var target = section && $("view-root").querySelector(section);
-      if (target) {
-        var box = target.getBoundingClientRect();
-        var marker = global.innerHeight * 0.42;
-        var atEnd = global.scrollY + global.innerHeight >= document.documentElement.scrollHeight - 2;
-        if (box.bottom > marker && (box.top <= marker || (atEnd && box.top < global.innerHeight))) {
-          tab = page === "today" ? "tasks" : "mistakes";
-        }
-      }
-      if (nav.dataset.active === tab) return;
-      nav.dataset.active = tab;
-      nav.querySelectorAll("button").forEach(function (button) {
-        if (button.dataset.mobile === tab) button.setAttribute("aria-current", "location");
-        else button.removeAttribute("aria-current");
-      });
+    if (!nav || !phoneScreen.matches) return;
+    var page = store.state.activeView;
+    var tab = page === "roadmap" || page === "v2" ? "more" : page;
+    nav.dataset.active = tab;
+    nav.querySelectorAll("button").forEach(function (button) {
+      if (button.dataset.mobile === tab) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
     });
   }
 
@@ -3378,7 +3644,10 @@
       if (moreBtn) moreBtn.setAttribute("aria-expanded", String(open));
     }
     document.body.classList.toggle("drawer-open", open);
-    if (open) sidebar.querySelector(".nav-item.active").focus();
+    if (open) {
+      if (phoneScreen.matches) sidebar.scrollTop = 0;
+      sidebar.querySelector(".nav-item.active").focus({ preventScroll: phoneScreen.matches });
+    }
     else if (wasOpen && narrowScreen.matches) {
       var trigger = drawerReturn && drawerReturn.offsetWidth && drawerReturn.closest("button") ? drawerReturn : $("btn-menu");
       trigger.focus({ preventScroll: true });
@@ -3388,6 +3657,8 @@
   function switchView(view) {
     setDrawer(false);
     $("toast-container").replaceChildren();
+    if (view === "exams" && store.state.activeView !== view) ui.phonePanel.exams = "papers";
+    if (view === "today" && store.state.activeView !== view) ui.phonePanel.today = store.state.timer.running ? "timer" : "quick";
     store.uiMutate(function (st) { st.activeView = view; });
     global.scrollTo(0, 0);
     $("main-content").focus({ preventScroll: true });
@@ -3395,6 +3666,8 @@
 
   function jumpTo(target) {
     if (!target) return;
+    if (target.matches(".timer-card")) selectPhonePanel("timer");
+    if (target.matches("details")) target.open = true;
     target.tabIndex = -1;
     target.focus({ preventScroll: true });
     target.scrollIntoView({ block: "start" });
@@ -3411,6 +3684,8 @@
       if (!btn) return;
       switchView(btn.getAttribute("data-view"));
     });
+
+    $("phone-progress").addEventListener("click", function () { switchView("schedule"); });
 
     var focusPillEl = $("sidebar-focus-pill");
     if (focusPillEl) {
@@ -3476,18 +3751,22 @@
         if (!button || !phoneScreen.matches) return;
         var tab = button.dataset.mobile;
         if (tab === "more") { setDrawer(true); return; }
-        var view = tab === "tasks" ? "today" : (tab === "mistakes" ? "exams" : tab);
-        if (store.state.activeView !== view) switchView(view);
-        if (tab === "tasks" || tab === "mistakes") {
-          jumpTo($("view-root").querySelector(tab === "tasks" ? ".weekly-tasks" : ".mistakes"));
-        } else {
-          global.scrollTo(0, 0);
-        }
-        updateMobileNav();
+        if (store.state.activeView !== tab) switchView(tab);
+        else global.scrollTo(0, 0);
       });
     }
-    global.addEventListener("scroll", updateMobileNav, { passive: true });
-    phoneScreen.addEventListener("change", updateMobileNav);
+    phoneScreen.addEventListener("change", function () {
+      // Commit a focused edit before rebuilding its view, including an in-progress review.
+      var active = document.activeElement;
+      if (active && active.matches("[data-daily-field], [data-exam-field], [data-v2-note], #dec-note, #team-member-name")) active.blur();
+      // Reuse the controls across the breakpoint without serializing any connection settings.
+      var settings = $("view-root").querySelectorAll(".settings-panel input[id], #fs-preview-title, #fs-preview-md");
+      render();
+      settings.forEach(function (field) {
+        var next = $(field.id);
+        if (next && next.type === field.type) next.replaceWith(field);
+      });
+    });
 
     // Retry disk sync button inside sidebar status
     $("storage-status").addEventListener("click", function (e) {
@@ -3627,9 +3906,11 @@
       } else if (e.key === "t" || e.key === "T") {
         e.preventDefault();
         toggleTimerRunning();
+        selectPhonePanel("timer");
       } else if (e.key === "n" || e.key === "N") {
         e.preventDefault();
         if (store.state.activeView !== "today") switchView("today");
+        selectPhonePanel("quick");
         var qNote = $("quick-note");
         if (qNote) { qNote.scrollIntoView({ block: "center" }); qNote.focus(); }
       } else if (e.key === "e" || e.key === "E") {
@@ -3641,6 +3922,12 @@
     // Main view click delegation
     var root = $("view-root");
     root.addEventListener("click", function (e) {
+      var pane = e.target.closest("[data-pane]");
+      if (pane) {
+        selectPhonePanel(pane.dataset.pane);
+        if (pane.closest(".day-entry")) revealDayEntry();
+        return;
+      }
       var el = e.target.closest("[data-goto]");
       if (el) { switchView(el.getAttribute("data-goto")); return; }
 
@@ -3649,8 +3936,10 @@
       var examJump = e.target.closest("[data-jump-exam]");
       if (examJump) {
         ui.expandedExamId = examJump.getAttribute("data-jump-exam");
-        render();
-        jumpTo(root.querySelector(".exam-editor").closest(".exam-card"));
+        if (store.state.activeView !== "exams") switchView("exams");
+        else render();
+        var editor = root.querySelector(".exam-editor");
+        if (editor) jumpTo(editor.closest(".exam-card"));
         return;
       }
 
@@ -3660,6 +3949,8 @@
       var hmBtn = e.target.closest("[data-heatmap-date]");
       if (hmBtn) {
         var targetDate = hmBtn.getAttribute("data-heatmap-date");
+        // The heatmap is a dated log shortcut, even after a prior focus session.
+        ui.phonePanel.today = "quick";
         store.uiMutate(function (st) { st.selectedDate = targetDate; st.activeView = "today"; });
         global.scrollTo(0, 0);
         showToast("已切换至 " + targetDate);
@@ -3671,9 +3962,17 @@
         return;
       }
 
+      if (e.target.id === "btn-week-tasks") {
+        ui.showWeekTasks = !ui.showWeekTasks;
+        render();
+        return;
+      }
+
       var focusTaskBtn = e.target.closest("[data-focus-task]");
       if (focusTaskBtn) {
         toggleTaskFocus(focusTaskBtn.getAttribute("data-focus-task"));
+        selectPhonePanel("timer");
+        revealDayEntry();
         return;
       }
 
@@ -3837,7 +4136,7 @@
       var expEx = e.target.closest("[data-expand-exam]");
       if (expEx) {
         var eid = expEx.getAttribute("data-expand-exam");
-        ui.expandedExamId = ui.expandedExamId === eid ? null : eid;
+        ui.expandedExamId = expandedExam() === eid ? null : eid;
         render();
         if (ui.expandedExamId) {
           var opened = root.querySelector(".exam-editor").closest(".exam-card");
@@ -3987,6 +4286,7 @@
       // Feishu View Actions
       if (e.target.id === "btn-toggle-fs-settings") {
         ui.fsSettingsOpen = !ui.fsSettingsOpen;
+        if (isPhoneClient() && ui.fsSettingsOpen) ui.fsSettingsTab = hasAndroidNative() ? "team" : "cloud";
         render();
         return;
       }
@@ -4563,9 +4863,15 @@
     bindGlobalEvents();
     ensureTimerTicker();
     render();
-    store.initDiskSync().then(function () {
-      loadTopics();
+    // Static PWA and Android assets have no desktop PowerShell endpoints.
+    if (isPhoneClient() || hasAndroidNative()) {
+      renderStorageStatus();
       refreshFeishuStatus();
-    });
+    } else {
+      store.initDiskSync().then(function () {
+        loadTopics();
+        refreshFeishuStatus();
+      });
+    }
   });
 })(window);
