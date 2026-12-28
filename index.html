@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
-  <title>2027 寒假 50 天与年度竞赛执行工作台 · 路线 B 修订版</title>
+  <title>2027 寒假学习计划｜今日学习</title>
   <link rel="icon" type="image/x-icon" href="./src/favicon.ico">
   <link rel="icon" type="image/png" sizes="192x192" href="./src/icon-192.png">
   <link rel="apple-touch-icon" href="./src/icon-192.png">
@@ -23,13 +23,13 @@
       <button id="btn-menu" class="icon-btn" type="button" aria-label="打开菜单" aria-controls="sidebar" aria-expanded="false">☰<span class="phone-only">菜单</span></button>
       <div class="mobile-title">
         <img class="mobile-brand-avatar" src="./src/icon-192.png" alt="" width="24" height="24">
-        <span><span class="wide-prefix">W27 · </span><span id="mobile-view-title" role="heading" aria-level="1">今日执行</span></span>
+        <span><span class="wide-prefix">W27 · </span><span id="mobile-view-title" role="heading" aria-level="1">今日学习</span></span>
       </div>
       <div class="mobile-header-right">
-        <button id="btn-mobile-theme" class="icon-btn theme-icon-btn" type="button" aria-label="画卷主题与磨砂设置" title="画卷主题与自定义壁纸">
+        <button id="btn-mobile-theme" class="icon-btn theme-icon-btn" type="button" aria-label="背景与磨砂设置" title="更换背景与磨砂效果">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m4 16 5-5 4 4 3-3 4 4"/><circle cx="15.5" cy="9" r="1.5"/></svg>
         </button>
-        <span id="mobile-storage-pill" class="storage-pill">本地缓存</span>
+        <span id="mobile-storage-pill" class="storage-pill">仅此浏览器</span>
       </div>
     </header>
 
@@ -41,8 +41,8 @@
         <div class="brand">
           <img class="brand-mark" src="./src/icon-192.png" alt="2027 寒假执行台" width="34" height="34">
           <div class="brand-text">
-            <div class="brand-name">2027 寒假执行台 <span class="song-seal song-seal-xs" aria-hidden="true">丙午</span></div>
-            <div class="brand-sub">路线 B 修订版 · 140h</div>
+            <div class="brand-name">2027 寒假学习计划 <span class="song-seal song-seal-xs" aria-hidden="true">丙午</span></div>
+            <div class="brand-sub">寒假 50 天 · 目标 140 小时</div>
           </div>
           <button id="btn-close-menu" type="button" class="icon-btn" aria-label="收起导航">✕</button>
         </div>
@@ -52,66 +52,78 @@
 
         <div class="phone-only drawer-group">功能页面</div>
         <nav class="nav-list" id="nav-list">
-          <button class="nav-item active" data-view="today" type="button">
+          <button class="nav-item active" data-view="today" type="button" title="记时长和做任务">
             <span class="nav-key">1</span>
-            <span class="nav-label">今日执行</span>
-            <span class="nav-meta" id="nav-meta-today">D1</span>
-            <span class="phone-only nav-hint">选任务、记学时</span>
+            <span class="nav-label">今日学习</span>
+            <span class="nav-meta" id="nav-meta-today">第 1 天</span>
+            <span class="phone-only nav-hint">选任务、记时长</span>
           </button>
-          <button class="nav-item" data-view="schedule" type="button">
+          <button class="nav-item" data-view="schedule" type="button" title="查每周目标">
             <span class="nav-key">2</span>
-            <span class="nav-label">50 天周计划</span>
-            <span class="nav-meta" id="nav-meta-schedule">0/140h</span>
-            <span class="phone-only nav-hint">看热力图和周目标</span>
+            <span class="nav-label">50 天计划</span>
+            <span class="nav-meta" id="nav-meta-schedule">0/140 h</span>
+            <span class="phone-only nav-hint">看每日记录和周目标</span>
           </button>
-          <button class="nav-item" data-view="exams" type="button">
+          <button class="nav-item" data-view="exams" type="button" title="录成绩和改错题">
             <span class="nav-key">3</span>
-            <span class="nav-label">考场与模考</span>
-            <span class="nav-meta" id="nav-meta-exams">0/7</span>
+            <span class="nav-label">真题与错题</span>
+            <span class="nav-meta" id="nav-meta-exams">已考 0/7</span>
             <span class="phone-only nav-hint">练真题、查错题</span>
           </button>
-          <button class="nav-item" data-view="v2" type="button">
+          <button class="nav-item" data-view="v2" type="button" title="查能否预研">
             <span class="nav-key">4</span>
-            <span class="nav-label">V2.0 预研</span>
-            <span class="nav-meta" id="nav-meta-v2">≤6h</span>
-            <span class="phone-only nav-hint">查资格、记预研</span>
+            <span class="nav-label">V2.0 电路板</span>
+            <span class="nav-meta" id="nav-meta-v2">最多 6 小时</span>
+            <span class="phone-only nav-hint">查看预研条件</span>
           </button>
-          <button class="nav-item" data-view="roadmap" type="button">
+          <button class="nav-item" data-view="roadmap" type="button" title="按课业调时间">
             <span class="nav-key">5</span>
-            <span class="nav-label">全年与红线</span>
-            <span class="nav-meta" id="nav-meta-roadmap">GPA</span>
-            <span class="phone-only nav-hint">看赛程、守绩点</span>
+            <span class="nav-label">全年赛程与学业</span>
+            <span class="nav-meta" id="nav-meta-roadmap">学业安排</span>
+            <span class="phone-only nav-hint">按课业排时间</span>
           </button>
-          <button class="nav-item" data-view="feishu" type="button">
+          <button class="nav-item" data-view="feishu" type="button" title="同步个人记录或发群">
             <span class="nav-key">6</span>
-            <span class="nav-label">飞书联动</span>
-            <span class="nav-meta" id="nav-meta-feishu">A+B</span>
-            <span class="phone-only nav-hint">发进度到队友群</span>
+            <span class="nav-label">飞书同步</span>
+            <span class="nav-meta" id="nav-meta-feishu">检查中</span>
+            <span class="phone-only nav-hint">发进度给队友</span>
           </button>
         </nav>
 
-        <button type="button" id="phone-progress" class="phone-only" aria-label="主线进度，查看周计划"></button>
+        <button type="button" id="phone-progress" class="phone-only" aria-label="学习目标进度，查看 50 天计划"></button>
         <div class="sidebar-section">
-          <div class="sidebar-sec-title">140h 主线进度</div>
-          <div id="sidebar-tracks" class="sidebar-tracks"></div>
+          <details id="desk-track-details" class="desk-track-details">
+            <summary class="sidebar-sec-summary">
+              <span class="sidebar-sec-title">学习目标</span>
+              <span id="sidebar-goal-summary" class="sidebar-goal-summary mono">0/140 h</span>
+            </summary>
+            <div id="sidebar-tracks" class="sidebar-tracks"></div>
+          </details>
         </div>
 
         <div id="sidebar-fuse-card" class="sidebar-fuse"></div>
+
+        <div id="desk-more-tools" class="desk-more-tools" hidden>
+          <div id="desk-more-tools-primary" class="desk-more-tools-group"></div>
+          <div class="divider"></div>
+          <div id="desk-more-tools-danger" class="desk-more-tools-group"></div>
+        </div>
       </div>
 
       <div class="sidebar-footer">
         <div class="phone-only drawer-group">工具与备份</div>
         <div class="storage-status" id="storage-status" role="status">
           <span class="status-dot"></span>
-          <span class="status-text">检测存储模式…</span>
+          <span class="status-text">检查保存位置…</span>
         </div>
-        <div class="sidebar-actions">
+        <div class="sidebar-actions" id="sidebar-actions">
           <button id="btn-export" class="btn btn-secondary btn-xs act-half" type="button">导出备份</button>
-          <button id="btn-import" class="btn btn-secondary btn-xs act-half" type="button">导入恢复</button>
-          <button id="btn-theme-toggle" class="btn btn-secondary btn-xs act-third" type="button" title="切换中式画卷、自定义壁纸与磨砂调节">画卷主题</button>
-          <button id="btn-shortcuts" class="btn btn-ghost btn-xs act-third desktop-only" type="button" title="快捷键速查 (?)">快捷键</button>
-          <button id="btn-reset" class="btn btn-ghost btn-xs act-third" type="button" title="重置所有记录">重置</button>
-          <button id="btn-shutdown-app" class="btn btn-ghost btn-xs act-full" type="button" title="保存并停止本地后台服务" hidden>关闭应用</button>
+          <button id="btn-import" class="btn btn-secondary btn-xs act-half" type="button">从备份恢复</button>
+          <button id="btn-theme-toggle" class="btn btn-secondary btn-xs act-third" type="button" title="更换背景与磨砂设置">背景</button>
+          <button id="btn-more-tools" class="btn btn-secondary btn-xs act-third desktop-only" type="button" aria-expanded="false" aria-controls="desk-more-tools" title="展开快捷键和清空进度">更多工具</button>
+          <button id="btn-shortcuts" class="btn btn-ghost btn-xs act-third desktop-only" type="button" title="查看键盘快捷键 (?)">快捷键</button>
+          <button id="btn-reset" class="btn btn-ghost btn-xs act-third" type="button" title="清空本机学习进度">清空本机进度…</button>
+          <button id="btn-shutdown-app" class="btn btn-ghost btn-xs act-full" type="button" title="保存进度并停止电脑端服务" hidden>保存并退出…</button>
         </div>
         <input id="file-import" type="file" accept=".json,application/json" hidden>
         <input id="file-wallpaper" type="file" accept="image/*" hidden>
@@ -120,6 +132,7 @@
 
     <!-- Main scrollable workspace -->
     <main class="main-content" id="main-content" tabindex="-1">
+      <div id="desk-notice" class="desk-notice" hidden></div>
       <div id="view-root" class="view-root"></div>
     </main>
 

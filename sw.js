@@ -2,7 +2,7 @@
  * Network-first for static shell assets; never caches or intercepts /api/* or cross-origin requests.
  */
 const CACHE_PREFIX = "winter-2027-workbench-";
-const CACHE_NAME = CACHE_PREFIX + "v9";
+const CACHE_NAME = CACHE_PREFIX + "v10";
 const SHELL_ASSETS = [
   "./",
   "./index.html",

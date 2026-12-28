@@ -377,6 +377,8 @@
     this.syncMode = "localStorage"; // "disk" | "localStorage" | "error"
     this.dirty = false;
     this.saveError = "";
+    this.localSaveOk = true;
+    this.lastPreOpBackupOk = true;
     this.lastSavedDiskAt = null;
     this._syncTimer = null;
     this._saveSeq = 0;
@@ -397,10 +399,12 @@
   Store.prototype._saveLocal = function () {
     try {
       global.localStorage.setItem(STORAGE_KEY, JSON.stringify(this.state));
+      this.localSaveOk = true;
       return true;
     } catch (e) {
       console.warn("[Store] localStorage save failed:", e);
-      this.saveError = "浏览器本地缓存写入失败（可能空间已满）";
+      this.localSaveOk = false;
+      this.saveError = "浏览器没能保存，请先导出备份";
       this._emitStatus();
       return false;
     }
@@ -500,7 +504,9 @@
         if (seq === self._saveSeq) {
           self.syncMode = "error";
           self.dirty = true;
-          self.saveError = "磁盘写入失败（" + (err && err.message ? err.message : "连接中断") + "），已保留在浏览器缓存，点重试可恢复同步";
+          self.saveError = self.localSaveOk
+            ? "电脑保存失败，请重试"
+            : "电脑和浏览器都没能保存，请先导出备份";
           self._emitStatus();
         }
         return false;
@@ -572,19 +578,24 @@
   };
 
   Store.prototype.parseImportPreview = function (rawText) {
-    var parsed = JSON.parse(rawText);
-    if (!parsed || typeof parsed !== "object") throw new Error("JSON 顶层结构无效。");
+    var parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (e) {
+      throw new Error("文件格式不对，请选本工具导出的备份");
+    }
+    if (!parsed || typeof parsed !== "object") throw new Error("文件格式不对，请选本工具导出的备份");
     if (parsed.app && parsed.app !== "winter-2027-workbench") {
-      throw new Error("备份来源不匹配（app=" + parsed.app + "）。");
+      throw new Error("这不是本工具的备份");
     }
     var incoming = parsed.state && typeof parsed.state === "object" ? parsed.state : parsed;
     if (!incoming || typeof incoming !== "object" || typeof incoming.tasks !== "object" || typeof incoming.exams !== "object") {
-      throw new Error("备份文件缺少必要的 tasks / exams 结构。");
+      throw new Error("备份缺少任务或模考记录");
     }
     var normalized = normalizeState(incoming);
     var m = computeMetrics(normalized);
     return {
-      planVersion: parsed.planVersion || "未知版本（已按路线 B 140h 校验）",
+      planVersion: parsed.planVersion || "未识别版本，请核对预览",
       exportedAt: parsed.exportedAt || normalized.updatedAt || "",
       hadForceOpen: incoming.fuseOverride === "force_open",
       logsCount: normalized.timeLogs.length,
@@ -598,7 +609,8 @@
   Store.prototype.applyImportedState = function (normalizedState) {
     // Keep in-memory safety backup before overwriting
     var prevBackup = this.exportJson();
-    try { global.localStorage.setItem(STORAGE_KEY + "_pre_import_bak", prevBackup); } catch (e) {}
+    this.lastPreOpBackupOk = false;
+    try { global.localStorage.setItem(STORAGE_KEY + "_pre_import_bak", prevBackup); this.lastPreOpBackupOk = true; } catch (e) {}
     this.state = normalizeState(normalizedState);
     this.state.updatedAt = new Date().toISOString();
     this.dirty = true;
@@ -614,7 +626,8 @@
 
   Store.prototype.resetAll = function () {
     var prevBackup = this.exportJson();
-    try { global.localStorage.setItem(STORAGE_KEY + "_pre_reset_bak", prevBackup); } catch (e) {}
+    this.lastPreOpBackupOk = false;
+    try { global.localStorage.setItem(STORAGE_KEY + "_pre_reset_bak", prevBackup); this.lastPreOpBackupOk = true; } catch (e) {}
     this.state = createDefaultState();
     this.dirty = true;
     this._saveLocal();
@@ -668,9 +681,9 @@
       return { inPlan: true, label: acc.code, week: acc, status: "active" };
     }
     if (!isValidIsoDate(isoDate) || isoDate < weeks[0].startDate) {
-      return { inPlan: false, label: "寒假准备期（预览 W1）", week: weeks[0], status: "before" };
+      return { inPlan: false, label: "计划未开始（预览第 1 周）", week: weeks[0], status: "before" };
     }
-    return { inPlan: false, label: "寒假已收官（返校/开学阶段）", week: weeks[weeks.length - 1], status: "after" };
+    return { inPlan: false, label: "寒假计划已结束", week: weeks[weeks.length - 1], status: "after" };
   }
 
   function countCanonicalSubmitChecks(sg) {
@@ -688,26 +701,30 @@
 
     var bodyMin = (m1.bodyMinutes === null || m1.bodyMinutes === "" || isNaN(Number(m1.bodyMinutes))) ? null : Number(m1.bodyMinutes);
     var checkMin = (m1.checkMinutes === null || m1.checkMinutes === "" || isNaN(Number(m1.checkMinutes))) ? null : Number(m1.checkMinutes);
-    var hasValidTimes = (bodyMin !== null && bodyMin > 0 && checkMin !== null && checkMin > 0);
+    var missingTimes = [];
+    if (bodyMin === null || bodyMin <= 0) missingTimes.push("设计用时");
+    if (checkMin === null || checkMin <= 0) missingTimes.push("检查用时");
+    var hasValidTimes = missingTimes.length === 0;
     var totalMin = (bodyMin !== null ? bodyMin : 0) + (checkMin !== null ? checkMin : 0);
 
     if (m1.completed) {
-      if (m1.hasSubmitFailure) reasons.push("交卷失败（触犯第 14 条零分红线）");
-      if (m1.hasMajorRuleError) reasons.push("存在重大设计规则错误");
-      if (m1.hasMajorFootprintError) reasons.push("存在重大封装绑定或机械错误");
-      if (submitCount < 6) reasons.push("交卷 6 项硬核查表未全过（" + submitCount + "/6）");
+      if (m1.hasSubmitFailure) reasons.push("交卷失败");
+      if (m1.hasMajorRuleError) reasons.push("设计规则有重大错误");
+      if (m1.hasMajorFootprintError) reasons.push("封装或机械尺寸有重大错误");
+      if (submitCount < 6) reasons.push("还差 " + (6 - submitCount) + " 项交卷检查（已完成 " + submitCount + "/6）");
       if (bodyMin !== null && bodyMin > 270) {
-        reasons.push("主体设计超时（" + bodyMin + " min > 270 min）");
+        reasons.push("设计超过 270 分钟（实际 " + bodyMin + " 分钟）");
       }
       if (bodyMin !== null && checkMin !== null && totalMin > 300) {
-        reasons.push("模考总耗时超过 300 min（" + totalMin + " min）");
+        reasons.push("总用时超过 300 分钟（实际 " + totalMin + " 分钟）");
       }
       if (checkMin !== null && checkMin > 30) {
-        warnings.push("核查用时 " + checkMin + " min 超出 30 min 训练预算（总耗时 ≤300 min 不自动熔断，但需提速）");
+        warnings.push("检查偏慢（" + checkMin + " 分钟），建议练到 30 分钟内");
       }
     }
 
     var objTargetMet = (m1.objectiveScore === null || m1.objectiveScore === "") ? null : Number(m1.objectiveScore) >= 12;
+    var autoReasons = reasons.slice();
 
     var autoStatus = "pending";
     if (m1.completed) {
@@ -715,7 +732,9 @@
         autoStatus = "tripped";
       } else if (!hasValidTimes) {
         autoStatus = "incomplete";
-        reasons.push("缺少主体耗时或核查耗时证据（均须 >0），暂不放行 V2.0");
+        var missingMsg = "请补填" + missingTimes.join("和") + "（均须大于 0）";
+        reasons.push(missingMsg);
+        autoReasons.push(missingMsg);
       } else {
         autoStatus = "passed";
       }
@@ -724,7 +743,7 @@
     // Only strict override (force_trip) is allowed; force_open bypass does not exist
     var finalStatus = (state.fuseOverride === "force_trip") ? "tripped" : autoStatus;
     if (state.fuseOverride === "force_trip" && reasons.length === 0) {
-      reasons.push(state.fuseOverrideReason ? ("手动从严熔断：" + state.fuseOverrideReason) : "已手动开启从严熔断保护");
+      reasons.push(state.fuseOverrideReason ? ("已手动取消预研：" + state.fuseOverrideReason) : "已手动取消预研");
     }
 
     return {
@@ -732,9 +751,14 @@
       autoStatus: autoStatus,
       override: state.fuseOverride === "force_trip" ? "force_trip" : "auto",
       reasons: reasons,
+      autoReasons: autoReasons,
+      missingTimes: missingTimes,
       warnings: warnings,
       submitCount: submitCount,
       objTargetMet: objTargetMet,
+      bodyMinutes: bodyMin,
+      checkMinutes: checkMin,
+      totalMinutes: totalMin,
       v2Unlocked: finalStatus === "passed",
       v2Cancelled: finalStatus === "tripped"
     };
@@ -743,31 +767,31 @@
   function classifyTimeLog(log, fuse) {
     var hrs = Number(log.hours);
     if (!isFinite(hrs) || hrs <= 0 || hrs > 24) {
-      return { kind: "review", reason: "学时无效（须 0 < h ≤ 24）", weekId: null };
+      return { kind: "review", reason: "时长无效（须大于 0 且不超过 24 小时）", weekId: null };
     }
     if (!isValidTrackId(log.track)) {
-      return { kind: "review", reason: "主线未知（" + (log.rawTrack || log.track || "空") + "）", weekId: null };
+      return { kind: "review", reason: "未识别学习方向（" + (log.rawTrack || log.track || "空") + "）", weekId: null };
     }
     var accWeek = getAccountingWeekForDate(log.date);
     if (!accWeek) {
-      return { kind: "review", reason: "日期在寒假 50 天计划外（" + (log.date || "空") + "）", weekId: null };
+      return { kind: "review", reason: log.date ? ("日期在寒假 50 天计划外（" + log.date + "）") : "缺日期", weekId: null };
     }
     if (log.track === "buffer") {
-      return { kind: "buffer", reason: "单列机动", weekId: accWeek.id };
+      return { kind: "buffer", reason: "只计入备用时间", weekId: accWeek.id };
     }
     if (accWeek.isHoliday || accWeek.isReturn) {
-      return { kind: "non_committed", reason: accWeek.isHoliday ? "春节零强制 · 不计入140h" : "返校期 · 不计入140h", weekId: accWeek.id };
+      return { kind: "non_committed", reason: accWeek.isHoliday ? "春节假期 · 不计入目标" : "返校准备 · 不计入目标", weekId: accWeek.id };
     }
     if (log.track === "v2") {
       if (accWeek.id !== "w6") {
-        return { kind: "v2_ineligible", reason: "非 W6 投入 · 不计入承诺（仍计入 V2 累计）", weekId: accWeek.id };
+        return { kind: "v2_ineligible", reason: "不在第 6 周 · 不计入目标（仍计入预研用时）", weekId: accWeek.id };
       }
       if (!fuse.v2Unlocked) {
-        return { kind: "v2_ineligible", reason: fuse.v2Cancelled ? "首考已熔断 · 违规投入" : "首考未放行 · 不计入承诺", weekId: accWeek.id };
+        return { kind: "v2_ineligible", reason: fuse.v2Cancelled ? "预研已取消 · 不计入目标" : "模考 1 未通过 · 不计入目标", weekId: accWeek.id };
       }
-      return { kind: "v2_w6_eligible", reason: "W6 放行内 V2（按全局 6h 封顶）", weekId: "w6" };
+      return { kind: "v2_w6_eligible", reason: "计入学习目标（预研上限 6 小时）", weekId: "w6" };
     }
-    return { kind: "committed", reason: log.date === global.WORKBENCH_DATA.meta.w7RestDay ? "2/24 休整日 · 计入承诺" : "计入承诺", weekId: accWeek.id };
+    return { kind: "committed", reason: log.date === global.WORKBENCH_DATA.meta.w7RestDay ? "2 月 24 日休息日 · 计入学习目标" : "计入学习目标", weekId: accWeek.id };
   }
 
   function computeMetrics(state) {
