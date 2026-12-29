@@ -166,11 +166,20 @@ export default {
       payload.sign = await signFeishuWebhook(ts, webhookSecret);
     }
 
-    const res = await fetch(webhookUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json; charset=utf-8" },
-      body: JSON.stringify(payload)
-    });
+    let res;
+    try {
+      res = await fetch(webhookUrl, {
+        method: "POST",
+        redirect: "error",
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify(payload)
+      });
+    } catch {
+      return jsonResp({
+        ok: false,
+        error: "请求飞书 Webhook 网络异常或遭遇重定向，已阻止发送"
+      }, 502, request, env);
+    }
     const resJson = await res.json().catch(() => ({}));
     if (!res.ok || (resJson.code !== undefined && resJson.code !== 0) || (resJson.StatusCode !== undefined && resJson.StatusCode !== 0)) {
       return jsonResp({

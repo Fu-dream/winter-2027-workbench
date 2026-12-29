@@ -116,10 +116,27 @@ function Load-FeishuConfig {
     return $def
 }
 
+$script:FeishuConfigGeneration = 0
+$script:FeishuStatusCache = $null
+
+function Invalidate-FeishuStatusCache {
+    $script:FeishuConfigGeneration++
+    $script:FeishuStatusCache = $null
+}
+
+function Get-RemainingBudgetMs([int64]$DeadlineMs, [int]$StepCapMs) {
+    if ($DeadlineMs -le 0) { return $StepCapMs }
+    $rem = [int]($DeadlineMs - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+    if ($rem -le 0) { return 0 }
+    if ($rem -lt $StepCapMs) { return $rem }
+    return $StepCapMs
+}
+
 function Save-FeishuConfig($Cfg) {
     if ($Cfg.configCorrupt) {
         throw "feishu-config.json 处于损坏保护状态，拒绝覆写"
     }
+    Invalidate-FeishuStatusCache
     $taskIds = [ordered]@{}
     if ($Cfg.recordIds -and $Cfg.recordIds.tasks) {
         foreach ($k in $Cfg.recordIds.tasks.Keys) {
@@ -363,13 +380,109 @@ function Get-SanitizedConfigView($Cfg) {
     }
 }
 
+# S04: Strict Feishu/Lark custom-bot Webhook URI validator & no-redirect HTTPS sender
+function Test-StrictFeishuWebhookUri([string]$Url) {
+    if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
+    $s = $Url.Trim()
+    # Exact canonical format: https://open.(feishu.cn|larksuite.com)/open-apis/bot/v2/hook/<alnum-hyphen>
+    # Rejects explicit port, userinfo, query, fragment, backslash, dot segments, or lookalike hosts.
+    if ($s -cnotmatch '^https://open\.(feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[A-Za-z0-9-]+$') {
+        return $false
+    }
+    $parsed = $null
+    if (-not [System.Uri]::TryCreate($s, [System.UriKind]::Absolute, [ref]$parsed)) { return $false }
+    if ($parsed.Scheme -cne "https") { return $false }
+    if ($parsed.Host -cne "open.feishu.cn" -and $parsed.Host -cne "open.larksuite.com") { return $false }
+    if (-not $parsed.IsDefaultPort) { return $false }
+    if (-not [string]::IsNullOrEmpty($parsed.UserInfo) -or -not [string]::IsNullOrEmpty($parsed.Query) -or -not [string]::IsNullOrEmpty($parsed.Fragment)) { return $false }
+    if ($parsed.AbsolutePath -cnotmatch '^/open-apis/bot/v2/hook/[A-Za-z0-9-]+$') { return $false }
+    return $true
+}
+
+function Invoke-FeishuWebhookPostNoRedirect([string]$Url, [byte[]]$BodyBytes, [int]$TimeoutMs = 15000) {
+    if (-not (Test-StrictFeishuWebhookUri $Url)) {
+        return @{ ok = $false; error = "Webhook 地址未通过安全校验（仅允许官方飞书/Lark 机器人地址）" }
+    }
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $wr = [System.Net.HttpWebRequest]::Create($Url)
+    $wr.Method = "POST"
+    $wr.ContentType = "application/json; charset=utf-8"
+    $wr.AllowAutoRedirect = $false
+    $wr.Timeout = $TimeoutMs
+    $wr.ReadWriteTimeout = $TimeoutMs
+    $wr.ContentLength = $BodyBytes.Length
+    try {
+        $reqStream = $wr.GetRequestStream()
+        try { $reqStream.Write($BodyBytes, 0, $BodyBytes.Length) } finally { $reqStream.Dispose() }
+        $resp = $wr.GetResponse()
+        try {
+            $status = [int]$resp.StatusCode
+            if ($status -ge 300 -and $status -lt 400) {
+                return @{ ok = $false; error = "飞书 Webhook 拒绝重定向响应" }
+            }
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            try { $raw = $sr.ReadToEnd() } finally { $sr.Dispose() }
+            $parsed = $null
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                try { $parsed = $raw | ConvertFrom-Json } catch { $parsed = $null }
+            }
+            $apiOk = $false
+            if ($null -ne $parsed) {
+                if ($null -ne $parsed.PSObject.Properties["StatusCode"] -and [int]$parsed.StatusCode -eq 0) { $apiOk = $true }
+                elseif ($null -ne $parsed.PSObject.Properties["code"] -and [int]$parsed.code -eq 0) { $apiOk = $true }
+                elseif ($null -ne $parsed.PSObject.Properties["ok"] -and $parsed.ok -eq $true) { $apiOk = $true }
+            }
+            if ($status -lt 200 -or $status -ge 300 -or -not $apiOk) {
+                return @{ ok = $false; error = "飞书 Webhook 返回失败，请检查机器人地址与签名校验 Secret。" }
+            }
+            return @{ ok = $true }
+        } finally {
+            $resp.Close()
+        }
+    } catch [System.Net.WebException] {
+        $httpResp = $_.Exception.Response
+        if ($null -ne $httpResp) {
+            try {
+                $stCode = [int]$httpResp.StatusCode
+                if ($stCode -ge 300 -and $stCode -lt 400) {
+                    return @{ ok = $false; error = "飞书 Webhook 拒绝重定向响应" }
+                }
+            } catch {}
+            finally { try { $httpResp.Close() } catch {} }
+        }
+        return @{ ok = $false; error = "请求飞书 Webhook 网络异常，请稍后重试。" }
+    } catch {
+        return @{ ok = $false; error = "请求飞书 Webhook 网络异常，请稍后重试。" }
+    }
+}
+
 function Get-FeishuStatusPayload {
     $cfg = Load-FeishuConfig
     $webhookUrl = Get-EnvSecret "FEISHU_WEBHOOK_URL"
     $webhookSecret = Get-EnvSecret "FEISHU_WEBHOOK_SECRET"
     $teamWebhookUrl = Get-EnvSecret "FEISHU_TEAM_WEBHOOK_URL"
     $teamWebhookSecret = Get-EnvSecret "FEISHU_TEAM_WEBHOOK_SECRET"
+    $whReady = (Test-StrictFeishuWebhookUri $webhookUrl)
+    $whSigned = (-not [string]::IsNullOrWhiteSpace($webhookSecret))
+    $tWhReady = (Test-StrictFeishuWebhookUri $teamWebhookUrl)
+    $tWhSigned = (-not [string]::IsNullOrWhiteSpace($teamWebhookSecret))
     $hasCli = Test-Path $script:LarkCliExe
+
+    # S05: 10s redacted status cache invalidated on config generation or env readiness changes
+    $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    if ($null -ne $script:FeishuStatusCache -and
+        $script:FeishuStatusCache.gen -eq $script:FeishuConfigGeneration -and
+        ($nowMs - $script:FeishuStatusCache.ts) -lt 10000 -and
+        $script:FeishuStatusCache.hasCli -eq $hasCli -and
+        $script:FeishuStatusCache.whReady -eq $whReady -and
+        $script:FeishuStatusCache.whSigned -eq $whSigned -and
+        $script:FeishuStatusCache.tWhReady -eq $tWhReady -and
+        $script:FeishuStatusCache.tWhSigned -eq $tWhSigned) {
+        return $script:FeishuStatusCache.payload
+    }
+
+    # S05: Shared 15s total status budget across CLI probes
+    $statusDeadlineMs = $nowMs + 15000
     $cliVersion = ""
     $auth = @{
         appConfigured = $false
@@ -380,44 +493,63 @@ function Get-FeishuStatusPayload {
     }
 
     if ($hasCli) {
-        $verRes = Invoke-LarkCli -ArgList @("--version") -TimeoutMs 5000
-        if ($verRes.stdout) { $cliVersion = ($verRes.stdout.Trim() -replace "^lark-cli\s+version\s+", "v") }
+        $b1 = Get-RemainingBudgetMs -DeadlineMs $statusDeadlineMs -StepCapMs 5000
+        if ($b1 -gt 0) {
+            $verRes = Invoke-LarkCli -ArgList @("--version") -TimeoutMs $b1
+            if ($verRes.stdout) { $cliVersion = ($verRes.stdout.Trim() -replace "^lark-cli\s+version\s+", "v") }
+        }
 
-        $stRes = Invoke-LarkCli -ArgList @("auth", "status", "--json") -TimeoutMs 8000
-        if ($stRes.json) {
-            $j = $stRes.json
-            $d = if ($j.data) { $j.data } else { $j }
-            if ($d.appId -or $d.app_id -or $d.configured -eq $true -or ($d.identities -and $d.identities.bot)) {
-                $auth.appConfigured = $true
+        $b2 = Get-RemainingBudgetMs -DeadlineMs $statusDeadlineMs -StepCapMs 8000
+        if ($b2 -gt 0) {
+            $stRes = Invoke-LarkCli -ArgList @("auth", "status", "--json") -TimeoutMs $b2
+            if ($stRes.json) {
+                $j = $stRes.json
+                $d = if ($j.data) { $j.data } else { $j }
+                if ($d.appId -or $d.app_id -or $d.configured -eq $true -or ($d.identities -and $d.identities.bot)) {
+                    $auth.appConfigured = $true
+                }
+                if ($d.identities -and $d.identities.user) {
+                    $u = $d.identities.user
+                    $auth.userLoggedIn = ($u.status -eq "ready" -or $u.status -eq "authenticated" -or $u.available -eq $true -or $u.tokenStatus -eq "valid" -or $u.tokenStatus -eq "needs_refresh" -or $u.token_status -eq "valid" -or $u.loggedIn -eq $true)
+                    if ($u.userName) { $auth.userName = [string]$u.userName }
+                    elseif ($u.name) { $auth.userName = [string]$u.name }
+                    if ($u.tokenStatus) { $auth.tokenStatus = [string]$u.tokenStatus }
+                    elseif ($u.status) { $auth.tokenStatus = [string]$u.status }
+                } elseif ($stRes.ok -and $d.identity -eq "user") {
+                    $auth.userLoggedIn = $true
+                    $auth.appConfigured = $true
+                    $auth.tokenStatus = "valid"
+                }
+            } elseif ($stRes.error) {
+                $auth.hint = $stRes.error
             }
-            if ($d.identities -and $d.identities.user) {
-                $u = $d.identities.user
-                $auth.userLoggedIn = ($u.status -eq "ready" -or $u.status -eq "authenticated" -or $u.available -eq $true -or $u.tokenStatus -eq "valid" -or $u.tokenStatus -eq "needs_refresh" -or $u.token_status -eq "valid" -or $u.loggedIn -eq $true)
-                if ($u.userName) { $auth.userName = [string]$u.userName }
-                elseif ($u.name) { $auth.userName = [string]$u.name }
-                if ($u.tokenStatus) { $auth.tokenStatus = [string]$u.tokenStatus }
-                elseif ($u.status) { $auth.tokenStatus = [string]$u.status }
-            } elseif ($stRes.ok -and $d.identity -eq "user") {
-                $auth.userLoggedIn = $true
-                $auth.appConfigured = $true
-                $auth.tokenStatus = "valid"
-            }
-        } elseif ($stRes.error) {
-            $auth.hint = $stRes.error
+        } else {
+            $auth.hint = "状态检查总预算（15 秒）已耗尽，请稍后重试"
         }
     }
 
-    return @{
+    $resultPayload = @{
         ok                = $true
-        webhookReady      = (-not [string]::IsNullOrWhiteSpace($webhookUrl))
-        webhookSigned     = (-not [string]::IsNullOrWhiteSpace($webhookSecret))
-        teamWebhookReady  = (-not [string]::IsNullOrWhiteSpace($teamWebhookUrl))
-        teamWebhookSigned = (-not [string]::IsNullOrWhiteSpace($teamWebhookSecret))
+        webhookReady      = $whReady
+        webhookSigned     = $whSigned
+        teamWebhookReady  = $tWhReady
+        teamWebhookSigned = $tWhSigned
         cliInstalled      = $hasCli
         cliVersion        = $cliVersion
         auth              = $auth
         config            = (Get-SanitizedConfigView $cfg)
     }
+    $script:FeishuStatusCache = @{
+        gen       = $script:FeishuConfigGeneration
+        ts        = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        hasCli    = $hasCli
+        whReady   = $whReady
+        whSigned  = $whSigned
+        tWhReady  = $tWhReady
+        tWhSigned = $tWhSigned
+        payload   = $resultPayload
+    }
+    return $resultPayload
 }
 
 function Compute-FeishuWebhookSign([string]$Timestamp, [string]$Secret) {
@@ -529,7 +661,7 @@ function Invoke-FeishuTeamPush($Payload, [switch]$Isolated) {
 
     $teamWebhookUrl = Get-EnvSecret "FEISHU_TEAM_WEBHOOK_URL"
     $teamWebhookSecret = Get-EnvSecret "FEISHU_TEAM_WEBHOOK_SECRET"
-    $webhookReady = (-not [string]::IsNullOrWhiteSpace($teamWebhookUrl))
+    $webhookReady = (Test-StrictFeishuWebhookUri $teamWebhookUrl)
     $webhookSigned = (-not [string]::IsNullOrWhiteSpace($teamWebhookSecret))
     $teamChatId = if ($cfg.team) { [string]$cfg.team.chatId } else { "" }
     $chatBound = (-not [string]::IsNullOrWhiteSpace($teamChatId))
@@ -623,18 +755,9 @@ function Invoke-FeishuTeamPush($Payload, [switch]$Isolated) {
 
         $jsonBody = $cardBody | ConvertTo-Json -Depth 10
         $bodyBytes = $Utf8NoBom.GetBytes($jsonBody)
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        try {
-            $resp = Invoke-RestMethod -Uri $teamWebhookUrl -Method Post -ContentType "application/json; charset=utf-8" -Body $bodyBytes -TimeoutSec 15
-            $ok = $false
-            if ($null -ne $resp.StatusCode -and [int]$resp.StatusCode -eq 0) { $ok = $true }
-            elseif ($null -ne $resp.code -and [int]$resp.code -eq 0) { $ok = $true }
-            elseif ($resp.ok -eq $true) { $ok = $true }
-            if (-not $ok) {
-                return @{ ok = $false; error = "队友群 Webhook 返回失败，请检查机器人地址与签名校验 Secret。" }
-            }
-        } catch {
-            return @{ ok = $false; error = "请求队友群 Webhook 网络异常，请稍后重试。" }
+        $sendRes = Invoke-FeishuWebhookPostNoRedirect -Url $teamWebhookUrl -BodyBytes $bodyBytes -TimeoutMs 15000
+        if (-not $sendRes.ok) {
+            return @{ ok = $false; error = $sendRes.error }
         }
     } elseif ($channel -eq "lark_im") {
         if (-not $chatBound) {
@@ -711,8 +834,8 @@ function Invoke-FeishuPush($Payload) {
 
     if ($channel -eq "webhook") {
         $webhookUrl = Get-EnvSecret "FEISHU_WEBHOOK_URL"
-        if ([string]::IsNullOrWhiteSpace($webhookUrl)) {
-            return @{ ok = $false; error = "未检测到环境变量 FEISHU_WEBHOOK_URL，请先配置群机器人 Webhook 或改用复制战报。" }
+        if (-not (Test-StrictFeishuWebhookUri $webhookUrl)) {
+            return @{ ok = $false; error = "未检测到合法的个人飞书 Webhook 环境变量 FEISHU_WEBHOOK_URL，请先配置官方群机器人地址或改用复制战报。" }
         }
         $secret = Get-EnvSecret "FEISHU_WEBHOOK_SECRET"
 
@@ -740,22 +863,13 @@ function Invoke-FeishuPush($Payload) {
 
         $jsonBody = $cardBody | ConvertTo-Json -Depth 10
         $bodyBytes = $Utf8NoBom.GetBytes($jsonBody)
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        try {
-            $resp = Invoke-RestMethod -Uri $webhookUrl -Method Post -ContentType "application/json; charset=utf-8" -Body $bodyBytes -TimeoutSec 15
-            $ok = $false
-            if ($null -ne $resp.StatusCode -and [int]$resp.StatusCode -eq 0) { $ok = $true }
-            elseif ($null -ne $resp.code -and [int]$resp.code -eq 0) { $ok = $true }
-            elseif ($resp.ok -eq $true) { $ok = $true }
-            if (-not $ok) {
-                return @{ ok = $false; error = "飞书 Webhook 返回失败，请检查机器人地址与签名配置" }
-            }
-            $cfg.lastPushAt = (Get-Date).ToString("o")
-            Save-FeishuConfig $cfg
-            return @{ ok = $true; channel = "webhook"; lastPushAt = $cfg.lastPushAt; signed = (-not [string]::IsNullOrWhiteSpace($secret)) }
-        } catch {
-            return @{ ok = $false; error = "请求飞书 Webhook 网络异常" }
+        $sendRes = Invoke-FeishuWebhookPostNoRedirect -Url $webhookUrl -BodyBytes $bodyBytes -TimeoutMs 15000
+        if (-not $sendRes.ok) {
+            return @{ ok = $false; error = $sendRes.error }
         }
+        $cfg.lastPushAt = (Get-Date).ToString("o")
+        Save-FeishuConfig $cfg
+        return @{ ok = $true; channel = "webhook"; lastPushAt = $cfg.lastPushAt; signed = (-not [string]::IsNullOrWhiteSpace($secret)) }
     }
 
     if ($channel -eq "lark_im") {
@@ -796,14 +910,18 @@ function Invoke-FeishuListChats {
 }
 
 # Verify bound Base & all 6 expected tables (strict, never auto-creates duplicates!)
-function Invoke-FeishuVerifySixTables($Cfg) {
+function Invoke-FeishuVerifySixTables($Cfg, [int64]$DeadlineMs = 0) {
     if (-not $Cfg) { $Cfg = Load-FeishuConfig }
     if ($Cfg.configCorrupt) { return @{ ok = $false; error = $Cfg.configError } }
     if ([string]::IsNullOrWhiteSpace($Cfg.baseToken)) {
         return @{ ok = $false; error = "尚未绑定飞书多维表格，请检查 data/feishu-config.json。" }
     }
 
-    $tl = Invoke-LarkCli -ArgList @("base", "+table-list", "--base-token", $Cfg.baseToken, "--as", "user") -TimeoutMs 20000
+    $bVer = Get-RemainingBudgetMs -DeadlineMs $DeadlineMs -StepCapMs 20000
+    if ($bVer -le 0) {
+        return @{ ok = $false; error = "批操作总时长已达 90 秒预算上限，已停止校验（不会自动重试）" }
+    }
+    $tl = Invoke-LarkCli -ArgList @("base", "+table-list", "--base-token", $Cfg.baseToken, "--as", "user") -TimeoutMs $bVer
     if (-not $tl.ok) {
         return @{ ok = $false; error = "无法访问已绑定的飞书多维表格：" + $tl.error }
     }
@@ -841,7 +959,7 @@ function Invoke-FeishuVerifySixTables($Cfg) {
 }
 
 # In-memory JSON paginated reader (ZERO stray .ndjson / .manifest.json files; strict validation!)
-function Read-BaseRecordsAsList([string]$BaseToken, [string]$TableId) {
+function Read-BaseRecordsAsList([string]$BaseToken, [string]$TableId, [int64]$DeadlineMs = 0) {
     $allRows = @()
     $offset = 0
     $pageSize = 200
@@ -853,6 +971,11 @@ function Read-BaseRecordsAsList([string]$BaseToken, [string]$TableId) {
         }
         $seenOffsets[$offset] = $true
 
+        $bRead = Get-RemainingBudgetMs -DeadlineMs $DeadlineMs -StepCapMs 25000
+        if ($bRead -le 0) {
+            return @{ ok = $false; error = "批操作总时长已达 90 秒预算上限，已停止后续分页读取（不会自动重试）"; records = @() }
+        }
+
         $argsList = @(
             "base", "+record-list",
             "--base-token", $BaseToken,
@@ -862,7 +985,7 @@ function Read-BaseRecordsAsList([string]$BaseToken, [string]$TableId) {
             "--format", "json",
             "--as", "user"
         )
-        $res = Invoke-LarkCli -ArgList $argsList -TimeoutMs 25000
+        $res = Invoke-LarkCli -ArgList $argsList -TimeoutMs $bRead
         if (-not $res.ok -or -not $res.json -or -not $res.json.data) {
             return @{ ok = $false; error = "读取表记录失败：" + $res.error; records = @() }
         }
@@ -899,20 +1022,28 @@ function Read-BaseRecordsAsList([string]$BaseToken, [string]$TableId) {
     return @{ ok = $true; records = $allRows }
 }
 
-# Helper: batch create/update with mandatory --dry-run preflight (relative temp file, cleaned in finally)
-function Invoke-SafeBatchWrite([string]$BaseToken, [string]$TableId, [string]$Action, $BodyObj) {
+# Helper: batch create/update with mandatory --dry-run preflight & S05 remaining budget guard
+function Invoke-SafeBatchWrite([string]$BaseToken, [string]$TableId, [string]$Action, $BodyObj, [int64]$DeadlineMs = 0) {
+    $bDry = Get-RemainingBudgetMs -DeadlineMs $DeadlineMs -StepCapMs 20000
+    if ($bDry -le 0) {
+        return @{ ok = $false; error = "批操作总时长已达 90 秒预算上限，已停止下发新批次（不会自动重试，请先拉取核对）"; data = $null }
+    }
     $relJson = "data/.tmp_sync_" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".json"
     $absJson = Join-Path $RootDir $relJson
     $payload = ($BodyObj | ConvertTo-Json -Depth 10 -Compress)
     [System.IO.File]::WriteAllText($absJson, $payload, $Utf8NoBom)
     try {
         # Step 1: Mandatory --dry-run preflight
-        $dry = Invoke-LarkCli -ArgList @("base", $Action, "--base-token", $BaseToken, "--table-id", $TableId, "--json", "@$relJson", "--as", "user", "--dry-run") -TimeoutMs 20000
+        $dry = Invoke-LarkCli -ArgList @("base", $Action, "--base-token", $BaseToken, "--table-id", $TableId, "--json", "@$relJson", "--as", "user", "--dry-run") -TimeoutMs $bDry
         if (-not $dry.ok) {
             return @{ ok = $false; error = "写入预检失败（未发生远端变更）：" + $dry.error; data = $null }
         }
+        $bWrite = Get-RemainingBudgetMs -DeadlineMs $DeadlineMs -StepCapMs 30000
+        if ($bWrite -le 0) {
+            return @{ ok = $false; error = "批操作总时长已达 90 秒预算上限，预检后已停止写入（不会自动重试）"; data = $null }
+        }
         # Step 2: Real write with identical parameters
-        $res = Invoke-LarkCli -ArgList @("base", $Action, "--base-token", $BaseToken, "--table-id", $TableId, "--json", "@$relJson", "--as", "user") -TimeoutMs 30000
+        $res = Invoke-LarkCli -ArgList @("base", $Action, "--base-token", $BaseToken, "--table-id", $TableId, "--json", "@$relJson", "--as", "user") -TimeoutMs $bWrite
         if (-not $res.ok) {
             return @{ ok = $false; error = "批量写入失败（请先重新拉取核对远端现状）：" + $res.error; data = $null }
         }
@@ -947,12 +1078,12 @@ function Test-RowChanged($ExistingMap, $TargetFields) {
 }
 
 # Diff-only, record_id-first upsert with name fallback (prevents mobile empty-ID duplicates and supports zero-hardcoded-ID open-source users!)
-function Upsert-ExecutionRows([string]$BaseToken, [string]$TableId, [string]$KeyField, $Items, [switch]$UpdateOnlyExisting) {
+function Upsert-ExecutionRows([string]$BaseToken, [string]$TableId, [string]$KeyField, $Items, [switch]$UpdateOnlyExisting, [int64]$DeadlineMs = 0) {
     if (-not $Items -or $Items.Count -eq 0) {
         return @{ ok = $true; created = 0; updated = 0; skipped = 0; idMap = @{} }
     }
 
-    $existing = Read-BaseRecordsAsList -BaseToken $BaseToken -TableId $TableId
+    $existing = Read-BaseRecordsAsList -BaseToken $BaseToken -TableId $TableId -DeadlineMs $DeadlineMs
     if (-not $existing.ok) { return $existing }
 
     $byRecId = @{}
@@ -1036,7 +1167,7 @@ function Upsert-ExecutionRows([string]$BaseToken, [string]$TableId, [string]$Key
             $end = [Math]::Min($i + 99, $toCreate.Count - 1)
             $batch = @($toCreate[$i..$end])
             $localChunk = @($createLocalIds[$i..$end])
-            $r = Invoke-SafeBatchWrite -BaseToken $BaseToken -TableId $TableId -Action "+record-batch-create" -BodyObj @{ create_records = $batch }
+            $r = Invoke-SafeBatchWrite -BaseToken $BaseToken -TableId $TableId -Action "+record-batch-create" -BodyObj @{ create_records = $batch } -DeadlineMs $DeadlineMs
             if (-not $r.ok) { return $r }
             $newIds = @()
             if ($r.data -and $r.data.record_id_list) { $newIds = @($r.data.record_id_list) }
@@ -1056,7 +1187,7 @@ function Upsert-ExecutionRows([string]$BaseToken, [string]$TableId, [string]$Key
             $end = [Math]::Min($i + 99, $keys.Count - 1)
             $chunk = [ordered]@{}
             foreach ($rk in $keys[$i..$end]) { $chunk[$rk] = $toUpdate[$rk] }
-            $r = Invoke-SafeBatchWrite -BaseToken $BaseToken -TableId $TableId -Action "+record-batch-update" -BodyObj @{ update_records = $chunk }
+            $r = Invoke-SafeBatchWrite -BaseToken $BaseToken -TableId $TableId -Action "+record-batch-update" -BodyObj @{ update_records = $chunk } -DeadlineMs $DeadlineMs
             if (-not $r.ok) { return $r }
             $updatedCount += $chunk.Count
         }
@@ -1067,13 +1198,14 @@ function Upsert-ExecutionRows([string]$BaseToken, [string]$TableId, [string]$Key
 
 # Pull all 6 tables cleanly (4 writable execution tables + live formula week reconciliation + annual count)
 function Invoke-FeishuBasePull {
-    $ver = Invoke-FeishuVerifySixTables
+    $batchDeadlineMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 90000
+    $ver = Invoke-FeishuVerifySixTables -DeadlineMs $batchDeadlineMs
     if (-not $ver.ok) { return $ver }
     $cfg = $ver.rawConfig
     $bt = $cfg.baseToken
 
     # 1. 学时流水
-    $rLogs = Read-BaseRecordsAsList -BaseToken $bt -TableId $cfg.tables.logs
+    $rLogs = Read-BaseRecordsAsList -BaseToken $bt -TableId $cfg.tables.logs -DeadlineMs $batchDeadlineMs
     if (-not $rLogs.ok) { return $rLogs }
     $pulledLogs = @()
     foreach ($rec in $rLogs.records) {
@@ -1098,7 +1230,7 @@ function Invoke-FeishuBasePull {
     }
 
     # 2. 蓝桥错题本
-    $rMk = Read-BaseRecordsAsList -BaseToken $bt -TableId $cfg.tables.mistakes
+    $rMk = Read-BaseRecordsAsList -BaseToken $bt -TableId $cfg.tables.mistakes -DeadlineMs $batchDeadlineMs
     if (-not $rMk.ok) { return $rMk }
     $pulledMistakes = @()
     foreach ($rec in $rMk.records) {
@@ -1122,7 +1254,7 @@ function Invoke-FeishuBasePull {
     }
 
     # 3. 50天周进度 (read-only formula reconciliation!)
-    $rWeeks = Read-BaseRecordsAsList -BaseToken $bt -TableId $cfg.tables.weeks
+    $rWeeks = Read-BaseRecordsAsList -BaseToken $bt -TableId $cfg.tables.weeks -DeadlineMs $batchDeadlineMs
     if (-not $rWeeks.ok) { return $rWeeks }
     $pulledWeeks = @()
     foreach ($rec in $rWeeks.records) {
@@ -1151,7 +1283,7 @@ function Invoke-FeishuBasePull {
             if ($rv) { $revTaskIds[$rv] = [string]$lk }
         }
     }
-    $rTasks = Read-BaseRecordsAsList -BaseToken $bt -TableId $cfg.tables.tasks
+    $rTasks = Read-BaseRecordsAsList -BaseToken $bt -TableId $cfg.tables.tasks -DeadlineMs $batchDeadlineMs
     if (-not $rTasks.ok) { return $rTasks }
     $pulledTasks = @()
     foreach ($rec in $rTasks.records) {
@@ -1174,7 +1306,7 @@ function Invoke-FeishuBasePull {
             if ($rv) { $revExamIds[$rv] = [string]$lk }
         }
     }
-    $rExams = Read-BaseRecordsAsList -BaseToken $bt -TableId $cfg.tables.exams
+    $rExams = Read-BaseRecordsAsList -BaseToken $bt -TableId $cfg.tables.exams -DeadlineMs $batchDeadlineMs
     if (-not $rExams.ok) { return $rExams }
     $pulledExams = @()
     foreach ($rec in $rExams.records) {
@@ -1197,7 +1329,7 @@ function Invoke-FeishuBasePull {
     }
 
     # 6. 2027全年节奏与红线 (read-only count check)
-    $rAnnual = Read-BaseRecordsAsList -BaseToken $bt -TableId $cfg.tables.annual
+    $rAnnual = Read-BaseRecordsAsList -BaseToken $bt -TableId $cfg.tables.annual -DeadlineMs $batchDeadlineMs
     if (-not $rAnnual.ok) { return $rAnnual }
 
     $nowIso = (Get-Date).ToString("o")
@@ -1221,7 +1353,8 @@ function Invoke-FeishuBasePull {
 
 # Push 4 writable execution tables (diff-only, dry-run gated, never overwrites 50天周进度 formulas!)
 function Invoke-FeishuBasePush($SyncPayload) {
-    $ver = Invoke-FeishuVerifySixTables
+    $batchDeadlineMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 90000
+    $ver = Invoke-FeishuVerifySixTables -DeadlineMs $batchDeadlineMs
     if (-not $ver.ok) { return $ver }
     $cfg = $ver.rawConfig
     $bt = $cfg.baseToken
@@ -1251,7 +1384,7 @@ function Invoke-FeishuBasePush($SyncPayload) {
             }
             $items += @{ localId = [string]$l.id; feishuRecordId = [string]$l.feishuRecordId; fields = $flds }
         }
-        $r1 = Upsert-ExecutionRows -BaseToken $bt -TableId $cfg.tables.logs -KeyField "记录编号" -Items $items
+        $r1 = Upsert-ExecutionRows -BaseToken $bt -TableId $cfg.tables.logs -KeyField "记录编号" -Items $items -DeadlineMs $batchDeadlineMs
         if (-not $r1.ok) { return @{ ok = $false; error = "【学时流水】" + $r1.error; partial = $summary } }
         $summary.logs = @{ created = $r1.created; updated = $r1.updated; skipped = $r1.skipped }
         $idMaps.logs = $r1.idMap
@@ -1274,7 +1407,7 @@ function Invoke-FeishuBasePush($SyncPayload) {
             }
             $items += @{ localId = [string]$m.id; feishuRecordId = [string]$m.feishuRecordId; fields = $flds }
         }
-        $r2 = Upsert-ExecutionRows -BaseToken $bt -TableId $cfg.tables.mistakes -KeyField "记录编号" -Items $items
+        $r2 = Upsert-ExecutionRows -BaseToken $bt -TableId $cfg.tables.mistakes -KeyField "记录编号" -Items $items -DeadlineMs $batchDeadlineMs
         if (-not $r2.ok) { return @{ ok = $false; error = "【蓝桥错题本】" + $r2.error; partial = $summary } }
         $summary.mistakes = @{ created = $r2.created; updated = $r2.updated; skipped = $r2.skipped }
         $idMaps.mistakes = $r2.idMap
@@ -1293,7 +1426,7 @@ function Invoke-FeishuBasePush($SyncPayload) {
             }
             $items += @{ localId = $tid; feishuRecordId = $rid; matchName = $tName; fields = $flds }
         }
-        $r3 = Upsert-ExecutionRows -BaseToken $bt -TableId $cfg.tables.tasks -KeyField "任务名称" -Items $items -UpdateOnlyExisting
+        $r3 = Upsert-ExecutionRows -BaseToken $bt -TableId $cfg.tables.tasks -KeyField "任务名称" -Items $items -UpdateOnlyExisting -DeadlineMs $batchDeadlineMs
         if (-not $r3.ok) { return @{ ok = $false; error = "【核心任务与能力台账】" + $r3.error; partial = $summary } }
         foreach ($lk in $r3.idMap.Keys) { $cfg.recordIds.tasks[$lk] = [string]$r3.idMap[$lk] }
         $summary.tasks = @{ created = 0; updated = $r3.updated; skipped = $r3.skipped }
@@ -1320,14 +1453,14 @@ function Invoke-FeishuBasePush($SyncPayload) {
             if ($null -ne $e.objectiveScore -and "$($e.objectiveScore)" -ne "" -and $e.isLanqiao -eq $true) { $flds["客观题得分(满分15)"] = [int]$e.objectiveScore }
             $items += @{ localId = $eid; feishuRecordId = $rid; matchName = $eName; fields = $flds }
         }
-        $r4 = Upsert-ExecutionRows -BaseToken $bt -TableId $cfg.tables.exams -KeyField "考次名称" -Items $items -UpdateOnlyExisting
+        $r4 = Upsert-ExecutionRows -BaseToken $bt -TableId $cfg.tables.exams -KeyField "考次名称" -Items $items -UpdateOnlyExisting -DeadlineMs $batchDeadlineMs
         if (-not $r4.ok) { return @{ ok = $false; error = "【真题模考与熔断判定】" + $r4.error; partial = $summary } }
         foreach ($lk in $r4.idMap.Keys) { $cfg.recordIds.exams[$lk] = [string]$r4.idMap[$lk] }
         $summary.exams = @{ created = 0; updated = $r4.updated; skipped = $r4.skipped }
     }
 
     # Re-read live 50天周进度 formulas after push so UI immediately reflects real cloud aggregation
-    $rWeeks = Read-BaseRecordsAsList -BaseToken $bt -TableId $cfg.tables.weeks
+    $rWeeks = Read-BaseRecordsAsList -BaseToken $bt -TableId $cfg.tables.weeks -DeadlineMs $batchDeadlineMs
     $cloudWeeks = @()
     if ($rWeeks.ok) {
         foreach ($rec in $rWeeks.records) {
@@ -1365,6 +1498,7 @@ function Invoke-FeishuBasePush($SyncPayload) {
 }
 
 function Invoke-FeishuUpdateSettings($Payload) {
+    Invalidate-FeishuStatusCache
     $cfg = Load-FeishuConfig
     if ($cfg.configCorrupt) { return @{ ok = $false; error = $cfg.configError } }
 
@@ -1382,8 +1516,8 @@ function Invoke-FeishuUpdateSettings($Payload) {
         $clearSec = ($null -ne $Payload.PSObject.Properties["clearSecret"] -and [bool]$Payload.clearSecret)
 
         if ($url) {
-            if ($url -notmatch "^https://") {
-                return @{ ok = $false; error = "队友群 Webhook 地址格式无效，必须以 https:// 开头" }
+            if (-not (Test-StrictFeishuWebhookUri $url)) {
+                return @{ ok = $false; error = "队友群 Webhook 地址无效：仅允许 https://open.feishu.cn 或 https://open.larksuite.com 的官方机器人路径，不得含端口、查询串或片段" }
             }
             [Environment]::SetEnvironmentVariable("FEISHU_TEAM_WEBHOOK_URL", $url, "Process")
             [Environment]::SetEnvironmentVariable("FEISHU_TEAM_WEBHOOK_URL", $url, "User")
@@ -1449,7 +1583,9 @@ function Invoke-FeishuUpdateSettings($Payload) {
         $clearSec = ($null -ne $Payload.PSObject.Properties["clearSecret"] -and [bool]$Payload.clearSecret)
 
         if ($url) {
-            if ($url -notmatch "^https://") { return @{ ok = $false; error = "个人 Webhook 地址必须以 https:// 开头" } }
+            if (-not (Test-StrictFeishuWebhookUri $url)) {
+                return @{ ok = $false; error = "个人 Webhook 地址无效：仅允许 https://open.feishu.cn 或 https://open.larksuite.com 的官方机器人路径，不得含端口、查询串或片段" }
+            }
             [Environment]::SetEnvironmentVariable("FEISHU_WEBHOOK_URL", $url, "Process")
             [Environment]::SetEnvironmentVariable("FEISHU_WEBHOOK_URL", $url, "User")
         }

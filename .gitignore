@@ -4,7 +4,11 @@ data/state.backup.json
 data/state*.json
 data/.tmp_*
 data/user-plans-v1/
+data/account-plans-v1/
 data/legacy-conflict-snapshots/
+workbench-cloud.public.json
+*.cloud-public.json
+data/cloud*.json
 
 # Private EDA papers, projects and local manifest
 data/eda-topics/
@@ -21,19 +25,42 @@ cloud/.dev.vars
 .env
 .env.*
 !.env.example
+*service.env*
+!cloud/selfhosted-server/service.env.example
 
-# Temporary snapshots, exports & personal handoff notes
+# Self-hosted backend runtime state, databases, gateway keys & logs (NEVER commit)
+cloud/selfhosted-server/gateway/
+cloud/selfhosted-server/run/
+cloud/selfhosted-server/logs/
+cloud/selfhosted-server/backups/
+cloud/selfhosted-server/data/
+cloud/selfhosted-server/public/
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.p12
+*.pfx
+*.pem
+*.key
+
+# Temporary snapshots, exports & internal review/handoff notes
 *.ndjson
 *.manifest.json
 *.tmp
 *.bak
 HANDOFF.md
+STATUS.md
+CODEX_*_SPEC.md
+*for_codex_check*.md
 
 # Local custom plan override (optional)
 src/plans/custom.js
 
 # Build outputs, distribution zips & machine-specific shortcuts
 dist/
+dist-apk/
 _site/
 *.lnk
 *.exe
@@ -55,3 +82,5 @@ tools/lark-cli/
 .DS_Store
 Thumbs.db
 desktop.ini
+__pycache__/
+*.pyc

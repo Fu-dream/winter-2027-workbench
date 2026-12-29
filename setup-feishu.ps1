@@ -66,8 +66,8 @@ function Configure-TeamSync {
 
     $url = Read-MaskedSecret "请粘贴队友群自定义机器人 Webhook URL（回车跳过不改，输入不回显）"
     if (-not [string]::IsNullOrWhiteSpace($url)) {
-        if ($url -notmatch "^https://") {
-            Write-Host "格式无效：Webhook 必须以 https:// 开头。" -ForegroundColor Red
+        if (-not (Test-StrictFeishuWebhookUri $url)) {
+            Write-Host "格式无效：仅允许 https://open.feishu.cn 或 https://open.larksuite.com 的官方机器人地址，不得含端口、查询串或片段。" -ForegroundColor Red
             return
         }
         $secret = Read-MaskedSecret "若该机器人开启了签名校验，请粘贴 Secret（没开直接回车跳过）"
@@ -158,7 +158,10 @@ function Configure-PersonalWebhook {
     Write-Host "【5. 配置个人战报机器人 Webhook（与队友群分开，输入不回显）】" -ForegroundColor Cyan
     $url = Read-MaskedSecret "请粘贴个人群 Webhook URL（留空取消，输入不回显）"
     if ([string]::IsNullOrWhiteSpace($url)) { Write-Host "已取消。" -ForegroundColor Yellow; return }
-    if ($url -notmatch "^https://") { Write-Host "格式无效：Webhook 必须以 https:// 开头。" -ForegroundColor Red; return }
+    if (-not (Test-StrictFeishuWebhookUri $url)) {
+        Write-Host "格式无效：仅允许 https://open.feishu.cn 或 https://open.larksuite.com 的官方机器人地址，不得含端口、查询串或片段。" -ForegroundColor Red
+        return
+    }
     $secret = Read-MaskedSecret "如已开启签名校验，请粘贴 Secret（没开直接回车跳过）"
 
     [Environment]::SetEnvironmentVariable("FEISHU_WEBHOOK_URL", $url, "User")

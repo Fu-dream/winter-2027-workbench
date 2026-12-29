@@ -6,12 +6,16 @@ on:
     tags: [ 'v*' ]
   workflow_dispatch:
     inputs:
+      deploy_pages:
+        description: '手动部署静态 Web PWA 到 GitHub Pages（默认关闭，防止手动验证隐式发布）'
+        type: boolean
+        default: false
       create_release:
-        description: '同时发布到 GitHub Releases（附带 APK 下载）'
+        description: '同时发布到 GitHub Releases（须填写合法 vX.Y.Z 版本号）'
         type: boolean
         default: false
       release_tag:
-        description: '手动发版版本号（如 v1.0.0，留空则按构建号命名）'
+        description: '正式发版版本号（格式必须为 vX.Y.Z，例如 v2.1.0）'
         type: string
         default: ''
 
@@ -23,81 +27,156 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  privacy-gate:
-    name: Zero-Leak Privacy Gate
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Verify no personal files or Feishu secrets exist in repo
-        shell: bash
-        run: |
-          set -euo pipefail
-          for forbidden in "data/state.json" "data/state.backup.json" "data/feishu-config.json" "data/eda-topics" "HANDOFF.md" "src/plans/custom.js" ".env"; do
-            if [ -e "$forbidden" ]; then
-              echo "::error::Forbidden personal file tracked in repo: $forbidden"
-              exit 1
-            fi
-          done
-
-          LEAK_RE='https://[a-z0-9-]+\.(feishu\.cn|larksuite\.com)/(base|app)/[A-Za-z0-9]+|https://open\.(feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/[A-Za-z0-9-]+|\b(tbl|bascn|reczz)[A-Za-z0-9]{8,}\b|\b(oc_|ou_|cli_)[A-Za-z0-9]{8,}\b|[A-Z]:\\Users\\'
-          if grep -rnE --exclude-dir=.git --exclude-dir=dist --exclude-dir=tools \
-              --exclude='*.png' --exclude='*.webp' --exclude='*.ico' --exclude='*.jpg' --exclude='*.zip' \
-              "$LEAK_RE" .; then
-            echo "::error::Sensitive Feishu token/ID/URL or personal Windows path detected!"
-            exit 1
-          fi
-          echo "Privacy gate passed (0 personal files, 0 leaked tokens/paths)."
-
-  deploy-pages:
-    name: Deploy Universal PWA (GitHub Pages)
-    needs: privacy-gate
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+  verify:
+    name: Manifest, Privacy Gate & Offline Regression
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Stage strict allowlisted static PWA assets
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Run unified R01 manifest & R02 privacy gate (redacted output)
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p _site/src/plans _site/src/assets/bg
-          cp index.html sw.js _site/
-          cp src/styles.css src/data.js src/store.js src/app.js src/manifest.json src/favicon.ico src/icon-192.png src/icon-512.png _site/src/
-          cp src/plans/route-b-140h.js _site/src/plans/
-          cp src/assets/bg/*.webp _site/src/assets/bg/
-          touch _site/.nojekyll
+          node tools/release/check-release.mjs --check
 
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
+      - name: Run offline regression suites (P0 + P1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tests/offline/release-gates.test.mjs
+          node tests/offline/sync-and-timer.test.mjs
+          node tests/offline/boundaries.test.mjs
+          node tests/offline/usability-and-docs.test.mjs
 
-      - name: Upload Pages artifact
+  stage-web:
+    name: Stage & Verify Static Web PWA
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Stage strict manifest allowlist into _site (zero wildcards)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          mkdir -p _site
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const manifest = JSON.parse(fs.readFileSync("tools/release/assets-manifest.json", "utf8"));
+            for (const rel of manifest.targets.web) {
+              const src = path.resolve(rel);
+              const dst = path.resolve("_site", rel);
+              if (!fs.existsSync(src)) {
+                console.error("Missing manifest file:", rel);
+                process.exit(1);
+              }
+              fs.mkdirSync(path.dirname(dst), { recursive: true });
+              fs.copyFileSync(src, dst);
+            }
+          '
+          : > _site/.nojekyll
+
+      - name: Verify staged _site bundle against R01 manifest & R02 privacy rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tools/release/check-release.mjs --mode dir --target _site --channel web
+
+      - name: Upload Pages artifact (only when Pages deployment is enabled)
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || inputs.deploy_pages == true
         uses: actions/upload-pages-artifact@v3
         with:
           path: '_site'
 
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
-
   build-android-apk:
-    name: Build Android APK (Native WebView + Feishu Bridge)
-    needs: privacy-gate
+    name: Build & Verify Signed Android Release APK
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      name: ${{ steps.ver.outputs.name }}
+      code: ${{ steps.ver.outputs.code }}
+      apk_name: ${{ steps.apk.outputs.name }}
+      apk_sha256: ${{ steps.apk.outputs.sha256 }}
+      cert_sha256: ${{ steps.apk.outputs.cert_sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Validate version metadata & tag format safely
+        id: ver
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_VAL: ${{ github.ref }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          TAG=""
+          if [[ "$GITHUB_REF_VAL" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_VAL#refs/tags/}"
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag must strictly match ^v[0-9]+\.[0-9]+\.[0-9]+$"
+              exit 1
+            fi
+          elif [[ "$INPUT_CREATE_RELEASE" == "true" ]]; then
+            TAG="$INPUT_TAG"
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Manual release requires release_tag matching ^v[0-9]+\.[0-9]+\.[0-9]+$"
+              exit 1
+            fi
+          elif [[ -n "$INPUT_TAG" ]]; then
+            if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Optional release_tag must match ^v[0-9]+\.[0-9]+\.[0-9]+$"
+              exit 1
+            fi
+            TAG="$INPUT_TAG"
+          fi
+
+          if [[ ! "$RUN_NUM" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid run_number"
+            exit 1
+          fi
+          CODE="$RUN_NUM"
+          if (( CODE < 11 )); then
+            echo "::error::versionCode ($CODE) must be >= 11 (above historical v2.0.0 code=10)"
+            exit 1
+          fi
+
+          VER_NAME="${TAG#v}"
+          if [[ -z "$VER_NAME" ]]; then
+            VER_NAME="2.1.${CODE}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "name=${VER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "code=${CODE}" >> "$GITHUB_OUTPUT"
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -105,7 +184,7 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Android SDK (preinstalled on ubuntu-latest)
+      - name: Setup Android SDK
         shell: bash
         run: |
           set -euo pipefail
@@ -118,8 +197,6 @@ jobs:
             yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
             set -o pipefail
             "$SDKMGR" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
-          else
-            ls -la "$SDK_ROOT" "$SDK_ROOT/platforms" "$SDK_ROOT/build-tools"
           fi
 
       - name: Setup Gradle 8.7
@@ -127,81 +204,171 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Decode optional Release Keystore (if configured in Repo Secrets)
+      - name: Decode & validate Release Keystore (strict R05, zero debug fallback)
         id: keystore
         shell: bash
         env:
           KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "${KS_B64:-}" ]; then
-            echo "$KS_B64" | base64 --decode > "$RUNNER_TEMP/release.jks"
-            echo "path=$RUNNER_TEMP/release.jks" >> "$GITHUB_OUTPUT"
-            echo "Release keystore configured from GitHub Secrets."
-          else
-            echo "path=" >> "$GITHUB_OUTPUT"
-            echo "No release keystore secret set; using standard fallback signing."
+          set -euo pipefail
+          if [[ -z "${KS_B64:-}" || -z "${KS_PASS:-}" || -z "${KS_ALIAS:-}" || -z "${KEY_PASS:-}" ]]; then
+            echo "::error::R05 blocked: All 4 ANDROID_KEYSTORE_* secrets are required for Release APK signing."
+            exit 1
           fi
+          KS_FILE="$RUNNER_TEMP/release.keystore"
+          printf '%s' "$KS_B64" | tr -d '\r\n' | base64 --decode > "$KS_FILE"
+          chmod 600 "$KS_FILE"
+          if ! keytool -list -keystore "$KS_FILE" -storepass:env KS_PASS -alias "$KS_ALIAS" >/dev/null 2>&1; then
+            echo "::error::R05 blocked: Keystore could not be opened or alias not found."
+            exit 1
+          fi
+          echo "path=${KS_FILE}" >> "$GITHUB_OUTPUT"
+          echo "Release keystore verified (alias present)."
 
-      - name: Compute version metadata
-        id: ver
-        shell: bash
-        run: |
-          TAG=""
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-          elif [ -n "${{ inputs.release_tag }}" ]; then
-            TAG="${{ inputs.release_tag }}"
-          fi
-          VER_NAME="${TAG#v}"
-          if [ -z "$VER_NAME" ]; then
-            VER_NAME="1.0.${{ github.run_number }}"
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "name=$VER_NAME" >> "$GITHUB_OUTPUT"
-          echo "code=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
-
-      - name: Assemble Android APK
+      - name: Assemble signed Release APK
         working-directory: android
         env:
           ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_EXPECTED_CERT_SHA256: ${{ secrets.ANDROID_EXPECTED_CERT_SHA256 }}
+          VER_CODE: ${{ steps.ver.outputs.code }}
+          VER_NAME: ${{ steps.ver.outputs.name }}
         run: |
+          set -euo pipefail
           gradle assembleRelease --no-daemon \
-            -PversionCode=${{ steps.ver.outputs.code }} \
-            -PversionName=${{ steps.ver.outputs.name }}
+            "-PversionCode=${VER_CODE}" \
+            "-PversionName=${VER_NAME}"
 
-      - name: Rename APK for direct phone installation
+      - name: Verify exact single Release APK, certificate, metadata & privacy (R02 + R05)
         id: apk
         shell: bash
+        env:
+          VER_NAME: ${{ steps.ver.outputs.name }}
+          VER_CODE: ${{ steps.ver.outputs.code }}
+          EXPECTED_CERT: ${{ secrets.ANDROID_EXPECTED_CERT_SHA256 }}
         run: |
-          mkdir -p dist-apk
-          SRC_APK="android/app/build/outputs/apk/release/app-release.apk"
-          if [ ! -f "$SRC_APK" ]; then
-            SRC_APK="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          set -euo pipefail
+          REL_DIR="android/app/build/outputs/apk/release"
+          SRC_APK="${REL_DIR}/app-release.apk"
+          if [[ ! -f "$SRC_APK" ]]; then
+            echo "::error::Expected signed APK not found at ${SRC_APK}"
+            exit 1
           fi
-          OUT_NAME="Winter2027Workbench-v${{ steps.ver.outputs.name }}.apk"
-          cp "$SRC_APK" "dist-apk/$OUT_NAME"
-          ls -lh "dist-apk/$OUT_NAME"
-          echo "file=dist-apk/$OUT_NAME" >> "$GITHUB_OUTPUT"
-          echo "name=$OUT_NAME" >> "$GITHUB_OUTPUT"
+          APK_COUNT="$(find "$REL_DIR" -maxdepth 1 -type f -name '*.apk' | wc -l | tr -d ' ')"
+          if [[ "$APK_COUNT" != "1" ]]; then
+            echo "::error::Expected exactly 1 APK in ${REL_DIR}, found ${APK_COUNT}"
+            exit 1
+          fi
 
-      - name: Upload APK build artifact (every push)
+          mkdir -p dist-apk
+          OUT_NAME="Winter2027Workbench-v${VER_NAME}.apk"
+          OUT_FILE="dist-apk/${OUT_NAME}"
+          cp "$SRC_APK" "$OUT_FILE"
+
+          # 1. R02 full APK content + DEX + assets/www manifest & privacy gate
+          node tools/release/check-release.mjs --mode apk --target "$OUT_FILE"
+
+          # 2. R05 certificate, packageId & versionCode verification
+          META_JSON="$(node tools/release/check-release.mjs --inspect-apk "$OUT_FILE")"
+          CERT_SHA="$(node -e '
+            const m = JSON.parse(process.argv[1]);
+            const expCode = Number(process.argv[2]);
+            const expCert = String(process.argv[3] || "").replace(/[:\s]/g, "").toLowerCase();
+            if (m.applicationId !== "io.github.winter2027.workbench") {
+              console.error("Unexpected applicationId:", m.applicationId);
+              process.exit(1);
+            }
+            if (m.versionCode !== expCode || m.versionCode < 11) {
+              console.error("Unexpected versionCode:", m.versionCode, "expected:", expCode);
+              process.exit(1);
+            }
+            if (m.hasAndroidDebugCn) {
+              console.error("R05 blocked: APK signed with Android Debug certificate!");
+              process.exit(1);
+            }
+            if (!Array.isArray(m.certs) || m.certs.length === 0) {
+              console.error("R05 blocked: No v2/v3 signing certificate found!");
+              process.exit(1);
+            }
+            const actual = m.certs[0].sha256.toLowerCase();
+            if (expCert && actual !== expCert) {
+              console.error("R05 blocked: Signing certificate SHA-256 mismatch!");
+              process.exit(1);
+            }
+            console.log(actual);
+          ' "$META_JSON" "$VER_CODE" "${EXPECTED_CERT:-}")"
+
+          APK_SHA="$(sha256sum "$OUT_FILE" | awk '{print $1}')"
+          ls -lh "$OUT_FILE"
+          echo "APK SHA-256: ${APK_SHA}"
+          echo "Cert SHA-256: ${CERT_SHA}"
+          echo "file=${OUT_FILE}" >> "$GITHUB_OUTPUT"
+          echo "name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${APK_SHA}" >> "$GITHUB_OUTPUT"
+          echo "cert_sha256=${CERT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified Release APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: android-apk-v${{ steps.ver.outputs.name }}
           path: ${{ steps.apk.outputs.file }}
           retention-days: 30
 
-      - name: Publish GitHub Release with APK (on v* tag or manual Release)
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+  deploy-pages:
+    name: Deploy Universal PWA (GitHub Pages)
+    needs: [ verify, stage-web, build-android-apk ]
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || inputs.deploy_pages == true
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy verified Pages artifact
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  publish-release:
+    name: Publish GitHub Release (Dual Verified)
+    needs: [ verify, stage-web, build-android-apk ]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified Release APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-apk-v${{ needs.build-android-apk.outputs.name }}
+          path: dist-apk
+
+      - name: Re-verify artifact SHA-256 before publishing Release
+        shell: bash
+        env:
+          APK_NAME: ${{ needs.build-android-apk.outputs.apk_name }}
+          EXPECTED_SHA: ${{ needs.build-android-apk.outputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(sha256sum "dist-apk/${APK_NAME}" | awk '{print $1}')"
+          if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "::error::Artifact SHA-256 mismatch before release publish"
+            exit 1
+          fi
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.ver.outputs.tag || format('v{0}', steps.ver.outputs.name) }}
-          name: "2027 寒假执行台 ${{ steps.ver.outputs.tag || format('v{0}', steps.ver.outputs.name) }}"
+          tag_name: ${{ needs.build-android-apk.outputs.tag }}
+          name: "学习工作台 ${{ needs.build-android-apk.outputs.tag }}"
           body: |
             ### 移动端安装方式
-            - **Android 手机**：直接下载本 Release 附件 **`${{ steps.apk.outputs.name }}`** 安装（内置猫耳星娘应用图标、3 套高清离线中国画卷、4G/5G 原生直推飞书队友群 Webhook，免配云中转）。
-            - **iPhone / 跨端浏览器**：打开本仓库 GitHub Pages 网址，点击「添加到主屏幕」即可安装离线 PWA（4G/5G 推飞书可按 `cloud/README.md` 挂免费云中转）。
-          files: ${{ steps.apk.outputs.file }}
+            - **Android 手机**：直接下载本 Release 附件 **`${{ needs.build-android-apk.outputs.apk_name }}`** 安装（正式发布签名，SHA-256 证书指纹：`${{ needs.build-android-apk.outputs.cert_sha256 }}`；若此前安装过早期调试签名的测试 APK，请先在应用内导出备份，再卸载旧测试版后安装本正式版，此后将支持平滑覆盖升级）。
+            - **iPhone / 跨端浏览器**：打开本仓库 GitHub Pages 网址，点击「添加到主屏幕」即可安装离线 PWA。
+          files: dist-apk/${{ needs.build-android-apk.outputs.apk_name }}

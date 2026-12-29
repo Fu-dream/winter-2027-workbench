@@ -1,0 +1,181 @@
+{
+  "version": 1,
+  "allowedExamplePaths": [
+    ".env.example",
+    "cloud/wrangler.toml.example",
+    "cloud/selfhosted-server/service.env.example",
+    "data/feishu-config.example.json",
+    "src/plans/custom.example.js"
+  ],
+  "approvedBinaryHashes": {
+    "src/favicon.ico": "74fdda4a21563223e307ae8dd15612b887204f7bd5e1fc923f31d72bdfac8503",
+    "app/app.ico": "74fdda4a21563223e307ae8dd15612b887204f7bd5e1fc923f31d72bdfac8503",
+    "src/icon-192.png": "17753ef7dd6bdeb0dc825fbaf98e2c59428bb7b941cdad2f1f90b3206cca85c7",
+    "src/icon-512.png": "9092704be0af38f5a3747b53748fd5ba3c2d2a392c07b241f728200942bfc0c9",
+    "src/assets/bg/qinglv.webp": "b5d0b3f674d4c25942c915ac5494f23ad29911739c83617906154fc36c096fcf",
+    "src/assets/bg/moye.webp": "3b7e023b1a12d9108cd07c9d51f896e3845de889e2ec16aaa478268395287df6",
+    "src/assets/bg/xuanzhi.webp": "004a12a679c425e2684fc81b12664f636e60427a6194e026e8c06c81c25a1b13"
+  },
+  "rules": [
+    {
+      "id": "PATH_DATA_PRIVATE",
+      "scope": "repo",
+      "kind": "path",
+      "pattern": "^data/",
+      "flags": "i",
+      "description": "Private data directory except approved example config"
+    },
+    {
+      "id": "PATH_STATE_OR_FEISHU_JSON",
+      "scope": "all",
+      "kind": "path",
+      "pattern": "(?:^|/)(?:state[^/]*\\.json|feishu-config\\.json|[^/]+\\.local\\.json|[^/]+\\.plan\\.json|[^/]+\\.study-backup\\.json|[^/]*workbench_backup_[^/]*\\.json|[^/]+\\.cloud-public\\.json|workbench-cloud\\.public\\.json|[^/]+\\.pre-reset\\.bak|[^/]+\\.bak|[^/]+\\.tmp|[^/]+\\.ndjson|[^/]+\\.manifest\\.json)$",
+      "flags": "i",
+      "description": "Personal state, backup, plan, cloud public config, or temp files"
+    },
+    {
+      "id": "PATH_CUSTOM_OR_LARK_CLI",
+      "scope": "all",
+      "kind": "path",
+      "pattern": "(?:^|/)src/plans/custom\\.js$|^tools/lark-cli/",
+      "flags": "i",
+      "description": "Local custom plan override or lark-cli binary directory"
+    },
+    {
+      "id": "PATH_ENV_OR_SERVICE_ENV",
+      "scope": "all",
+      "kind": "path",
+      "pattern": "(?:^|/)(?:\\.env(?:\\.[^/]+)?|\\.dev\\.vars|wrangler\\.toml|[^/]*service\\.env[^/]*)$",
+      "flags": "i",
+      "description": "Environment files, service.env copies, or real wrangler config"
+    },
+    {
+      "id": "PATH_SELFHOSTED_RUNTIME",
+      "scope": "all",
+      "kind": "path",
+      "pattern": "(?:^|/)cloud/selfhosted-server/(?:gateway|run|logs|backups|data|public)/|(?:^|/)(?:identity|known_hosts)$|\\.(?:sqlite|sqlite3|sqlite3-wal|sqlite3-shm|sqlite3-journal|db-wal|db-shm|sql\\.gz)$",
+      "flags": "i",
+      "description": "Self-hosted runtime directories, SQLite databases, or SSH gateway identity"
+    },
+    {
+      "id": "PATH_KEYS_AND_ARTIFACTS",
+      "scope": "repo",
+      "kind": "path",
+      "pattern": "(?:^|/)(?:local\\.properties)$|\\.(?:jks|keystore|p12|pfx|pem|key|lnk|exe|zip|apk)$|^(?:dist|_site|dist-apk)/",
+      "flags": "i",
+      "description": "Private keys, keystores, executables, shortcuts, and build outputs"
+    },
+    {
+      "id": "PATH_INTERNAL_DOCS",
+      "scope": "all",
+      "kind": "path",
+      "pattern": "(?:^|/)(?:HANDOFF\\.md|STATUS\\.md|CODEX_[A-Z0-9_]+_SPEC\\.md|[^/]*for_codex_check[^/]*\\.md)$",
+      "flags": "",
+      "description": "Internal handoff, status, and specification drafts excluded from default public release"
+    },
+    {
+      "id": "CONTENT_FEISHU_DOC_URL",
+      "scope": "all",
+      "kind": "content",
+      "pattern": "https?:\\\\?/\\\\?/[a-z0-9-]+\\.(?:feishu\\.cn|larksuite\\.com)\\\\?/(?:base|app|wiki|docx|sheets|docs)\\\\?/[A-Za-z0-9_-]{6,}",
+      "flags": "i",
+      "description": "Feishu/Lark private base, app, wiki, doc, or sheet URL"
+    },
+    {
+      "id": "CONTENT_FEISHU_WEBHOOK_URL",
+      "scope": "all",
+      "kind": "content",
+      "pattern": "https?:\\\\?/\\\\?/open\\.(?:feishu\\.cn|larksuite\\.com)\\\\?/open-apis\\\\?/bot\\\\?/v2\\\\?/hook\\\\?/[A-Za-z0-9-]{8,}",
+      "flags": "i",
+      "description": "Feishu/Lark custom bot webhook URL"
+    },
+    {
+      "id": "CONTENT_FEISHU_RESOURCE_ID",
+      "scope": "all",
+      "kind": "content",
+      "pattern": "\\b(?:tbl|bascn|reczz)[A-Za-z0-9]{8,}\\b|\\b(?:oc_|ou_|cli_)[A-Za-z0-9]{8,}\\b",
+      "flags": "",
+      "description": "Feishu/Lark table, base, record, chat, user, or app ID"
+    },
+    {
+      "id": "CONTENT_SRV_US_SUBDOMAIN",
+      "scope": "all",
+      "kind": "content",
+      "pattern": "(?:[A-Za-z0-9-]+\\.)+srv\\.us\\b",
+      "flags": "i",
+      "description": "Concrete srv.us tunnel subdomain"
+    },
+    {
+      "id": "CONTENT_SUPABASE_PUBLISHABLE_KEY",
+      "scope": "all",
+      "kind": "content",
+      "pattern": "\\bsb_publishable_[A-Za-z0-9_-]{16,}\\b",
+      "flags": "",
+      "description": "Concrete publishable key value"
+    },
+    {
+      "id": "CONTENT_SUPABASE_SECRET_KEY",
+      "scope": "all",
+      "kind": "content",
+      "pattern": "\\bsb_secret_[A-Za-z0-9_-]{12,}\\b",
+      "flags": "",
+      "description": "Concrete secret key value"
+    },
+    {
+      "id": "CONTENT_REFRESH_TOKEN",
+      "scope": "all",
+      "kind": "content",
+      "pattern": "\\brt_[0-9a-fA-F]{64}\\b",
+      "flags": "",
+      "description": "Concrete self-hosted refresh token"
+    },
+    {
+      "id": "CONTENT_JWT_TOKEN",
+      "scope": "all",
+      "kind": "content",
+      "pattern": "\\beyJ[A-Za-z0-9_-]{5,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b",
+      "flags": "",
+      "description": "Concrete JWT token (any header algorithm)"
+    },
+    {
+      "id": "CONTENT_PRIVATE_KEY_PEM",
+      "scope": "all",
+      "kind": "content",
+      "pattern": "-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----",
+      "flags": "",
+      "description": "PEM private key block header"
+    },
+    {
+      "id": "CONTENT_SECRET_ASSIGNMENT",
+      "scope": "all",
+      "kind": "content",
+      "pattern": "(?:^|[\\r\\n])[ \\t]*(?:export[ \\t]+)?(?:JWT_SECRET|INVITE_CODE|FEISHU_TEAM_WEBHOOK_URL|FEISHU_TEAM_WEBHOOK_SECRET|FEISHU_WEBHOOK_URL|FEISHU_WEBHOOK_SECRET|RELAY_ACCESS_TOKEN|PUBLISHABLE_KEY|SUPABASE_SERVICE_ROLE_KEY|ANDROID_KEYSTORE_BASE64|ANDROID_KEYSTORE_PASSWORD|ANDROID_KEY_PASSWORD)[ \\t]*=[ \\t]*[\"']?[A-Za-z0-9_.:/+-]{2,}",
+      "flags": "",
+      "description": "Non-empty secret or invite code assignment"
+    },
+    {
+      "id": "CONTENT_WINDOWS_USER_PATH",
+      "scope": "all",
+      "kind": "content",
+      "pattern": "(?:^|[^A-Za-z0-9_\\]])[A-Za-z]:(?:\\\\\\\\|\\\\|/)Users(?:\\\\\\\\|\\\\|/)[^\\s\"'<>|]+",
+      "flags": "",
+      "description": "Windows personal user directory path (plain, forward-slash, or JSON-escaped)"
+    },
+    {
+      "id": "CONTENT_UNIX_USER_PATH",
+      "scope": "all",
+      "kind": "content",
+      "pattern": "(?:^|[^A-Za-z0-9_])(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)",
+      "flags": "",
+      "description": "macOS or Linux personal home directory path"
+    },
+    {
+      "id": "CONTENT_CONCRETE_SUPABASE_URL",
+      "scope": "all",
+      "kind": "content",
+      "pattern": "https://[a-z0-9]{12,}\\.supabase\\.co\\b",
+      "flags": "i",
+      "description": "Concrete Supabase project URL"
+    }
+  ]
+}

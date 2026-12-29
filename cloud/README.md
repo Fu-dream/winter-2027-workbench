@@ -1,40 +1,46 @@
-# 方案 C：手机端真·桌面图标 PWA + 4G/5G 随时推飞书（零费用开源部署指南）
+# 云端可选扩展说明（学习工作台）
 
-这套方案由两部分组成，全部使用免费额度且**零密钥入库**：
+> **三层顺序不变**：① **先在本机直接学习**（不配置任何云服务也能完整使用、导出纯模板与个人备份）；② **需要换设备接着学**时再接入账号云同步（当前以 **TechClub 自建后端** 为主路径，同时兼容 **Supabase**）；③ **需要手机网页发飞书群**时再自选部署下方 Cloudflare Worker 脱敏中转。
 
-1. **静态前端托管（GitHub Pages / Cloudflare Pages）**：提供 HTTPS 网址，让手机浏览器点击 **「添加到主屏幕」** 时直接显示专属猫耳星娘独立图标，并由 `sw.js` 支持断网秒开；
-2. **Cloudflare Worker 云中转（`cloud/worker.js`）**：免费版每天 10 万次请求，替手机端安全保存飞书群机器人 Webhook 地址与签名校验 Secret，解决浏览器 CORS 跨域拦截，并用个人访问口令防止陌生人盗推。
+本目录包含三套**独立可选、默认关闭**的云端扩展（工作台未配置时不发出任何账号或中转请求）：
+
+1. **主路径：自建轻量 Node + SQLite 账号、资料与云同步后端**（[`selfhosted-server/`](./selfhosted-server/)）
+   - 运行依赖：Node.js ≥ 22.13（内置 `node:sqlite`，零外部 npm 依赖、无需 `sudo`）。
+   - 统一承载邮箱+密码注册/登录（支持可选 `INVITE_CODE` 邀请码）、会话管理、学习计划同步（`wb_plans_v1`，每人默认 100 份计划配额）与独立个人资料同步（`wb_profiles_v1`）。
+   - 生产环境必须显式配置规范 HTTPS `PUBLIC_URL`（服务端绝不从 `Host` 推导项目地址），并仅挂载经过 `tools/release/check-release.mjs` 校验的白名单静态暂存目录（公共 16 文件 + `sw.js`）。
+   - 忘记密码请由管理员核验身份后通过本地交互式 CLI `ops/reset-password.mjs` 重置（拒绝命令行明文密码参数）；完整恢复材料与演练要求见 [`selfhosted-server/ops/RECOVERY.md`](./selfhosted-server/ops/RECOVERY.md)。
+   - 账号退出不会删除本机副本，本机奖励账本与飞书配置不上传云端。
+
+2. **兼容选项：Supabase 云同步**（[`SUPABASE_SETUP.md`](./SUPABASE_SETUP.md)）
+   - 需先获得数据库操作授权，再一次性执行核心计划表 [`supabase-schema.sql`](./supabase-schema.sql) 与可选资料表 [`profile-schema.sql`](./profile-schema.sql)。
+   - 未建 `wb_profiles_v1` 时资料自动降级为仅本机保存，不影响计划同步。
+   - **绝不经过下方 Cloudflare Worker，也绝不上传飞书配置、Token、Webhook 或本地真题库。**
+
+3. **自愿分享扩展：手机 PWA 飞书队友群中转（Cloudflare Worker）**（[`worker.js`](./worker.js)、[`wrangler.toml.example`](./wrangler.toml.example)）
+   - 仅用于 iPhone / 网页 PWA 用户主动把 **6 项脱敏进度摘要** 推送到官方飞书/Lark 自定义机器人（禁用跳转、不写入团队表、不接触学习存档与账号凭据；禁止公开榜、催签与自动群发）。
+   - 网页端中转口令默认仅保存在当前页面内存，退出账号或关闭页面即失效。
 
 ---
 
-## 一、3 分钟部署前端 HTTPS（获得手机桌面独立图标）
+## 一、部署静态前端（仅发布白名单暂存目录）
 
-任选其一（推荐 Cloudflare Pages 或 GitHub Pages）：
+**重要安全规则**：无论使用自建托管、GitHub Pages 还是 Cloudflare Pages，**严禁直接把整个仓库根目录作为 Web 发布根**，只应发布经过白名单清单构建出的纯前端暂存目录（仅含 `tools/release/assets-manifest.json` 声明的 16 个公共文件 + `sw.js`，可选空 `.nojekyll`；不含 `data/`、`cloud/`、`tools/`、`.env` 或内部文档）。
 
-- **GitHub Pages**：将本仓库推到你的 GitHub（仓库已通过 `.gitignore` 严格隔离个人数据与密钥）→ `Settings → Pages` → 选择分支根目录保存 → 约 1 分钟拿到 `https://<你的用户名>.github.io/<仓库名>/`。
-- **Cloudflare Pages**：登录 Cloudflare → `Workers & Pages → Create → Pages` → 关联 GitHub 仓库（框架选 `None`，构建命令留空，输出目录留空）→ 自动拿到 `https://<项目名>.pages.dev/`。
-
-手机浏览器打开该 HTTPS 网址：
+发布后在手机浏览器打开受控 HTTPS 网址：
 - **iOS Safari**：点底部分享按钮 → **「添加到主屏幕」**；
-- **Android Chrome / Edge**：点右上角菜单 → **「安装应用 / 添加到主屏幕」**。
+- **Android Chrome / Edge**：点右上角菜单 → **「安装应用 / 添加到主屏幕」**（或使用正式签名的 Android APK，APK 无需云中转即可原生推送官方飞书机器人）。
 
 ---
 
-## 二、2 分钟部署云中转 Worker（不用装命令行，网页直接粘）
+## 二、可选部署 Cloudflare Worker 群消息中转
 
-1. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com/) → 左侧 **`Workers & Pages`** → **`Create`** → **`Create Worker`** → 起名如 `winter2027-relay` → 点 **`Deploy`**。
-2. 点 **`Edit code`**，将本目录 [`worker.js`](./worker.js) 全文粘贴覆盖，点右上角 **`Deploy`**。
-3. 回到该 Worker 的 **`Settings → Variables and Secrets`**，添加以下环境变量（类型全部选 **Secret 加密**）：
-   - `FEISHU_TEAM_WEBHOOK_URL`：你的飞书队友群自定义机器人 Webhook 地址
-   - `FEISHU_TEAM_WEBHOOK_SECRET`：若机器人开启了签名校验则填 Secret（未开启可不填）
-   - `RELAY_ACCESS_TOKEN`：你自己设定的个人口令（建议 12 位以上字母数字，防他人盗推）
-   - `ALLOWED_ORIGIN`（可选，选 Text）：填你的 Pages 域名如 `https://yourname.github.io`，进一步锁定来源
-4. 复制 Worker 的网址（如 `https://winter2027-relay.<你的子域>.workers.dev`）。
+> 第三方云平台额度及计费政策以其官方最新公告为准，部署前请自行核对。
 
----
-
-## 三、在手机工作台填入（10 秒生效）
-
-1. 打开手机桌面上的 **「2027寒假执行台」** 图标 → 点底部 **`飞书`** → 点顶部 **`⚙ 连接配置`** → 切到 **`☁ 手机云中转`**。
-2. 填入你的 **Worker 网址**、**个人口令** 与 **成员昵称**，点 **「保存并测试连通」**（凭据仅存本机浏览器独立存储键，**绝不写入导出备份 JSON**）。
-3. 之后无论在「**今日收尾**」还是「**飞书联动**」，手机在 4G/5G 下都能一键做 **Dry-Run 预检** 和 **推送今日脱敏进度到飞书队友群**！
+1. 登录 Cloudflare Dashboard → **`Workers & Pages`** → 新建 Worker（如 `workbench-team-relay`）。
+2. 将本目录 [`worker.js`](./worker.js) 全文粘贴并部署。
+3. 在该 Worker 的 **`Settings → Variables and Secrets`** 添加加密 Secret：
+   - `FEISHU_TEAM_WEBHOOK_URL`：官方飞书/Lark 自定义机器人 Webhook 地址（`https://open.feishu.cn/open-apis/bot/v2/hook/...` 或 `open.larksuite.com`）
+   - `FEISHU_TEAM_WEBHOOK_SECRET`：如机器人开启签名校验则填写，否则留空
+   - `RELAY_ACCESS_TOKEN`：自定义访问口令（建议 12 位以上随机字符）
+   - `ALLOWED_ORIGIN`（可选 Text）：锁定为你的受控 HTTPS 站点 origin（如 `https://study.example.invalid`）
+4. 打开工作台 **「分享进度」** → **「设备共用群设置」** → 切到 **「手机中转」**，填入规范 HTTPS Worker 地址与访问口令（仅驻留当前页面内存，修改地址须重新输入口令），点 **「测试连接」** 后即可先预检再发送 6 项脱敏进度。

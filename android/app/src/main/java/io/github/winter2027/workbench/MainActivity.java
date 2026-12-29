@@ -109,7 +109,11 @@ public class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
-                if (uri != null && "appassets.androidplatform.net".equals(uri.getHost())) {
+                if (uri != null
+                    && "https".equals(uri.getScheme())
+                    && "appassets.androidplatform.net".equals(uri.getHost())
+                    && uri.getPath() != null
+                    && uri.getPath().startsWith("/assets/www/")) {
                     return false;
                 }
                 if (uri != null && ("https".equals(uri.getScheme()) || "http".equals(uri.getScheme()))) {
@@ -131,15 +135,22 @@ public class MainActivity extends Activity {
             ) {
                 if (filePathCallback != null) {
                     filePathCallback.onReceiveValue(null);
+                    filePathCallback = null;
                 }
                 filePathCallback = callback;
                 try {
-                    Intent intent = params.createIntent();
+                    Intent intent = buildSafeChooserIntent(params);
                     startActivityForResult(intent, REQ_FILE_CHOOSER);
                     return true;
                 } catch (Exception e) {
-                    filePathCallback = null;
-                    return false;
+                    try {
+                        Intent fallback = params.createIntent();
+                        startActivityForResult(fallback, REQ_FILE_CHOOSER);
+                        return true;
+                    } catch (Exception ignored) {
+                        filePathCallback = null;
+                        return false;
+                    }
                 }
             }
         });
@@ -148,14 +159,59 @@ public class MainActivity extends Activity {
         webView.loadUrl("https://appassets.androidplatform.net/assets/www/index.html");
     }
 
+    private Intent buildSafeChooserIntent(WebChromeClient.FileChooserParams params) {
+        String[] accepts = params != null ? params.getAcceptTypes() : null;
+        if (accepts != null && accepts.length > 0) {
+            java.util.ArrayList<String> imageMimes = new java.util.ArrayList<>();
+            boolean allImages = true;
+            for (String raw : accepts) {
+                if (raw == null) continue;
+                for (String part : raw.split(",")) {
+                    String m = part.trim().toLowerCase(Locale.US);
+                    if (m.isEmpty()) continue;
+                    if (m.startsWith("image/")) {
+                        imageMimes.add(m);
+                    } else {
+                        allImages = false;
+                    }
+                }
+            }
+            if (allImages && !imageMimes.isEmpty()) {
+                Intent imgIntent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                imgIntent.addCategory(Intent.CATEGORY_OPENABLE);
+                imgIntent.setType("image/*");
+                imgIntent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false);
+                if (!imageMimes.contains("image/*")) {
+                    imgIntent.putExtra(Intent.EXTRA_MIME_TYPES, imageMimes.toArray(new String[0]));
+                }
+                return imgIntent;
+            }
+        }
+        return params.createIntent();
+    }
+
+    private Uri[] filterReadableChooserUris(int resultCode, Intent data) {
+        if (resultCode != RESULT_OK || data == null) return null;
+        Uri[] raw = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+        if (raw == null || raw.length == 0) return null;
+        java.util.ArrayList<Uri> readable = new java.util.ArrayList<>();
+        for (Uri u : raw) {
+            if (u == null) continue;
+            try (InputStream testIn = getContentResolver().openInputStream(u)) {
+                if (testIn != null) readable.add(u);
+            } catch (Exception ignored) {}
+        }
+        return readable.isEmpty() ? null : readable.toArray(new Uri[0]);
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_FILE_CHOOSER) {
-            if (filePathCallback != null) {
-                Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
-                filePathCallback.onReceiveValue(results);
-                filePathCallback = null;
+            ValueCallback<Uri[]> cb = filePathCallback;
+            filePathCallback = null;
+            if (cb != null) {
+                cb.onReceiveValue(filterReadableChooserUris(resultCode, data));
             }
         } else if (requestCode == REQ_EXPORT_FILE) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null && pendingExportContent != null) {
@@ -164,7 +220,9 @@ public class MainActivity extends Activity {
                     if (os != null) {
                         os.write(pendingExportContent.getBytes(StandardCharsets.UTF_8));
                         boolean isTpl = pendingExportFilename != null && pendingExportFilename.endsWith(".plan.json");
-                        Toast.makeText(this, isTpl ? "计划模板已保存" : "备份 JSON 已保存", Toast.LENGTH_SHORT).show();
+                        boolean isPubCfg = pendingExportFilename != null && pendingExportFilename.endsWith("public.json");
+                        String toastMsg = isPubCfg ? "公开连接文件已保存" : (isTpl ? "计划模板已保存" : "备份 JSON 已保存");
+                        Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show();
                     }
                 } catch (Exception e) {
                     Toast.makeText(this, "保存失败：" + e.getMessage(), Toast.LENGTH_SHORT).show();
@@ -428,6 +486,7 @@ public class MainActivity extends Activity {
 
                     HttpURLConnection conn = (HttpURLConnection) new URL(webhookUrl).openConnection();
                     conn.setRequestMethod("POST");
+                    conn.setInstanceFollowRedirects(false);
                     conn.setConnectTimeout(10000);
                     conn.setReadTimeout(12000);
                     conn.setDoOutput(true);
@@ -464,7 +523,7 @@ public class MainActivity extends Activity {
                 } catch (Exception e) {
                     try {
                         res.put("ok", false);
-                        res.put("error", "发送异常：" + e.getMessage());
+                        res.put("error", "发送异常（" + e.getClass().getSimpleName() + "），请检查网络或配置");
                     } catch (Exception ignored) {}
                 }
                 deliverAsyncResult(callbackId, res);

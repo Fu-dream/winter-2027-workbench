@@ -7,8 +7,69 @@
 
   var P = global.WorkbenchPlans;
   var S = global.WorkbenchStore;
+  var A = global.WorkbenchAccount || null;
+  var CS = global.WorkbenchCloudSync || null;
+  var G = global.WorkbenchGrowth || null;
   var DATA = P.getBuiltinRouteB();
   var store = null;
+
+  // Root-closure-only gamification runtime (NEVER attached to window or __WORKBENCH__!)
+  var growthRuntime = {
+    prefsAdapter: G ? G.createPrefsAdapter() : null,
+    prefs: G ? G.createPrefsAdapter().read() : { v: 1, pure: false, sound: false, degraded: true },
+    ledgerClient: null, // lazy created only when user opens rewards
+    soundEngine: G ? G.createSoundEngine() : null,
+    soundUnlocked: false,
+    binding: null,
+    modalDisposeHook: null,
+    uiEnabled: true, // P1 UI active
+    rewardsUiEnabled: true, // P2 local rewards & audio active
+    ledgerChannel: (typeof BroadcastChannel === "function") ? new BroadcastChannel("winter2027_growth_ledger_v1") : null,
+    lastAnnouncedText: "",
+    activeFloatTimer: null,
+    resizeObserver: null,
+    rafResizeId: 0
+  };
+
+  // Root-closure-only account & cloud sync runtime (NEVER attached to window!)
+  var cloudRuntime = {
+    workspace: "guest", // "guest" | "account"
+    owner: null,
+    sessionEpoch: 0,
+    workspaceGeneration: 0,
+    activePlanId: "",
+    accountPhase: "guest",
+    db: null,
+    vault: null,
+    ledger: null,
+    account: null,
+    sync: null,
+    libraryId: "",
+    libraryWarning: "",
+    legacyLink: null,
+    pendingResumeBanner: false,
+    modalDisposeHook: null,
+    ready: false,
+    unavailableReason: (!A || !CS) ? "请更新工作台后再同步" : ""
+  };
+
+  function isAccountWorkspace() {
+    return cloudRuntime.workspace === "account" && !!cloudRuntime.owner;
+  }
+
+  function getCurrentScope() {
+    return isAccountWorkspace()
+      ? { workspace: "account", owner: cloudRuntime.owner, libraryId: cloudRuntime.libraryId }
+      : { workspace: "guest", owner: null };
+  }
+
+  function isSameScopedPlan(id) {
+    if (!appState.ctx) return false;
+    var sc = getCurrentScope();
+    return appState.ctx.id === id &&
+      appState.ctx.workspace === sc.workspace &&
+      (appState.ctx.owner || null) === (sc.owner || null);
+  }
 
   var appState = {
     probe: null,
@@ -531,8 +592,20 @@
     return (p && map[p.id]) || p;
   }
 
+  function computeRouteBTimerHours(elapsedSec) {
+    if (elapsedSec < 60) return 0;
+    return S.round2(Math.max(0.02, Math.round((elapsedSec / 3600) * 100) / 100));
+  }
+
   function timerCommitLabel(elapsedSec) {
-    return "记入 " + Math.floor(elapsedSec / 60) + " 分钟";
+    if (elapsedSec < 60) return "满 1 分钟可记";
+    return "记入 " + computeRouteBTimerHours(elapsedSec).toFixed(2) + " 小时";
+  }
+
+  function genericTimerCommitLabel(elapsedSec) {
+    var mins = S.roundElapsedSecondsToMinutes(elapsedSec);
+    if (mins < 1) return "满 1 分钟可记";
+    return "保存 " + mins + " 分钟";
   }
 
   function timerToggleLabel(timer) {
@@ -622,15 +695,35 @@
     return genericMap[viewId] || genericMap.today;
   }
 
-  function updateDocumentTitle(viewId) {
-    if (appState.overlayMode === "onboarding") { document.title = "学习工作台｜开始新计划"; return; }
-    if (appState.overlayMode === "preview") { document.title = "学习工作台｜预览计划安排"; return; }
-    if (appState.overlayMode === "picker") { document.title = "学习工作台｜我的计划"; return; }
-    if (appState.overlayMode === "preview_builtin") { document.title = "学习工作台｜寒假示范预览"; return; }
-    if (!hasActivePlan()) { document.title = "学习工作台"; return; }
+  function getBaseDocumentTitle(viewId) {
+    if (appState.overlayMode === "onboarding") return "学习工作台｜开始新计划";
+    if (appState.overlayMode === "preview") return "学习工作台｜预览计划安排";
+    if (appState.overlayMode === "picker") return "学习工作台｜我的计划";
+    if (appState.overlayMode === "preview_builtin") return "学习工作台｜寒假示范预览";
+    if (!hasActivePlan()) return "学习工作台";
     var meta = getViewDisplayMeta(viewId);
     var prefix = isRouteBMode() ? (isLegacyMode() ? "2027 寒假学习计划" : appState.ctx.plan.title) : appState.ctx.plan.title;
-    document.title = prefix + "｜" + meta.title;
+    return prefix + "｜" + meta.title;
+  }
+
+  function syncTimerDocumentTitle() {
+    var base = getBaseDocumentTitle(store && store.state ? store.state.activeView : "today");
+    if (!appState.overlayMode && hasActivePlan() && store && store.state && store.state.timer && store.state.timer.running && !document.hidden) {
+      var cur = getTimerCurrentSeconds(store.state.timer);
+      // F11: Foreground timer title prefix ONLY (never leak private task name into tab title!)
+      document.title = "⏱ " + formatHms(cur) + " · " + base;
+      return;
+    }
+    document.title = base;
+  }
+
+  function updateDocumentTitle(viewId) {
+    var base = getBaseDocumentTitle(viewId);
+    if (!appState.overlayMode && hasActivePlan() && store && store.state && store.state.timer && store.state.timer.running && !document.hidden) {
+      document.title = "⏱ " + formatHms(getTimerCurrentSeconds(store.state.timer)) + " · " + base;
+      return;
+    }
+    document.title = base;
   }
 
   var APPEARANCE_KEY = "winter2027_appearance_v1";
@@ -677,20 +770,67 @@
     return (SCROLL_THEMES[themeId] || SCROLL_THEMES.qinglv).url;
   }
 
+  // F14: Strict wallpaper data URL validator (base64 static WebP/JPEG only, magic header & pixel bounds checked)
+  var WALLPAPER_LEGACY_MAX_BYTES = 2 * 1024 * 1024;
+  var WALLPAPER_NEW_MAX_BYTES = 512 * 1024;
+  var WALLPAPER_DATA_URL_RE = /^data:image\/(webp|jpeg);base64,([A-Za-z0-9+/]+=*)$/;
+  var wallpaperUploadSeq = 0;
+
+  function validateCustomWallpaperDataUrl(dataUrl, maxBinaryBytes) {
+    if (typeof dataUrl !== "string" || !dataUrl) return { ok: false, empty: true };
+    var capBytes = maxBinaryBytes || WALLPAPER_LEGACY_MAX_BYTES;
+    var maxChars = Math.ceil(capBytes * 1.38) + 64;
+    if (dataUrl.length > maxChars) return { ok: false, error: "壁纸体积超出限制" };
+    var m = dataUrl.match(WALLPAPER_DATA_URL_RE);
+    if (!m) return { ok: false, error: "仅支持静态 WebP 或 JPEG 格式壁纸" };
+    var fmt = m[1];
+    var b64 = m[2];
+    var bytes;
+    try {
+      var bin = global.atob(b64);
+      bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    } catch (e) {
+      return { ok: false, error: "壁纸数据损坏" };
+    }
+    if (bytes.length === 0 || bytes.length > capBytes) {
+      return { ok: false, error: "壁纸超出容量上限" };
+    }
+    if (S && typeof S.inspectImageBinaryHeader === "function") {
+      var hdr = S.inspectImageBinaryHeader(bytes, "image/" + fmt);
+      if (!hdr || !hdr.ok) {
+        return { ok: false, error: (hdr && hdr.error) || "壁纸文件头校验未通过" };
+      }
+      if (hdr.detectedMime !== ("image/" + fmt)) {
+        return { ok: false, error: "壁纸真实格式与声明不符" };
+      }
+    }
+    return { ok: true, byteLength: bytes.length, mime: "image/" + fmt };
+  }
+
   function loadAppearance() {
-    var def = { theme: "qinglv", blur: 16, scrim: 0.36, customBg: "", customTone: "dark" };
+    var def = { theme: "qinglv", blur: 16, scrim: 0.36, customBg: "", customTone: "dark", customBgInvalid: false };
     try {
       var raw = global.localStorage.getItem(APPEARANCE_KEY);
       if (!raw) return def;
       var p = JSON.parse(raw);
       var theme = SCROLL_THEMES[p.theme] ? p.theme : "qinglv";
       var tObj = SCROLL_THEMES[theme];
+      var rawBg = typeof p.customBg === "string" ? p.customBg : "";
+      var validBg = "";
+      var bgInvalid = false;
+      if (rawBg) {
+        var vChk = validateCustomWallpaperDataUrl(rawBg, WALLPAPER_LEGACY_MAX_BYTES);
+        if (vChk.ok) validBg = rawBg;
+        else bgInvalid = true;
+      }
       return {
         theme: theme,
         blur: typeof p.blur === "number" && isFinite(p.blur) ? Math.max(4, Math.min(24, Math.round(p.blur))) : tObj.defaultBlur,
         scrim: typeof p.scrim === "number" && isFinite(p.scrim) ? Math.max(0.10, Math.min(0.75, Math.round(p.scrim * 100) / 100)) : tObj.defaultScrim,
-        customBg: typeof p.customBg === "string" && p.customBg.indexOf("data:image/") === 0 ? p.customBg : "",
-        customTone: p.customTone === "light" ? "light" : "dark"
+        customBg: validBg,
+        customTone: p.customTone === "light" ? "light" : "dark",
+        customBgInvalid: bgInvalid
       };
     } catch (e) {
       return def;
@@ -699,7 +839,14 @@
 
   function saveAppearance(cfg) {
     try {
-      global.localStorage.setItem(APPEARANCE_KEY, JSON.stringify(cfg));
+      var clean = {
+        theme: SCROLL_THEMES[cfg.theme] ? cfg.theme : "qinglv",
+        blur: typeof cfg.blur === "number" && isFinite(cfg.blur) ? Math.max(4, Math.min(24, Math.round(cfg.blur))) : 16,
+        scrim: typeof cfg.scrim === "number" && isFinite(cfg.scrim) ? Math.max(0.10, Math.min(0.75, Math.round(cfg.scrim * 100) / 100)) : 0.36,
+        customBg: typeof cfg.customBg === "string" ? cfg.customBg : "",
+        customTone: cfg.customTone === "light" ? "light" : "dark"
+      };
+      global.localStorage.setItem(APPEARANCE_KEY, JSON.stringify(clean));
       return true;
     } catch (e) {
       showToast("未保存背景，请换小一点的图片", { tone: "danger", persist: true });
@@ -783,7 +930,15 @@
             '<div class="slider-head"><label class="field-label" for="slider-bg-scrim">背景淡化程度（数值越大背景越淡）</label><span id="val-bg-scrim" class="mono">' + Math.round(c.scrim * 100) + '%</span></div>' +
             '<input id="slider-bg-scrim" class="range-input" type="range" min="10" max="75" step="1" value="' + Math.round(c.scrim * 100) + '">' +
           '</div>' +
-        '</div>'
+        '</div>' +
+        (G ? (
+          '<div class="appearance-section">' +
+            '<div class="field-label" style="margin-bottom:6px;">学习进阶显示（独立于背景与画卷设置）</div>' +
+            '<div class="field-row">' +
+              '<button id="btn-appearance-growth-pure" class="btn btn-secondary btn-sm" type="button">' + (growthRuntime.prefs.pure ? '恢复显示学习进阶' : '切换纯粹模式（隐藏进阶）') + '</button>' +
+            '</div>' +
+          '</div>'
+        ) : '')
       );
     }
 
@@ -848,6 +1003,17 @@
         if ($("val-bg-scrim")) $("val-bg-scrim").textContent = Math.round(cur.scrim * 100) + "%";
         applyAppearance(cur, true);
       });
+      var gpBtn = $("btn-appearance-growth-pure");
+      if (gpBtn) gpBtn.addEventListener("click", function () {
+        var nextPure = !growthRuntime.prefs.pure;
+        toggleGrowthPureMode(nextPure);
+        gpBtn.textContent = growthRuntime.prefs.pure ? "恢复显示学习进阶" : "切换纯粹模式（隐藏进阶）";
+        var stEl = $("modal-inline-status");
+        if (stEl) {
+          stEl.className = "action-result tone-ok";
+          stEl.textContent = growthRuntime.prefs.pure ? "已进入纯粹模式，学习进阶已隐藏" : "已恢复显示学习进阶";
+        }
+      });
     }
 
     openModal("背景与磨砂", buildBody(cur, "", ""), [
@@ -869,7 +1035,74 @@
     wireModalControls();
   }
 
+  // F13: Cloud relay credentials live in page memory ONLY (never auto-sent from legacy plaintext localStorage)
   var CLOUD_RELAY_KEY = "winter2027_cloud_relay_v1";
+  var relayRuntime = { url: "", token: "" };
+  var deviceShareSettingsGeneration = 0;
+  var feishuSettingsReqSeq = 0;
+  var feishuStatusReqSeq = 0;
+  var teamPushReqSeq = 0;
+  var genericShareReqSeq = 0;
+  var relayTestReqSeq = 0;
+  var feishuConfigReqSeq = 0;
+  var deviceShareChannel = null;
+  try {
+    if (typeof global.BroadcastChannel === "function") {
+      deviceShareChannel = new global.BroadcastChannel("winter2027_device_share_v1");
+      deviceShareChannel.addEventListener("message", function (ev) {
+        if (ev && ev.data && ev.data.type === "share_settings_changed") {
+          deviceShareSettingsGeneration++;
+          ui.gShareDrySnapshot = null;
+        }
+      });
+    }
+  } catch (e) { deviceShareChannel = null; }
+
+  function bumpDeviceShareSettingsGeneration() {
+    deviceShareSettingsGeneration++;
+    ui.gShareDrySnapshot = null;
+    if (deviceShareChannel) {
+      try { deviceShareChannel.postMessage({ type: "share_settings_changed", ts: Date.now() }); } catch (e) {}
+    }
+  }
+
+  function clearCloudRelayMemory() {
+    if (relayRuntime.url || relayRuntime.token) {
+      relayRuntime.url = "";
+      relayRuntime.token = "";
+      bumpDeviceShareSettingsGeneration();
+    }
+  }
+
+  try {
+    global.addEventListener("pagehide", clearCloudRelayMemory);
+    global.addEventListener("beforeunload", clearCloudRelayMemory);
+  } catch (e) {}
+
+  function captureShareContext(reqSeq) {
+    var c = appState.ctx;
+    return {
+      ctx: c,
+      storeRef: store,
+      id: c ? c.id : "",
+      epoch: c ? c.epoch : appState.epoch,
+      wsGen: cloudRuntime.workspaceGeneration,
+      owner: cloudRuntime.owner || "",
+      isLegacy: isLegacyMode(),
+      devGen: deviceShareSettingsGeneration,
+      reqId: reqSeq
+    };
+  }
+
+  function isSameShareContext(cap, latestReqSeq) {
+    if (!cap) return false;
+    if (typeof latestReqSeq === "number" && cap.reqId !== latestReqSeq) return false;
+    if (cloudRuntime.workspaceGeneration !== cap.wsGen) return false;
+    if ((cloudRuntime.owner || "") !== cap.owner) return false;
+    if (!appState.ctx || appState.ctx !== cap.ctx || store !== cap.storeRef) return false;
+    return appState.ctx.id === cap.id && appState.ctx.epoch === cap.epoch;
+  }
+
   var nativeCallbacks = {};
   var nativeSeq = 0;
 
@@ -910,48 +1143,97 @@
     });
   }
 
-  function loadCloudRelay() {
-    try {
-      var raw = global.localStorage.getItem(CLOUD_RELAY_KEY);
-      if (!raw) return { url: "", token: "" };
-      var p = JSON.parse(raw);
-      return {
-        url: typeof p.url === "string" ? p.url.trim() : "",
-        token: typeof p.token === "string" ? p.token.trim() : ""
-      };
-    } catch (e) {
-      return { url: "", token: "" };
+  function parseCloudRelayUrl(rawUrl) {
+    var raw = String(rawUrl || "").trim();
+    if (!raw) return { ok: false, error: "请填写中转服务地址" };
+    if (raw.indexOf("?") !== -1 || raw.indexOf("#") !== -1 || raw.indexOf("\\") !== -1 || /[\x00-\x1f\x7f\s]/.test(raw)) {
+      return { ok: false, error: "中转地址不允许包含查询参数、片段、空白或反斜线" };
     }
+    var u;
+    try { u = new URL(raw); } catch (e) { return { ok: false, error: "中转服务地址格式无效" }; }
+    if (u.username || u.password) {
+      return { ok: false, error: "中转地址不允许携带用户名或密码" };
+    }
+    var pageProto = (global.location && global.location.protocol) || "";
+    var pageHost = (global.location && global.location.hostname) || "";
+    var isLocalDevPage = pageProto === "http:" && (pageHost === "127.0.0.1" || pageHost === "localhost");
+    var isLoopbackTarget = u.hostname === "127.0.0.1" || u.hostname === "localhost";
+    if (u.protocol === "https:") {
+      if (!u.hostname || u.hostname.indexOf("..") !== -1) return { ok: false, error: "中转服务主机名无效" };
+    } else if (u.protocol === "http:" && isLocalDevPage && isLoopbackTarget) {
+      // Local dev loopback only when page itself runs on loopback HTTP
+    } else {
+      return { ok: false, error: "生产环境仅支持 HTTPS 中转地址" };
+    }
+    var basePath = String(u.pathname || "").replace(/\/+$/, "");
+    if (basePath.indexOf("..") !== -1) return { ok: false, error: "中转路径不允许包含 .." };
+    var normalized = u.origin + basePath;
+    return { ok: true, normalized: normalized, origin: u.origin, basePath: basePath };
   }
 
   function normalizeCloudUrl(url) {
-    return String(url || "").trim().replace(/\/+$/, "");
+    var parsed = parseCloudRelayUrl(url);
+    return parsed.ok ? parsed.normalized : "";
   }
 
   function isValidCloudUrl(url) {
-    var u = normalizeCloudUrl(url);
-    return /^https:\/\/[A-Za-z0-9.-]+(:\d+)?(\/[^\s]*)?$/.test(u) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/[^\s]*)?$/.test(u);
+    return parseCloudRelayUrl(url).ok;
   }
 
-  function saveCloudRelay(url, token) {
+  function inspectLegacyCloudRelay() {
     try {
-      global.localStorage.setItem(CLOUD_RELAY_KEY, JSON.stringify({
-        url: normalizeCloudUrl(url),
-        token: String(token || "").trim()
-      }));
-      return true;
+      var raw = global.localStorage.getItem(CLOUD_RELAY_KEY);
+      if (!raw) return { exists: false, url: "" };
+      var parsedUrl = "";
+      try {
+        var obj = JSON.parse(raw);
+        if (obj && typeof obj.url === "string") parsedUrl = obj.url.trim();
+      } catch (e2) {}
+      return { exists: true, url: parsedUrl };
     } catch (e) {
-      return false;
+      return { exists: false, url: "", readError: true };
     }
   }
 
+  function loadCloudRelay() {
+    var legacy = inspectLegacyCloudRelay();
+    return {
+      url: relayRuntime.url,
+      token: relayRuntime.token,
+      hasLegacyPlaintext: legacy.exists,
+      legacyUrl: legacy.url
+    };
+  }
+
+  function saveCloudRelay(url, token) {
+    var parsed = parseCloudRelayUrl(url);
+    var tok = String(token || "").trim();
+    if (!parsed.ok || !tok) return { ok: false, error: parsed.ok ? "请填写访问口令" : parsed.error };
+    relayRuntime.url = parsed.normalized;
+    relayRuntime.token = tok;
+    bumpDeviceShareSettingsGeneration();
+    return { ok: true, normalized: parsed.normalized };
+  }
+
   function clearCloudRelay() {
-    try { global.localStorage.removeItem(CLOUD_RELAY_KEY); } catch (e) {}
+    clearCloudRelayMemory();
+    return { ok: true };
+  }
+
+  function clearLegacyCloudRelayStorage() {
+    try {
+      global.localStorage.removeItem(CLOUD_RELAY_KEY);
+      if (global.localStorage.getItem(CLOUD_RELAY_KEY) !== null) {
+        return { ok: false, error: "浏览器未能清除旧版中转记录，请手动清理站点存储" };
+      }
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: "清除旧版中转记录失败：" + ((e && e.message) || "存储受限") };
+    }
   }
 
   function hasCloudRelay() {
-    var r = loadCloudRelay();
-    return isValidCloudUrl(r.url) && r.token.length > 0;
+    return isValidCloudUrl(relayRuntime.url) && relayRuntime.token.length > 0;
   }
 
   function addIsoDays(iso, delta) {
@@ -1184,6 +1466,7 @@
         }).join("") + (todayLogs.length > 4 ? ('<div class="muted" style="font-size:12px;">还有 ' + (todayLogs.length - 4) + ' 条</div>') : '') + '</div>'
       : '<div class="muted" style="font-size:12.5px;">' + esc(dateCtx) + '还没记录时间，也可以先写小结。</div>';
 
+    var fdMemberSuggest = resolveMemberSuggestion("", team.memberName);
     var bodyHtml =
       '<div class="fd-kpi-row">' +
         '<div class="fd-kpi"><span>计入目标</span><strong class="mono">' + m.todayBreakdown.committed + ' 小时</strong></div>' +
@@ -1194,6 +1477,7 @@
       '<div class="field-group" style="margin-top:10px;">' +
         '<label class="field-label" for="fd-member">群里显示的名字（发群时必填）</label>' +
         '<input id="fd-member" class="input input-sm" type="text" maxlength="32" placeholder="例如：阿明 / 小王" value="' + esc(team.memberName) + '">' +
+        (fdMemberSuggest ? '<div class="profile-suggest-row"><button id="btn-fd-suggest-member" type="button" class="profile-suggest-btn">使用用户名：' + esc(fdMemberSuggest) + '</button></div>' : '') +
       '</div>' +
       '<div class="field-group" style="margin-top:8px;">' +
         '<label class="field-label" for="fd-win">' + esc(dateCtx) + '完成了什么？</label>' +
@@ -1206,7 +1490,8 @@
       '<div class="muted" style="font-size:12.5px;margin-top:8px;">若发群，上面这两格会随摘要发出，请先检查。</div>' +
       '<div class="muted" style="font-size:12.5px;margin-top:4px;">发送去向：<strong>' + channelNote + '</strong> · 记录日期：<strong>' + esc(dateShort) + '</strong></div>';
 
-    function persistFinishInputs() {
+    var fdMemberFromSuggestion = false;
+    function persistFinishInputs(commitSuggestedMember) {
       var member = ($("fd-member") && $("fd-member").value || "").trim();
       var win = ($("fd-win") && $("fd-win").value || "").trim();
       var blocker = ($("fd-blocker") && $("fd-blocker").value || "").trim();
@@ -1214,7 +1499,10 @@
         if (!st.dailyNotes[m.effDate]) st.dailyNotes[m.effDate] = { win: "", blocker: "" };
         st.dailyNotes[m.effDate].win = win;
         st.dailyNotes[m.effDate].blocker = blocker;
-        if (member) st.teamProfile.memberName = member;
+        // Spec: clicking suggestion only fills draft; saving daily note alone must NOT persist suggested username into teamProfile!
+        if (member && (!fdMemberFromSuggestion || commitSuggestedMember)) {
+          st.teamProfile.memberName = member;
+        }
       });
       ui.teamUserEdited = { mainTrack: false, summary: false, blocker: false };
       return { memberName: member, mainTrack: team.mainTrack, summary: win, blocker: blocker };
@@ -1279,6 +1567,19 @@
     }
 
     openModal(dateShort + " 学习小结", bodyHtml, buttons);
+    var fdSuggestBtn = $("btn-fd-suggest-member");
+    var fdMemberInp = $("fd-member");
+    if (fdMemberInp) {
+      fdMemberInp.addEventListener("input", function () { fdMemberFromSuggestion = false; });
+    }
+    if (fdSuggestBtn && fdMemberInp) {
+      fdSuggestBtn.addEventListener("click", function () {
+        fdMemberInp.value = fdMemberSuggest;
+        fdMemberFromSuggestion = true;
+        fdSuggestBtn.parentNode && (fdSuggestBtn.parentNode.hidden = true);
+        fdMemberInp.focus();
+      });
+    }
   }
 
   function esc(str) {
@@ -1499,7 +1800,55 @@
     return key ? "[" + key + '="' + CSS.escape(el.getAttribute(key)) + '"]' : "";
   }
 
+  var modalGeneration = 0;
+  var modalViewportCleanup = null;
+
+  function detachGlobalModalViewportFit() {
+    if (typeof modalViewportCleanup === "function") {
+      var fn = modalViewportCleanup;
+      modalViewportCleanup = null;
+      try { fn(); } catch (e) {}
+    }
+    var panel = $("modal-root") && $("modal-root").querySelector(".modal-panel");
+    if (panel) panel.style.maxHeight = "";
+  }
+
+  // F12: Global visualViewport fit for ALL modals (initial calc + resize + scroll + active input visibility)
+  function attachGlobalModalViewportFit() {
+    detachGlobalModalViewportFit();
+    var panel = $("modal-root") && $("modal-root").querySelector(".modal-panel");
+    if (!panel) return;
+    if (!global.visualViewport) return;
+    var applyFit = function () {
+      var pEl = $("modal-root") && $("modal-root").querySelector(".modal-panel");
+      if (!pEl || $("modal-root").hidden) return;
+      var vv = global.visualViewport;
+      var vh = vv && typeof vv.height === "number" ? vv.height : 0;
+      var topOff = vv && typeof vv.offsetTop === "number" ? Math.max(0, vv.offsetTop) : 0;
+      if (vh > 0 && vh < global.innerHeight + 4) {
+        pEl.style.maxHeight = Math.max(240, Math.floor(vh - Math.min(topOff, 24) - 24)) + "px";
+      } else {
+        pEl.style.maxHeight = "";
+      }
+      var act = document.activeElement;
+      if (act && pEl.contains(act) && act.matches("input, textarea, select")) {
+        try { act.scrollIntoView({ block: "nearest" }); } catch (e) {}
+      }
+    };
+    applyFit();
+    global.visualViewport.addEventListener("resize", applyFit);
+    global.visualViewport.addEventListener("scroll", applyFit);
+    modalViewportCleanup = function () {
+      if (global.visualViewport) {
+        global.visualViewport.removeEventListener("resize", applyFit);
+        global.visualViewport.removeEventListener("scroll", applyFit);
+      }
+    };
+  }
+
   function openModal(title, bodyHtml, footerButtons) {
+    modalGeneration++;
+    var myGen = modalGeneration;
     $("toast-container").replaceChildren();
     $("modal-error").hidden = true;
     modalTrigger = document.activeElement;
@@ -1516,7 +1865,8 @@
       if (cfg.disabled) btn.disabled = true;
       btn.addEventListener("click", function () {
         if (cfg.onClick) cfg.onClick(btn);
-        if (!cfg.keepOpen) closeModal();
+        // F10 #2: Only close if this modal generation is still active (never clobber a follow-up modal opened by onClick!)
+        if (!cfg.keepOpen && modalGeneration === myGen) closeModal(myGen);
       });
       footer.appendChild(btn);
       if (cfg.defaultFocus && !btn.disabled) defaultFocusBtn = btn;
@@ -1524,11 +1874,33 @@
     $("modal-root").hidden = false;
     document.querySelector(".app-shell").inert = true;
     document.body.classList.add("modal-open");
+    attachGlobalModalViewportFit();
     var firstSafe = Array.from(footer.children).find(function (b) { return !b.disabled && !b.classList.contains("btn-danger"); });
     (defaultFocusBtn || firstSafe || $("modal-root").querySelector(".icon-btn")).focus();
+    return myGen;
   }
 
-  function closeModal() {
+  function closeModal(expectedGen) {
+    if (typeof expectedGen === "number" && expectedGen !== modalGeneration) return;
+    modalGeneration++;
+    detachGlobalModalViewportFit();
+    if (typeof cloudRuntime.modalDisposeHook === "function") {
+      var hook = cloudRuntime.modalDisposeHook;
+      cloudRuntime.modalDisposeHook = null;
+      try { hook(); } catch (e) {}
+    }
+    if (typeof growthRuntime.modalDisposeHook === "function") {
+      var gHook = growthRuntime.modalDisposeHook;
+      growthRuntime.modalDisposeHook = null;
+      try { gHook(); } catch (e) {}
+    }
+    if (typeof profileRuntime.modalDisposeHook === "function") {
+      var pHook = profileRuntime.modalDisposeHook;
+      profileRuntime.modalDisposeHook = null;
+      try { pHook(); } catch (e) {}
+    }
+    var panel = $("modal-root") && $("modal-root").querySelector(".modal-panel");
+    if (panel) panel.removeAttribute("data-dialog-kind");
     $("modal-root").hidden = true;
     document.body.classList.remove("modal-open");
     document.querySelector(".app-shell").inert = false;
@@ -1564,6 +1936,7 @@
 
     openModal("这项 STM32 练习能独立完成吗？", html, [
       { label: "先记为“有提示才完成”", cls: "btn-secondary", onClick: function () {
+        registerGrowthIntent("task", null, { eligible: true });
         store.mutate(function (st) {
           st.tasks[taskId].status = "prompted";
           st.tasks[taskId].updatedAt = new Date().toISOString();
@@ -1583,6 +1956,7 @@
           if (firstUnchecked) firstUnchecked.focus();
           return;
         }
+        registerGrowthIntent("task", null, { eligible: true });
         store.mutate(function (st) {
           st.tasks[taskId].status = "independent";
           st.tasks[taskId].ironLawChecked = true;
@@ -1654,22 +2028,25 @@
     }
     if (!stEl) return;
 
+    var isOfflineNow = !!(global.navigator && global.navigator.onLine === false);
+    var offlinePrefix = isOfflineNow ? "当前离线 · " : "";
+
     if (!store) {
       var hostKind = (appState.probe && appState.probe.host && appState.probe.host.kind) || "idb";
       var hostUnavail = !!(appState.probe && appState.probe.host && appState.probe.host.storageUnavailable);
       if (hostUnavail) {
         stEl.className = "storage-status mode-error";
-        stEl.innerHTML = '<span class="status-dot"></span><span class="status-text">没有保存（此环境无法存储）</span>';
-        if (mobPill) mobPill.textContent = "没有保存";
+        stEl.innerHTML = '<span class="status-dot"></span><span class="status-text">' + esc(offlinePrefix) + '没有保存（此环境无法存储）</span>';
+        if (mobPill) mobPill.textContent = isOfflineNow ? "离线·未保存" : "没有保存";
       } else if (hostDisk) {
         stEl.className = "storage-status mode-disk";
-        stEl.innerHTML = '<span class="status-dot"></span><span class="status-text">已存到电脑（本机服务就绪）</span>';
-        if (mobPill) mobPill.textContent = "已存到电脑";
+        stEl.innerHTML = '<span class="status-dot"></span><span class="status-text">' + esc(offlinePrefix) + '已存到电脑（本机服务就绪）</span>';
+        if (mobPill) mobPill.textContent = isOfflineNow ? "离线·已存电脑" : "已存到电脑";
       } else {
         var appLbl = hasAndroidNative() ? "仅此应用" : (hostKind === "localStorage" ? "仅此浏览器（换文件前请备份）" : "仅此浏览器");
         stEl.className = "storage-status mode-local";
-        stEl.innerHTML = '<span class="status-dot"></span><span class="status-text">' + esc(appLbl) + '</span>';
-        if (mobPill) mobPill.textContent = hasAndroidNative() ? "仅此应用" : "仅此浏览器";
+        stEl.innerHTML = '<span class="status-dot"></span><span class="status-text">' + esc(offlinePrefix + appLbl) + '</span>';
+        if (mobPill) mobPill.textContent = (isOfflineNow ? "离线·" : "") + (hasAndroidNative() ? "仅此应用" : "仅此浏览器");
       }
       return;
     }
@@ -1679,27 +2056,27 @@
         stEl.className = "storage-status mode-error";
         stEl.innerHTML =
           '<span class="status-dot"></span>' +
-          '<span class="status-text" style="flex:1;" title="' + esc(store.saveError) + '">' + esc(store.lastConflict ? "发现新版本冲突" : "未保存成功") +
+          '<span class="status-text" style="flex:1;" title="' + esc(store.saveError) + '">' + esc(offlinePrefix + (store.lastConflict ? "发现新版本冲突" : "未保存成功")) +
           ' · <button id="btn-retry-disk" type="button" class="btn btn-ghost btn-xs" style="padding:1px 6px;display:inline;color:var(--danger-text);">' + (store.lastConflict ? "处理冲突" : "重试保存") + '</button></span>';
-        if (mobPill) mobPill.textContent = "保存失败";
+        if (mobPill) mobPill.textContent = isOfflineNow ? "离线·保存失败" : "保存失败";
       } else if (store.syncMode === "disk") {
         stEl.className = "storage-status mode-disk";
         stEl.innerHTML =
           '<span class="status-dot"></span>' +
-          '<span class="status-text" title="独立保存在本机计划库，互不干扰">' + (store.dirty ? "正在保存到电脑…" : (store.sizeWarning ? "已存到电脑（接近上限请备份）" : "已存到电脑")) + '</span>';
-        if (mobPill) mobPill.textContent = store.dirty ? "保存中…" : "已存到电脑";
+          '<span class="status-text" title="独立保存在本机计划库，互不干扰">' + esc(offlinePrefix) + (store.dirty ? "正在保存到电脑…" : (store.sizeWarning ? "已存到电脑（接近上限请备份）" : "已存到电脑")) + '</span>';
+        if (mobPill) mobPill.textContent = (isOfflineNow ? "离线·" : "") + (store.dirty ? "保存中…" : "已存到电脑");
       } else if (store.syncMode === "memory") {
         stEl.className = "storage-status mode-error";
-        stEl.innerHTML = '<span class="status-dot"></span><span class="status-text">没有保存（此环境无法存储）</span>';
-        if (mobPill) mobPill.textContent = "没有保存";
+        stEl.innerHTML = '<span class="status-dot"></span><span class="status-text">' + esc(offlinePrefix) + '没有保存（此环境无法存储）</span>';
+        if (mobPill) mobPill.textContent = isOfflineNow ? "离线·未保存" : "没有保存";
       } else {
         var isApp2 = hasAndroidNative();
         var fileNote = (store.repo && store.repo.isFileFallback) ? "（换文件前请导出备份）" : "（换设备请备份）";
         stEl.className = "storage-status mode-local";
         stEl.innerHTML =
           '<span class="status-dot"></span>' +
-          '<span class="status-text" title="独立保存在当前设备">' + (isApp2 ? "仅此应用" : "仅此浏览器") + fileNote + '</span>';
-        if (mobPill) mobPill.textContent = isApp2 ? "仅此应用" : "仅此浏览器";
+          '<span class="status-text" title="独立保存在当前设备">' + esc(offlinePrefix) + (isApp2 ? "仅此应用" : "仅此浏览器") + fileNote + '</span>';
+        if (mobPill) mobPill.textContent = (isOfflineNow ? "离线·" : "") + (isApp2 ? "仅此应用" : "仅此浏览器");
       }
       return;
     }
@@ -1708,27 +2085,27 @@
       stEl.className = "storage-status mode-error";
       stEl.innerHTML =
         '<span class="status-dot"></span>' +
-        '<span class="status-text" style="flex:1;" title="请立即导出备份以免关闭页面后丢失">浏览器没能保存，请先导出备份</span>';
-      if (mobPill) mobPill.textContent = "保存失败";
+        '<span class="status-text" style="flex:1;" title="请立即导出备份以免关闭页面后丢失">' + esc(offlinePrefix) + '浏览器没能保存，请先导出备份</span>';
+      if (mobPill) mobPill.textContent = isOfflineNow ? "离线·保存失败" : "保存失败";
     } else if (store.syncMode === "error") {
       stEl.className = "storage-status mode-error";
       stEl.innerHTML =
         '<span class="status-dot"></span>' +
-        '<span class="status-text" style="flex:1;" title="' + esc(store.saveError || "请检查本地服务，先导出备份") + '">未保存到电脑 · <button id="btn-retry-disk" type="button" class="btn btn-ghost btn-xs" style="padding:1px 6px;display:inline;color:var(--danger-text);">重试保存</button></span>';
-      if (mobPill) mobPill.textContent = "保存失败";
+        '<span class="status-text" style="flex:1;" title="' + esc(store.saveError || "请检查本地服务，先导出备份") + '">' + esc(offlinePrefix) + '未保存到电脑 · <button id="btn-retry-disk" type="button" class="btn btn-ghost btn-xs" style="padding:1px 6px;display:inline;color:var(--danger-text);">重试保存</button></span>';
+      if (mobPill) mobPill.textContent = isOfflineNow ? "离线·保存失败" : "保存失败";
     } else if (store.syncMode === "disk") {
       stEl.className = "storage-status mode-disk";
       stEl.innerHTML =
         '<span class="status-dot"></span>' +
-        '<span class="status-text" title="本机文件：data/state.json（仅本机保存，与飞书同步无关）">' + (store.dirty ? "正在保存到电脑…" : "已保存到电脑") + '</span>';
-      if (mobPill) mobPill.textContent = store.dirty ? "保存中…" : "已保存";
+        '<span class="status-text" title="本机文件：data/state.json（仅本机保存，与飞书同步无关）">' + esc(offlinePrefix) + (store.dirty ? "正在保存到电脑…" : "已保存到电脑") + '</span>';
+      if (mobPill) mobPill.textContent = (isOfflineNow ? "离线·" : "") + (store.dirty ? "保存中…" : "已保存");
     } else {
       var isApp = hasAndroidNative();
       stEl.className = "storage-status mode-local";
       stEl.innerHTML =
         '<span class="status-dot"></span>' +
-        '<span class="status-text" title="换设备前请导出备份">' + (isApp ? "仅此应用（换设备请备份）" : "保存在此浏览器（换设备请备份）") + '</span>';
-      if (mobPill) mobPill.textContent = isApp ? "仅此应用" : "仅此浏览器";
+        '<span class="status-text" title="换设备前请导出备份">' + esc(offlinePrefix) + (isApp ? "仅此应用（换设备请备份）" : "保存在此浏览器（换设备请备份）") + '</span>';
+      if (mobPill) mobPill.textContent = (isOfflineNow ? "离线·" : "") + (isApp ? "仅此应用" : "仅此浏览器");
     }
   }
 
@@ -1875,12 +2252,14 @@
 
     if (appState.overlayMode || !ctx || !ctx.plan || !ctx.store) {
       syncNavigation(ctx, appState.overlayMode ? "选择或创建学习计划" : "正在读取计划…");
+      patchGrowthStrip();
       renderStorageStatus();
       return;
     }
 
     if (ctx.plan.mode === "generic") {
       renderGenericSidebar(ctx, m);
+      patchGrowthStrip();
       return;
     }
 
@@ -1919,6 +2298,7 @@
         focusPill.hidden = true;
       }
     }
+    patchGrowthStrip();
 
     var navItems = document.querySelectorAll(".nav-item");
     for (var i = 0; i < navItems.length; i++) {
@@ -2502,10 +2882,19 @@
       ? "请先补填模考 1 用时，通过后才开放这项任务。"
       : "先完成 1 月 31 日模考 1，通过后才开放这项任务。";
 
+    var growthHintAttr = "";
+    if (!cancelled && !lockedPending) {
+      if (t.requiresIronLaw && stObj.status === "independent" && !stObj.ironLawChecked) {
+        growthHintAttr = ' data-growth-task-hint="confirm"';
+      } else if (stObj.status === "prompted" || stObj.status === "tool_only") {
+        growthHintAttr = ' data-growth-task-hint="retry"';
+      }
+    }
+
     return (
-      '<div class="' + cls + '">' +
+      '<div class="' + cls + '" data-task-id="' + esc(t.id) + '">' +
         '<div class="check-body">' +
-          '<div class="check-title">' +
+          '<div class="check-title"' + growthHintAttr + '>' +
             '<span class="badge" style="margin-right:6px;border-color:' + tr.color + ';color:' + tr.color + ';">' + esc(tr.short) + '</span>' +
             (t.isGate ? '<span class="badge badge-warn" style="margin-right:6px;">必做</span>' : '') +
             esc(tTitle) +
@@ -3044,7 +3433,7 @@
               var topic = DATA.rubricTopics.filter(function (r) { return r.id === mk.topicId; })[0];
               var topicTxt = topic ? (topic.num + "." + topic.title) : (mk.rawTopic ? ("分类待确认：" + mk.rawTopic) : "未识别类别");
               return (
-                '<div class="check-item' + (mk.mastered ? ' is-done' : '') + '">' +
+                '<div class="check-item' + (mk.mastered ? ' is-done' : '') + '" data-mistake-id="' + esc(mk.id) + '">' +
                   '<input type="checkbox" aria-label="' + esc("我已掌握：" + mk.title) + '" title="勾选已掌握后仍会保留记录" data-mk-toggle="' + esc(mk.id) + '"' + (mk.mastered ? ' checked' : '') + '>' +
                   '<div class="check-body">' +
                     '<div class="check-title">' +
@@ -3618,11 +4007,13 @@
       ? "报告接收机器人"
       : (cfg.chatConfigured ? (cfg.chatName || "选定群聊") : "");
 
+    var teamSuggest = resolveMemberSuggestion("", team.memberName);
     var teamFields =
       '<div class="grid-2" style="gap:10px;margin-bottom:10px;">' +
         '<div class="field-group">' +
           '<label class="field-label" for="team-member-name">群里显示的名字（必填）</label>' +
           '<input id="team-member-name" class="input input-sm" type="text" maxlength="32" placeholder="例如：阿明 / 小王" value="' + esc(team.memberName) + '">' +
+          (teamSuggest ? '<div class="profile-suggest-row"><button type="button" class="profile-suggest-btn" data-profile-suggest="team">使用用户名：' + esc(teamSuggest) + '</button></div>' : '') +
         '</div>' +
         '<div class="field-group">' +
           '<label class="field-label" for="team-main-track">学习方向</label>' +
@@ -3976,16 +4367,19 @@
     );
   }
 
-  /* In-app Graphical Feishu Settings Panel (no black CMD needed; secrets written only to User Env Vars) */
-  function renderFeishuSettingsPanel(state, fs, cfg, cfgTeam, busy) {
-    var tab = ui.fsSettingsTab === "personal" ? "personal" : (ui.fsSettingsTab === "cloud" ? "cloud" : "team");
+  /* In-app Graphical Feishu Settings Panel (F04: strict permission model separating Legacy personal vs Device-shared team/relay) */
+  function renderFeishuSettingsPanel(state, fs, cfg, cfgTeam, busy, opts) {
+    var allowLegacyPersonal = !!(opts && typeof opts.allowLegacyPersonal === "boolean" ? opts.allowLegacyPersonal : isLegacyMode());
+    var tab = (allowLegacyPersonal && ui.fsSettingsTab === "personal")
+      ? "personal"
+      : (ui.fsSettingsTab === "cloud" ? "cloud" : "team");
     var anSt = readAndroidNativeStatus();
     var phone = isPhoneClient();
     if (phone) tab = hasAndroidNative() ? "team" : "cloud";
     var canSaveTeamWh = fs.available || !!anSt;
     var whReadyEff = anSt ? !!anSt.webhookReady : fs.teamWebhookReady;
     var whSignedEff = anSt ? !!anSt.webhookSigned : fs.teamWebhookSigned;
-    var curMember = (state.teamProfile && state.teamProfile.memberName) || (anSt && anSt.memberName) || cfgTeam.memberName || "";
+    var curMember = allowLegacyPersonal ? ((state.teamProfile && state.teamProfile.memberName) || (anSt && anSt.memberName) || cfgTeam.memberName || "") : "";
     var curGroup = (anSt && anSt.groupName) || cfgTeam.groupName || "";
     var relay = loadCloudRelay();
     var cloudReady = hasCloudRelay();
@@ -3994,14 +4388,14 @@
       '<section class="card settings-panel">' +
         (phone ? '<h2 class="card-title">' + (tab === "cloud" ? '设置手机中转' : '设置群机器人') + '</h2>' : (
           '<div class="card-header">' +
-            '<h2 class="card-title">连接设置</h2>' +
+            '<h2 class="card-title">' + (allowLegacyPersonal ? '连接设置' : '设备共用群设置') + '</h2>' +
             '<div class="field-row">' +
               '<div class="filter-tabs">' +
-                '<button type="button" class="tab-btn' + (tab === "team" ? " active" : "") + '" data-fs-cfg-tab="team">队友群</button>' +
-                '<button type="button" class="tab-btn' + (tab === "personal" ? " active" : "") + '" data-fs-cfg-tab="personal">我的记录与报告</button>' +
+                '<button type="button" class="tab-btn' + (tab === "team" ? " active" : "") + '" data-fs-cfg-tab="team">队友群机器人</button>' +
+                (allowLegacyPersonal ? '<button type="button" class="tab-btn' + (tab === "personal" ? " active" : "") + '" data-fs-cfg-tab="personal">我的记录与报告</button>' : '') +
                 '<button type="button" class="tab-btn' + (tab === "cloud" ? " active" : "") + '" data-fs-cfg-tab="cloud">手机中转</button>' +
               '</div>' +
-              '<button id="btn-close-fs-settings" class="btn btn-ghost btn-sm" type="button">返回同步</button>' +
+              '<button id="btn-close-fs-settings" class="btn btn-ghost btn-sm" type="button">' + (allowLegacyPersonal ? '返回同步' : '收起设置') + '</button>' +
             '</div>' +
           '</div>'
         )) +
@@ -4013,30 +4407,36 @@
         (tab === "cloud" ? (
           '<div class="settings-box">' +
             (phone ? '' : (
-              '<div class="settings-box-title">手机发群设置（中转服务）</div>' +
-              '<div class="muted" style="font-size:12.5px;">状态：' + (cloudReady ? '此浏览器已保存中转设置' : '未设置（没有服务地址时可先复制摘要）') + '</div>'
+              '<div class="settings-box-title">手机发群设置（中转服务 · 本页内存会话）</div>' +
+              '<div class="muted" style="font-size:12.5px;">状态：' + (cloudReady ? '本次页面已启用中转（关闭或退出账号后自动清除口令）' : '未启用（没有服务地址时可先复制摘要）') + '</div>'
             )) +
-            '<div class="grid-2" style="gap:8px;">' +
-              '<div class="field-group"><label class="field-label" for="cfg-cloud-url">中转服务地址</label><input id="cfg-cloud-url" class="input input-sm mono" type="url" autocomplete="off" placeholder="https://your-relay.workers.dev" value="' + esc(relay.url) + '"></div>' +
-              '<div class="field-group"><label class="field-label" for="cfg-cloud-member">群里显示的名字</label><input id="cfg-cloud-member" class="input input-sm" type="text" maxlength="32" placeholder="例如：阿明 / 小王" value="' + esc(curMember) + '"></div>' +
+            (relay.hasLegacyPlaintext ? (
+              '<div class="banner banner-warn" style="padding:8px 10px;font-size:12px;margin:6px 0;">' +
+                '<div>检测到浏览器曾以旧版明文保存中转配置，出于安全已停止自动读取与发送旧口令。请重新输入口令（仅保存在当前页面内存），或点击下方按钮清除旧明文记录。</div>' +
+                '<button id="btn-cfg-clear-legacy-cloud" class="btn btn-ghost btn-xs" type="button" style="margin-top:6px;">清除旧版明文记录</button>' +
+              '</div>'
+            ) : '') +
+            '<div class="' + (allowLegacyPersonal ? 'grid-2' : '') + '" style="gap:8px;">' +
+              '<div class="field-group"><label class="field-label" for="cfg-cloud-url">中转服务地址（生产仅 HTTPS）</label><input id="cfg-cloud-url" class="input input-sm mono" type="url" autocomplete="off" placeholder="https://your-relay.workers.dev" value="' + esc(relay.url) + '"></div>' +
+              (allowLegacyPersonal ? '<div class="field-group"><label class="field-label" for="cfg-cloud-member">群里显示的名字</label><input id="cfg-cloud-member" class="input input-sm" type="text" maxlength="32" placeholder="例如：阿明 / 小王" value="' + esc(curMember) + '"></div>' : '') +
             '</div>' +
-            '<div class="field-group"><label class="field-label" for="cfg-cloud-token">访问口令</label><input id="cfg-cloud-token" class="input input-sm mono" type="password" autocomplete="off" placeholder="' + (relay.token ? '已保存（留空保留原值，填新值会替换）' : '输入中转服务访问口令') + '"></div>' +
+            '<div class="field-group"><label class="field-label" for="cfg-cloud-token">访问口令（仅存于当前页面内存；改地址时须重新输入）</label><input id="cfg-cloud-token" class="input input-sm mono" type="password" autocomplete="off" placeholder="' + (relay.token ? '当前页已填（同地址留空沿用；改地址须重填）' : '输入中转服务访问口令') + '"></div>' +
             '<div class="field-row">' +
-              '<button id="btn-cfg-save-cloud" class="btn btn-primary btn-sm" type="button"' + (busy ? ' disabled' : '') + '>保存到本浏览器</button>' +
+              '<button id="btn-cfg-save-cloud" class="btn btn-primary btn-sm" type="button"' + (busy ? ' disabled' : '') + '>应用到当前页面</button>' +
               '<button id="btn-cfg-test-cloud" class="btn btn-secondary btn-sm" type="button"' + (busy ? ' disabled' : '') + '>' + (busy === "cloud_test" ? "正在测试…" : "测试连接") + '</button>' +
-              (cloudReady ? '<button id="btn-cfg-clear-cloud" class="btn btn-ghost btn-sm" type="button"' + (busy ? ' disabled' : '') + ' title="移除后此浏览器不再通过中转发群，不影响群聊记录">移除此浏览器的中转设置…</button>' : '') +
+              (cloudReady ? '<button id="btn-cfg-clear-cloud" class="btn btn-ghost btn-sm" type="button"' + (busy ? ' disabled' : '') + ' title="立即清除内存中的中转口令">清除本次中转口令</button>' : '') +
             '</div>' +
-            '<p class="muted" style="font-size:12px;margin:2px 0 0;">地址和口令只保存在当前浏览器，不随学习备份导出。' + (!phone ? ' 如需自建，参考仓库 <code>cloud/README.md</code>（Cloudflare Worker）。' : '') + '</p>' +
+            '<p class="muted" style="font-size:12px;margin:2px 0 0;">口令默认仅留在本次页面内存中，退出账号、切换用户或关闭页面即失效，不落盘、不随备份导出。' + (!phone ? ' 如需自建，参考仓库 <code>cloud/README.md</code>（Cloudflare Worker）。' : '') + '</p>' +
           '</div>'
         ) : (tab === "team" ? (
-          '<div class="grid-2" style="gap:12px;">' +
+          '<div class="' + ((phone || !allowLegacyPersonal) ? '' : 'grid-2') + '" style="gap:12px;">' +
             '<div class="settings-box">' +
               (phone ? '' : (
                 '<div class="settings-box-title">连接群机器人（Webhook）</div>' +
                 '<div class="muted" style="font-size:12.5px;">状态：' + (whReadyEff ? ('已保存设置（' + (whSignedEff ? '已设置签名' : '未设置签名') + '）') : '未设置') + '</div>'
               )) +
-              '<div class="grid-2" style="gap:8px;">' +
-                '<div class="field-group"><label class="field-label" for="cfg-team-member">群里显示的名字</label><input id="cfg-team-member" class="input input-sm" type="text" maxlength="32" placeholder="例如：阿明 / 小王" value="' + esc(curMember) + '"></div>' +
+              '<div class="' + (allowLegacyPersonal ? 'grid-2' : '') + '" style="gap:8px;">' +
+                (allowLegacyPersonal ? '<div class="field-group"><label class="field-label" for="cfg-team-member">群里显示的名字</label><input id="cfg-team-member" class="input input-sm" type="text" maxlength="32" placeholder="例如：阿明 / 小王" value="' + esc(curMember) + '"></div>' : '') +
                 '<div class="field-group"><label class="field-label" for="cfg-team-group">群备注名（仅方便识别）</label><input id="cfg-team-group" class="input input-sm" type="text" maxlength="48" placeholder="例如：寒假打卡群" value="' + esc(curGroup) + '"></div>' +
               '</div>' +
               '<div class="field-group"><label class="field-label" for="cfg-team-wh-url">机器人地址（Webhook）</label><input id="cfg-team-wh-url" class="input input-sm mono" type="password" autocomplete="off" placeholder="' + (whReadyEff ? '已保存（留空保留原值，填新值会替换）' : '粘贴飞书自定义机器人 Webhook 地址') + '"></div>' +
@@ -4048,7 +4448,7 @@
               '</div>' +
             '</div>' +
 
-            (phone ? '' : (
+            ((phone || !allowLegacyPersonal) ? '' : (
               '<div class="settings-box">' +
                 '<div class="settings-box-title">团队进度表（可选）</div>' +
                 '<div class="muted" style="font-size:12.5px;">状态：' + (cfgTeam.tableBound ? '团队表已连接' : '只发群消息') + '</div>' +
@@ -4094,56 +4494,89 @@
   }
 
   function submitFeishuSettings(payload) {
-    if (!ui.feishu.available && hasAndroidNative() && (payload.action === "save_team_webhook" || payload.action === "clear_team_webhook")) {
+    var cap = captureShareContext(++feishuSettingsReqSeq);
+    var isDeviceTeamAction = payload && (payload.action === "save_team_webhook" || payload.action === "clear_team_webhook");
+    if (!cap.isLegacy && !isDeviceTeamAction) {
+      showToast("权限拦截：仅原版个人存档允许修改个人表格或团队表配置", { tone: "danger" });
+      return;
+    }
+    var devAvailable = !!(appState.deviceFeishu.available || ui.feishu.available);
+    if (!devAvailable && hasAndroidNative() && isDeviceTeamAction) {
       try {
         var raw = payload.action === "clear_team_webhook"
           ? global.WinterNative.clearConfig()
-          : global.WinterNative.saveConfig(payload.memberName || "", payload.groupName || "", payload.webhookUrl || "", payload.webhookSecret || "", !!payload.clearSecret);
+          : global.WinterNative.saveConfig(cap.isLegacy ? (payload.memberName || "") : "", payload.groupName || "", payload.webhookUrl || "", payload.webhookSecret || "", !!payload.clearSecret);
         var res = JSON.parse(raw);
-        if (res.ok && res.status && res.status.memberName) {
-          store.mutate(function (st) { st.teamProfile.memberName = res.status.memberName; });
+        if (res.ok) bumpDeviceShareSettingsGeneration();
+        if (res.ok && cap.isLegacy && payload.action === "save_team_webhook" && typeof payload.memberName === "string" && payload.memberName.trim() && isSameShareContext(cap, feishuSettingsReqSeq)) {
+          cap.storeRef.mutate(function (st) { st.teamProfile.memberName = payload.memberName.trim().slice(0, 32); });
         }
-        ui.fsSettingsLogTone = res.ok ? "ok" : "danger";
-        ui.fsSettingsLog = res.ok ? "设置已保存到本应用（不随学习备份导出）" : ("设置没能保存：" + (res.error || "请检查标出的项目"));
-        showToast(res.ok ? "设置已保存到本应用" : "设置没能保存，请检查标出的项目", { tone: res.ok ? "ok" : "danger" });
+        if (isSameShareContext(cap, feishuSettingsReqSeq)) {
+          ui.fsSettingsLogTone = res.ok ? "ok" : "danger";
+          ui.fsSettingsLog = res.ok ? "设置已保存到本应用（不随学习备份导出）" : ("设置没能保存：" + (res.error || "请检查标出的项目"));
+          showToast(res.ok ? "设置已保存到本应用" : "设置没能保存，请检查标出的项目", { tone: res.ok ? "ok" : "danger" });
+          render();
+        }
       } catch (e) {
-        ui.fsSettingsLogTone = "danger";
-        ui.fsSettingsLog = "设置没能保存，请重试";
+        if (isSameShareContext(cap, feishuSettingsReqSeq)) {
+          ui.fsSettingsLogTone = "danger";
+          ui.fsSettingsLog = "设置没能保存，请重试";
+          render();
+        }
       }
-      render();
       return;
     }
-    if (!ui.feishu.available) { showToast("请从电脑桌面打开工作台", { tone: "warn" }); return; }
-    ui.feishuBusy = "cfg";
+    if (!devAvailable) { showToast("请从电脑桌面打开工作台", { tone: "warn" }); return; }
+    // Non-legacy MUST NOT submit memberName to global device config
+    var reqBody = Object.assign({}, payload);
+    if (!cap.isLegacy) delete reqBody.memberName;
+
+    if (cap.isLegacy) ui.feishuBusy = "cfg";
+    else ui.gShareBusy = "cfg";
     render();
     fetch("./api/feishu/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json; charset=utf-8" },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(reqBody)
     })
       .then(function (r) { return r.json(); })
       .then(function (d) {
-        ui.feishuBusy = "";
-        if (d.status) {
+        if (d && d.ok) bumpDeviceShareSettingsGeneration();
+        if (d && d.status && cap.reqId === feishuSettingsReqSeq) {
+          appState.deviceFeishu.loaded = true;
+          appState.deviceFeishu.available = true;
+          appState.deviceFeishu.teamWebhookReady = !!d.status.teamWebhookReady;
+          appState.deviceFeishu.teamWebhookSigned = !!d.status.teamWebhookSigned;
+          appState.deviceFeishu.auth = d.status.auth || appState.deviceFeishu.auth;
+          appState.deviceFeishu.teamGroupName = (d.status.config && d.status.config.team && d.status.config.team.groupName) || "";
+          appState.deviceFeishu.teamChatBound = !!(d.status.config && d.status.config.team && d.status.config.team.chatBound);
+        }
+        if (!isSameShareContext(cap, feishuSettingsReqSeq)) return;
+        if (cap.isLegacy) ui.feishuBusy = "";
+        else ui.gShareBusy = "";
+        if (d && d.status) {
+          ui.feishu.available = true;
           ui.feishu.webhookReady = !!d.status.webhookReady;
           ui.feishu.webhookSigned = !!d.status.webhookSigned;
           ui.feishu.teamWebhookReady = !!d.status.teamWebhookReady;
           ui.feishu.teamWebhookSigned = !!d.status.teamWebhookSigned;
           ui.feishu.auth = d.status.auth || ui.feishu.auth;
           ui.feishu.config = d.status.config || ui.feishu.config;
-          if (d.status.config && d.status.config.team && d.status.config.team.memberName) {
-            store.state.teamProfile.memberName = d.status.config.team.memberName;
-            store._saveLocal();
+          // F04: Decouple device config save from plan nickname; NEVER call store._saveLocal() or backfill across plans!
+          if (cap.isLegacy && payload.action === "save_team_webhook" && typeof payload.memberName === "string" && payload.memberName.trim()) {
+            cap.storeRef.mutate(function (st) { st.teamProfile.memberName = payload.memberName.trim().slice(0, 32); });
           }
         }
-        if (d.tables) ui.feishuVerifyTables = d.tables;
-        ui.fsSettingsLogTone = d.ok ? "ok" : "danger";
-        ui.fsSettingsLog = d.ok ? (d.message || "设置已保存") : ("设置没能保存：" + (d.error || "请检查标出的项目"));
-        showToast(d.ok ? "设置已保存" : "设置没能保存，请检查标出的项目", { tone: d.ok ? "ok" : "danger" });
+        if (d && d.tables && cap.isLegacy) ui.feishuVerifyTables = d.tables;
+        ui.fsSettingsLogTone = (d && d.ok) ? "ok" : "danger";
+        ui.fsSettingsLog = (d && d.ok) ? (d.message || "设置已保存") : ("设置没能保存：" + ((d && d.error) || "请检查标出的项目"));
+        showToast((d && d.ok) ? "设置已保存" : "设置没能保存，请检查标出的项目", { tone: (d && d.ok) ? "ok" : "danger" });
         render();
       })
       .catch(function () {
-        ui.feishuBusy = "";
+        if (!isSameShareContext(cap, feishuSettingsReqSeq)) return;
+        if (cap.isLegacy) ui.feishuBusy = "";
+        else ui.gShareBusy = "";
         ui.fsSettingsLogTone = "danger";
         ui.fsSettingsLog = "连接失败，请重试";
         render();
@@ -4152,36 +4585,39 @@
 
   /* ---------- Feishu Bridge Sync Helpers (6-table, 3-way conflict aware) ---------- */
 
+  var feishuStatusInFlight = null;
+
   function refreshFeishuStatus() {
-    var capCtx = appState.ctx;
-    var capId = capCtx ? capCtx.id : "";
-    var capEpoch = capCtx ? capCtx.epoch : appState.epoch;
-    var allowLegacyAutoFill = isLegacyMode();
+    // S05: Deduplicate concurrent in-flight status queries so rapid UI actions never pile up serial PowerShell checks
+    if (feishuStatusInFlight) return feishuStatusInFlight;
+    var cap = captureShareContext(++feishuStatusReqSeq);
+    var allowLegacyAutoFill = cap.isLegacy;
 
     if (hasAndroidNative()) {
-      ui.feishu.loaded = true;
-      ui.feishu.available = false;
       appState.deviceFeishu.loaded = true;
       appState.deviceFeishu.available = false;
+      ui.feishu.loaded = true;
+      ui.feishu.available = false;
       var an = readAndroidNativeStatus();
-      if (allowLegacyAutoFill && an && an.memberName && store && !(store.state.teamProfile && store.state.teamProfile.memberName)) {
-        store.uiMutate(function (st) { st.teamProfile.memberName = an.memberName; });
+      if (allowLegacyAutoFill && an && an.memberName && cap.storeRef && !(cap.storeRef.state.teamProfile && cap.storeRef.state.teamProfile.memberName)) {
+        cap.storeRef.uiMutate(function (st) { st.teamProfile.memberName = an.memberName; });
       } else {
         render();
       }
       return Promise.resolve();
     }
     if (isPhoneClient() || (global.location.protocol !== "http:" && global.location.protocol !== "https:") || !(appState.probe && appState.probe.host && appState.probe.host.diskAvailable)) {
-      ui.feishu.loaded = true;
-      ui.feishu.available = false;
       appState.deviceFeishu.loaded = true;
       appState.deviceFeishu.available = false;
+      ui.feishu.loaded = true;
+      ui.feishu.available = false;
       render();
       return Promise.resolve();
     }
-    return fetch("./api/feishu/status", { cache: "no-store" })
+    var p = fetch("./api/feishu/status", { cache: "no-store" })
       .then(function (r) { if (!r.ok) throw new Error("status err"); return r.json(); })
       .then(function (d) {
+        if (cap.reqId !== feishuStatusReqSeq) return;
         appState.deviceFeishu.loaded = true;
         appState.deviceFeishu.available = true;
         appState.deviceFeishu.teamWebhookReady = !!d.teamWebhookReady;
@@ -4192,7 +4628,7 @@
         appState.deviceFeishu.teamChatBound = !!(d.config && d.config.team && d.config.team.chatBound);
         appState.deviceFeishu.configCorrupt = !!(d.config && d.config.configCorrupt);
 
-        if (capCtx && !isCurrentEpoch(capId, capEpoch)) return;
+        if (!isSameShareContext(cap, feishuStatusReqSeq)) return;
         ui.feishu.loaded = true;
         ui.feishu.available = true;
         ui.feishu.webhookReady = !!d.webhookReady;
@@ -4203,48 +4639,61 @@
         ui.feishu.cliVersion = d.cliVersion || "";
         ui.feishu.auth = d.auth || ui.feishu.auth;
         ui.feishu.config = d.config || ui.feishu.config;
-        // Spec 3.6: NEVER auto-tick teamSyncToTable or backfill memberName for non-legacy instances!
         if (allowLegacyAutoFill) {
           if (!ui.teamSyncToTableInit && d.config && d.config.team && d.config.team.tableBound) {
             ui.teamSyncToTable = true;
             ui.teamSyncToTableInit = true;
           }
-          if (d.config && d.config.team && d.config.team.memberName && store && !(store.state.teamProfile && store.state.teamProfile.memberName)) {
-            store.uiMutate(function (st) { st.teamProfile.memberName = d.config.team.memberName; });
+          if (d.config && d.config.team && d.config.team.memberName && cap.storeRef && !(cap.storeRef.state.teamProfile && cap.storeRef.state.teamProfile.memberName)) {
+            cap.storeRef.uiMutate(function (st) { st.teamProfile.memberName = d.config.team.memberName; });
             return;
           }
         }
         render();
       })
       .catch(function () {
+        if (cap.reqId !== feishuStatusReqSeq) return;
         appState.deviceFeishu.loaded = true;
         appState.deviceFeishu.available = false;
-        if (capCtx && !isCurrentEpoch(capId, capEpoch)) return;
+        if (!isSameShareContext(cap, feishuStatusReqSeq)) return;
         ui.feishu.loaded = true;
         ui.feishu.available = false;
         render();
-      });
+      })
+      .then(function () { feishuStatusInFlight = null; }, function () { feishuStatusInFlight = null; });
+    feishuStatusInFlight = p;
+    return p;
   }
 
   function sendTeamPush(dryRun, overrideFields) {
+    var cap = captureShareContext(++teamPushReqSeq);
+    if (!cap.isLegacy) return;
     var useAndroid = !ui.feishu.available && hasAndroidNative();
     var useCloud = !ui.feishu.available && !useAndroid && hasCloudRelay();
     if (!ui.feishu.available && !useAndroid && !useCloud) {
       showToast("未连上电脑端服务，也未设置手机中转：可先复制摘要，或点“连接设置”配置发群", { tone: "warn" });
       return;
     }
-    var m = S.computeMetrics(store.state);
-    var tData = buildTeamDailySummary(store.state, m);
+    var m = S.computeMetrics(cap.storeRef.state);
+    var tData = buildTeamDailySummary(cap.storeRef.state, m);
     var ov = overrideFields || {};
-    var memberName = ((ov.memberName !== undefined ? ov.memberName : ($("team-member-name") && $("team-member-name").value)) || tData.memberName || "").trim();
-    var mainTrack = ((ov.mainTrack !== undefined ? ov.mainTrack : ($("team-main-track") && $("team-main-track").value)) || tData.mainTrack || "").trim();
-    var summary = (ov.summary !== undefined ? ov.summary : (($("team-summary") && $("team-summary").value) || tData.completedSummary || "")).trim();
-    var blocker = (ov.blocker !== undefined ? ov.blocker : (($("team-blocker") && $("team-blocker").value) || tData.blocker || "")).trim();
+    // F04: Distinguish explicit empty input from missing field (NEVER fall back via || to old nickname when user cleared it!)
+    var memberInputEl = $("team-member-name");
+    var rawMember = ov.memberName !== undefined
+      ? String(ov.memberName)
+      : (memberInputEl ? String(memberInputEl.value) : String(tData.memberName || ""));
+    var memberName = rawMember.trim();
+    var trackEl = $("team-main-track");
+    var mainTrack = (ov.mainTrack !== undefined ? String(ov.mainTrack) : (trackEl ? String(trackEl.value) : String(tData.mainTrack || ""))).trim();
+    var sumEl = $("team-summary");
+    var summary = (ov.summary !== undefined ? String(ov.summary) : (sumEl ? String(sumEl.value) : String(tData.completedSummary || ""))).trim();
+    var blkEl = $("team-blocker");
+    var blocker = (ov.blocker !== undefined ? String(ov.blocker) : (blkEl ? String(blkEl.value) : String(tData.blocker || ""))).trim();
     if (!memberName) {
-      if ($("team-member-name")) {
-        var det = $("team-member-name").closest("details");
+      if (memberInputEl) {
+        var det = memberInputEl.closest("details");
         if (det) det.open = true;
-        $("team-member-name").focus();
+        memberInputEl.focus();
       }
       showToast("请先填写群里显示的名字再" + (dryRun ? "检查" : "发送"), { tone: "warn" });
       return;
@@ -4272,22 +4721,28 @@
     } else {
       var endpoint = "./api/feishu/team/push";
       var headers = { "Content-Type": "application/json; charset=utf-8" };
+      var fetchOpts = { method: "POST", headers: headers, body: JSON.stringify(bodyObj) };
       if (useCloud) {
         var relay = loadCloudRelay();
-        endpoint = normalizeCloudUrl(relay.url) + "/team/push";
+        var parsedRelay = parseCloudRelayUrl(relay.url);
+        if (!parsedRelay.ok || !relay.token) {
+          ui.feishuBusy = "";
+          showToast("中转地址或内存口令已失效，请重新设置", { tone: "warn" });
+          render();
+          return;
+        }
+        endpoint = parsedRelay.normalized + "/team/push";
         headers.Authorization = "Bearer " + relay.token;
+        fetchOpts.redirect = "error";
       }
-      reqPromise = fetch(endpoint, {
-        method: "POST",
-        headers: headers,
-        body: JSON.stringify(bodyObj)
-      }).then(function (r) { return r.json(); });
+      reqPromise = fetch(endpoint, fetchOpts).then(function (r) { return r.json(); });
     }
 
     reqPromise
       .then(function (d) {
+        if (!isSameShareContext(cap, teamPushReqSeq)) return;
         ui.feishuBusy = "";
-        if (d.ok) {
+        if (d && d.ok) {
           if (dryRun) {
             var chOk = d.channel === "lark_im" ? !!(d.imCheck && d.imCheck.ok) : !!d.webhookReady;
             var tbEnabled = !!(d.tableCheck && d.tableCheck.enabled);
@@ -4308,7 +4763,7 @@
             showToast(allOk ? "发送设置检查完成，未发群" : "发送检查有缺项，未发群", { tone: allOk ? "ok" : "warn" });
           } else {
             if (d.config) ui.feishu.config = d.config;
-            store.mutate(function (st) {
+            cap.storeRef.mutate(function (st) {
               st.teamProfile.memberName = memberName;
               st.teamProfile.lastPushAt = d.lastPushAt || new Date().toISOString();
             });
@@ -4324,12 +4779,13 @@
           }
         } else {
           ui.teamLastLogTone = "danger";
-          ui.teamLastLog = (dryRun ? "发送检查没通过：" : "未能发群：") + (d.error || "请检查设置后重试");
+          ui.teamLastLog = (dryRun ? "发送检查没通过：" : "未能发群：") + ((d && d.error) || "请检查设置后重试");
           showToast(dryRun ? "发送检查没通过" : "未能发群，请查看原因", { tone: "danger" });
         }
         render();
       })
       .catch(function () {
+        if (!isSameShareContext(cap, teamPushReqSeq)) return;
         ui.feishuBusy = "";
         ui.teamLastLogTone = "danger";
         ui.teamLastLog = dryRun ? "检查未完成，请检查网络连接后重试" : "未确认是否发出，先查看群聊（不会自动重发）";
@@ -4687,7 +5143,7 @@
       st.feishuSync.lastPullAt = d.lastPullAt || new Date().toISOString();
       st.feishuSync.lastReconcileAt = st.feishuSync.lastPullAt;
       stats.conflicts = newConflicts.length;
-    });
+    }, "feishuPull");
 
     return stats;
   }
@@ -4797,6 +5253,7 @@
   function render() {
     var root = $("view-root");
     if (!root) return;
+    renderAccountChip();
 
     // 1. Overlay modes (Onboarding, Plan Preview/Editor, Plan Picker, Built-in Demo Preview, Legacy Recovery)
     if (appState.overlayMode) {
@@ -4807,7 +5264,10 @@
       root.removeAttribute("aria-busy");
       if (appState.overlayMode === "onboarding") root.innerHTML = renderOnboardingView();
       else if (appState.overlayMode === "preview") root.innerHTML = renderPlanPreviewView();
-      else if (appState.overlayMode === "picker") root.innerHTML = renderPlanPickerView();
+      else if (appState.overlayMode === "picker") {
+        root.innerHTML = renderPlanPickerView();
+        patchCloudIndicators(root);
+      }
       else if (appState.overlayMode === "preview_builtin") root.innerHTML = renderBuiltinPreviewView();
       else if (appState.overlayMode === "legacy_recovery") root.innerHTML = renderLegacyRecoveryView();
       else if (appState.overlayMode === "legacy_origin") root.innerHTML = renderLegacyOriginView();
@@ -4823,6 +5283,16 @@
 
     var ctx = appState.ctx;
     var state = store.state;
+    // F02 #3: Keep active ctx.plan / permissions / legal view / growth binding in lockstep with store.compiled!
+    if (!store.isLegacy && store.compiled && ctx.plan !== store.compiled) {
+      ctx.plan = store.compiled;
+      ctx.mode = store.compiled.mode;
+      ctx.permissions = store.compiled.capabilities;
+      if (store.compiled.visibleViews.indexOf(state.activeView) === -1) {
+        state.activeView = "today";
+      }
+      bindGrowthContext(ctx);
+    }
     var visible = getVisibleViews();
     if (visible.indexOf(state.activeView) === -1) {
       state.activeView = "today";
@@ -4852,7 +5322,7 @@
       }
       root.dataset.instanceId = ctx.id;
       root.dataset.page = state.activeView;
-
+      root.dataset.planMode = "generic";
       if (state.activeView === "today") root.innerHTML = renderGenericTodayView(ctx, gm);
       else if (state.activeView === "schedule") root.innerHTML = renderGenericScheduleView(ctx, gm);
       else if (state.activeView === "exams") root.innerHTML = renderGenericEventsView(ctx, gm);
@@ -4862,7 +5332,7 @@
       if (phoneScreen.matches) {
         var gmMeta = getViewDisplayMeta(state.activeView);
         root.insertAdjacentHTML("afterbegin", '<p class="phone-guide"><span class="song-seal" aria-hidden="true">' +
-          esc(gmMeta.seal) + '</span>' + esc(gmMeta.guide) + '</p>');
+          esc(gmMeta.seal) + '</span><span class="phone-guide-text">' + esc(gmMeta.guide) + '</span></p>');
       }
       root.querySelectorAll("details").forEach(function (el) {
         var id = el.dataset.fold || "default";
@@ -4875,6 +5345,7 @@
         var nextG = root.querySelector(keyG);
         if (nextG && !nextG.disabled) nextG.focus({ preventScroll: true });
       }
+      patchGrowthViewAugments();
       return;
     }
 
@@ -4918,6 +5389,7 @@
     }
     root.dataset.instanceId = ctx.id;
     root.dataset.page = state.activeView;
+    root.dataset.planMode = "builtin";
     if (state.activeView === "today") root.innerHTML = renderTodayView(state, m);
     else if (state.activeView === "schedule") root.innerHTML = renderScheduleView(state, m);
     else if (state.activeView === "exams") root.innerHTML = renderExamsView(state, m);
@@ -4932,7 +5404,7 @@
     if (phoneScreen.matches && phonePages[state.activeView]) {
       var page = phonePages[state.activeView];
       root.insertAdjacentHTML("afterbegin", '<p class="phone-guide"><span class="song-seal" aria-hidden="true">' +
-        page.seal + '</span>' + esc(state.activeView === "feishu" && !isPhoneClient() ? (isLegacyMode() ? "同步我的记录，或把进度发到群里。" : "整理摘要或发群，不会连接个人 6 表。") : page.guide) + '</p>');
+        page.seal + '</span><span class="phone-guide-text">' + esc(state.activeView === "feishu" && !isPhoneClient() ? (isLegacyMode() ? "同步我的记录，或把进度发到群里。" : "整理摘要或发群，不会连接个人 6 表。") : page.guide) + '</span></p>');
     }
     root.querySelectorAll("details").forEach(function (el) {
       var id = el.dataset.fold || "default";
@@ -4966,6 +5438,7 @@
       if (next && !next.disabled) next.focus({ preventScroll: true });
     }
     syncDeskWideSlots();
+    patchGrowthViewAugments();
   }
 
   /* ---------- Live Timer Tick (independent of current tab!) ---------- */
@@ -4975,7 +5448,10 @@
     ui.timerInterval = setInterval(function () {
       if (!hasActivePlan() || !store || !store.state || !store.state.timer) return;
       var t = store.state.timer;
-      if (!t.running) return;
+      if (!t.running) {
+        syncTimerDocumentTitle();
+        return;
+      }
       var cur = getTimerCurrentSeconds(t);
       var formatted = formatHms(cur);
       var readout = $("live-timer-readout");
@@ -4985,12 +5461,13 @@
         if (commitBtn) {
           var elSec = getTimerElapsedSeconds(t);
           commitBtn.textContent = isGenericMode()
-            ? ("保存 " + S.roundElapsedSecondsToMinutes(elSec) + " 分钟")
+            ? genericTimerCommitLabel(elSec)
             : timerCommitLabel(elSec);
         }
       }
       var sideTime = $("sidebar-focus-time");
       if (sideTime) sideTime.textContent = "计时中 " + formatted;
+      syncTimerDocumentTitle();
       if (t.mode === "countdown" && cur === 0) {
         ui.deskTimerFinished = true;
         store.mutate(function (st) {
@@ -4998,6 +5475,8 @@
           st.timer.running = false;
           st.timer.startedAt = null;
         });
+        syncTimerDocumentTitle();
+        // F11: Single completion toast; NEVER borrow gamification audio as timer alarm (G:378-383, 608)
         showToast("时间到，别忘了记入时长", { target: "timer-feedback", tone: "ok", persist: true });
       }
     }, 500);
@@ -5024,6 +5503,161 @@
     showToast(willStart ? "计时中" : "已暂停计时", { target: "timer-feedback", tone: "info" });
   }
 
+  var timerCommitInFlight = false;
+  var pendingTimerOpId = "";
+
+  // F10 #1/#2: Single atomic Route B timer commit (log + reset in ONE mutate) waiting for durable flush!
+  function commitRouteBTimer(onAfterSaved) {
+    if (!store || !isRouteBMode() || timerCommitInFlight) return Promise.resolve({ ok: false, busy: true });
+    var elapsed = getTimerElapsedSeconds(store.state.timer);
+    if (elapsed < 60) {
+      var leftSec = Math.max(1, 60 - elapsed);
+      showToast("还差 " + leftSec + " 秒满 1 分钟（也可改用手动记录）", { target: "timer-feedback", tone: "warn" });
+      return Promise.resolve({ ok: false, short: true });
+    }
+    var capCtx = appState.ctx;
+    var capEpoch = appState.epoch;
+    var hrs = S.round2(Math.max(0.02, Math.round((elapsed / 3600) * 100) / 100));
+    var trk = store.state.timer.track;
+    var lbl = presetDisplay(store.state.timer.presetLabel);
+    var tTitle = store.state.timer.taskTitle || "";
+    var m = S.computeMetrics(store.state);
+    var date = m.effDate;
+    if (!S.isValidIsoDate(date)) {
+      showToast("请选择有效日期", { target: "timer-feedback", tone: "danger", persist: true });
+      return Promise.resolve({ ok: false });
+    }
+    var accWeek = S.getAccountingWeekForDate(date);
+    if (trk === "v2") {
+      if (!m.fuse.v2Unlocked) {
+        showToast(m.fuse.v2Cancelled ? "本次预研已取消，不能再记预研时间" : (m.fuse.status === "incomplete" ? "请先补填模考 1 用时" : "先完成模考 1"), { target: "timer-feedback", tone: "warn", persist: true });
+        return Promise.resolve({ ok: false });
+      }
+      if (!accWeek || accWeek.id !== "w6") {
+        showToast("请选择 2 月 14–20 日（第 6 周）记录预研时间", { target: "timer-feedback", tone: "warn", persist: true });
+        return Promise.resolve({ ok: false });
+      }
+      if (m.v2Remaining <= 0 || hrs > m.v2Remaining + 1e-6) {
+        showToast(m.v2Remaining <= 0 ? "6 小时已用完，不能再记预研时间" : ("只剩 " + m.v2Remaining + " 小时，请减少时长"), { target: "timer-feedback", tone: "warn", persist: true });
+        return Promise.resolve({ ok: false });
+      }
+    }
+    var opId = pendingTimerOpId || S.generateId("l_");
+    pendingTimerOpId = opId;
+    var noteStr = tTitle
+      ? ("计时 · " + tTitle + "（" + hrs + " 小时）")
+      : ("计时 · " + lbl + "（" + hrs + " 小时）");
+    var newLog = {
+      id: opId,
+      feishuRecordId: "",
+      date: date,
+      rawDate: date,
+      track: trk,
+      rawTrack: getTrackMeta(trk).name,
+      hours: hrs,
+      note: noteStr.trim(),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    timerCommitInFlight = true;
+    registerGrowthIntent("time", $("btn-timer-commit"), { eligible: date === S.todayIso() });
+    var mutated = store.mutate(function (st) {
+      if (!st.timeLogs.some(function (x) { return x.id === opId; })) {
+        st.timeLogs.push(newLog);
+      }
+      st.timer.running = false;
+      st.timer.startedAt = null;
+      st.timer.accumulatedSec = 0;
+      st.timer.taskId = "";
+      st.timer.taskTitle = "";
+    });
+    if (mutated === false) {
+      timerCommitInFlight = false;
+      showToast("正在应用云端更新，请稍后再试", { target: "timer-feedback", tone: "warn" });
+      return Promise.resolve({ ok: false });
+    }
+    return S.flushAndConfirm(store).then(function (res) {
+      timerCommitInFlight = false;
+      if (appState.epoch !== capEpoch || appState.ctx !== capCtx) return { ok: false, stale: true };
+      if (!res || !res.ok) {
+        showToast("保存计时失败，记录仍保留在本机草稿，可重试保存或导出备份", { target: "timer-feedback", tone: "danger", persist: true });
+        return { ok: false };
+      }
+      pendingTimerOpId = "";
+      ui.deskTimerFinished = false;
+      showToast("已为 " + formatZhDate(date) + " 记录 " + trackDisplay(trk).name + " " + hrs + " 小时", { target: "timer-feedback", tone: "ok" });
+      if (typeof onAfterSaved === "function") onAfterSaved();
+      return { ok: true };
+    });
+  }
+
+  // F10 #1: Unified pre-change guard for running or non-zero timers (never silently drops or transfers elapsed time!)
+  function guardTimerBeforeChange(opts) {
+    var o = opts || {};
+    if (!store || !store.state || !store.state.timer) {
+      if (typeof o.onSwitch === "function") o.onSwitch();
+      return;
+    }
+    var tm = store.state.timer;
+    var elapsed = getTimerElapsedSeconds(tm);
+    if (!tm.running && elapsed <= 0) {
+      if (typeof o.onSwitch === "function") o.onSwitch();
+      return;
+    }
+    var isGen = isGenericMode();
+    var canSave = elapsed >= 60;
+    var btns = [
+      { label: "继续原计时", cls: "btn-secondary", defaultFocus: true, onClick: function () {
+        if (typeof o.onCancel === "function") o.onCancel();
+      }}
+    ];
+    if (canSave && !o.hideSave) {
+      btns.push({
+        label: "先保存再" + (o.verb || "切换"),
+        cls: "btn-primary",
+        keepOpen: true,
+        onClick: function () {
+          if (isGen) {
+            commitGenericTimer(function () {
+              if (typeof o.onSwitch === "function") o.onSwitch();
+            });
+          } else {
+            commitRouteBTimer(function () {
+              closeModal();
+              if (typeof o.onSwitch === "function") o.onSwitch();
+            });
+          }
+        }
+      });
+    }
+    btns.push({
+      label: "放弃本轮计时",
+      cls: "btn-danger",
+      keepOpen: true,
+      onClick: function () {
+        openModal(
+          "确认放弃这段计时吗？",
+          "<p>将清零已计的 <strong>" + esc(formatHms(elapsed)) + "</strong>（不生成记录），并" + esc(o.actionDesc || "执行切换") + "。</p>",
+          [
+            { label: "取消", cls: "btn-secondary", defaultFocus: true, onClick: function () {
+              if (typeof o.onCancel === "function") o.onCancel();
+            }},
+            { label: "确认放弃", cls: "btn-danger", onClick: function () {
+              pendingTimerOpId = "";
+              ui.deskTimerFinished = false;
+              if (typeof o.onSwitch === "function") o.onSwitch();
+            }}
+          ]
+        );
+      }
+    });
+    openModal(
+      o.title || ("已有未保存计时（" + formatHms(elapsed) + "）"),
+      "<p>" + esc(o.body || ("当前已计时 " + formatHms(elapsed) + "。" + (o.actionDesc || "此操作") + "不会自动把旧时长转给新目标，请选择处理方式：")) + "</p>",
+      btns
+    );
+  }
+
   function toggleTaskFocus(taskId) {
     var taskObj = null;
     DATA.weeks.forEach(function (w) { w.tasks.forEach(function (t) { if (t.id === taskId) taskObj = t; }); });
@@ -5044,23 +5678,37 @@
       showToast("已暂停计时：" + dispTitle, { target: "timer-feedback", tone: "info" });
       return;
     }
-    var prevElapsed = getTimerElapsedSeconds(cur);
-    var switchedWithTime = !!(cur.taskId && cur.taskId !== taskId && prevElapsed > 0);
-    ui.deskTimerFinished = false;
-    store.mutate(function (st) {
-      if (st.timer.running) st.timer.accumulatedSec = getTimerElapsedSeconds(st.timer);
-      st.timer.taskId = taskObj.id;
-      st.timer.taskTitle = dispTitle;
-      st.timer.track = taskObj.track;
-      st.timer.running = true;
-      st.timer.startedAt = Date.now();
+    if (!cur.running && cur.taskId === taskId) {
+      ui.deskTimerFinished = false;
+      store.mutate(function (st) {
+        st.timer.running = true;
+        st.timer.startedAt = Date.now();
+      });
+      showToast("继续计时：" + dispTitle, { target: "timer-feedback", tone: "info" });
+      return;
+    }
+    var startNewTask = function () {
+      var mNow = S.computeMetrics(store.state);
+      if (taskObj.track === "v2" && !mNow.fuse.v2Unlocked) {
+        showToast("预研状态已变，暂不能为此项计时", { target: "timer-feedback", tone: "warn" });
+        return;
+      }
+      ui.deskTimerFinished = false;
+      store.mutate(function (st) {
+        st.timer.accumulatedSec = 0;
+        st.timer.taskId = taskObj.id;
+        st.timer.taskTitle = dispTitle;
+        st.timer.track = taskObj.track;
+        st.timer.running = true;
+        st.timer.startedAt = Date.now();
+      });
+      showToast("开始计时：" + dispTitle, { target: "timer-feedback", tone: "ok" });
+    };
+    guardTimerBeforeChange({
+      verb: "切换",
+      actionDesc: "切换到任务「" + dispTitle + "」",
+      onSwitch: startNewTask
     });
-    showToast(
-      switchedWithTime
-        ? ("已切换关联任务（沿用已计 " + formatHms(prevElapsed) + "，分开记时请先保存上一项）")
-        : ("计时中：" + dispTitle),
-      { target: "timer-feedback", tone: "info" }
-    );
   }
 
   /* ---------- Validated Time Log Entry (single-caliber guard) ---------- */
@@ -5112,6 +5760,9 @@
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
+    registerGrowthIntent("time", targetSlot === "timer-feedback" ? $("btn-timer-commit") : $("btn-quick-log"), {
+      eligible: date === S.todayIso()
+    });
     store.mutate(function (st) { st.timeLogs.push(newLog); });
 
     var cls = S.classifyTimeLog(newLog, m.fuse);
@@ -5194,6 +5845,10 @@
     $("toast-container").replaceChildren();
     if (view === "exams" && store.state.activeView !== view) ui.phonePanel.exams = "papers";
     if (view === "today" && store.state.activeView !== view) ui.phonePanel.today = store.state.timer.running ? "timer" : "quick";
+    if (store.state.activeView === "feishu" && view !== "feishu") {
+      ui.gShareAttachGrowth = false;
+      ui.gShareDrySnapshot = null;
+    }
     store.uiMutate(function (st) { st.activeView = view; });
     global.scrollTo(0, 0);
     $("main-content").focus({ preventScroll: true });
@@ -5229,14 +5884,255 @@
     if (appState.eventsBound) return;
     appState.eventsBound = true;
 
-    // Unload flush so last 280ms edit is never lost (calls ONLY active repo's safe flush)
+    // Unload & hidden-tab flush so last 280ms edit is never lost (Spec 1.4 #5)
     global.addEventListener("pagehide", function () { if (store) store.flushOnUnload(); });
     global.addEventListener("beforeunload", function () { if (store) store.flushOnUnload(); });
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        if (store && store.dirty) store.flushNow();
+        if (cloudRuntime.sync) cloudRuntime.sync.notifyVisibility(true);
+        stopGrowthFeedbackAndAudio();
+      } else {
+        if (cloudRuntime.sync) cloudRuntime.sync.notifyVisibility(false);
+        refreshGrowthOnDateRollover();
+        syncUserProfile("visibility");
+      }
+    });
+    global.addEventListener("blur", function () {
+      stopGrowthFeedbackAndAudio();
+    });
+    global.addEventListener("offline", function () {
+      renderStorageStatus();
+      if (cloudRuntime.sync && typeof cloudRuntime.sync.notifyOffline === "function") {
+        cloudRuntime.sync.notifyOffline();
+      }
+    });
+    global.addEventListener("online", function () {
+      renderStorageStatus();
+      if (cloudRuntime.sync && cloudRuntime.account && cloudRuntime.account.inspect().signedIn) {
+        if (typeof cloudRuntime.sync.notifyOnline === "function") cloudRuntime.sync.notifyOnline();
+        else cloudRuntime.sync.reconcile({ manual: false }).catch(function () {});
+        syncUserProfile("online");
+      }
+    });
+
+    // R04: Safe SW update notification (never forces skipWaiting/reload; guards drafts, timer, modals, preflight, outbox & conflicts)
+    (function wireSwUpdatePrompt() {
+      var bridge = global.__wbSwUpdateBridge;
+      if (!bridge || typeof bridge.onState !== "function") return;
+      var dismissed = false;
+      var userRequestedReopen = false;
+      var reloadedOnce = false;
+
+      function removeUpdateBanner() {
+        var old = $("sw-update-banner");
+        if (old && old.parentNode) old.parentNode.removeChild(old);
+      }
+
+      function hasBlockingWorkBeforeUpdate() {
+        if ($("modal-root") && !$("modal-root").hidden) return "请先关闭当前弹窗后再更新。";
+        if (hasActiveTimerRunning()) return "当前有正在运行的计时器，请先暂停或保存计时后再更新。";
+        if (ui.gShareBusy || ui.feishuBusy) return "当前有正在进行的发群/预检操作，请稍候完成后再更新。";
+        if (ui.gShareDrySnapshot) return "当前分享页有待发预检内容，请先处理后再更新。";
+        if (cloudRuntime.sync) {
+          var sm = cloudRuntime.sync.getSummary();
+          if (sm && (sm.state === "conflict" || sm.state === "syncing")) {
+            return "账号同步仍有冲突或写入未完成，请先处理完后再更新。";
+          }
+        }
+        return "";
+      }
+
+      function showUpdateBanner() {
+        if (dismissed || $("sw-update-banner")) return;
+        var host = $("toast-container") || document.body;
+        var bar = document.createElement("div");
+        bar.id = "sw-update-banner";
+        bar.className = "banner banner-info";
+        bar.setAttribute("role", "status");
+        bar.style.cssText = "position:fixed;right:16px;bottom:16px;z-index:85;max-width:360px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;box-shadow:0 8px 24px rgba(0,0,0,0.28);";
+        bar.innerHTML =
+          '<div style="font-size:13px;font-weight:600;">新版已就绪，保存后重新打开</div>' +
+          '<div class="muted" style="font-size:12px;">不会强制刷新页面或丢弃离线队列；关闭本站点全部窗口后重开即可启用新版。</div>' +
+          '<div class="field-row" style="gap:6px;">' +
+            '<button id="btn-sw-safe-save" type="button" class="btn btn-primary btn-xs">保存并准备重开</button>' +
+            '<button id="btn-sw-later" type="button" class="btn btn-ghost btn-xs">稍后</button>' +
+          '</div>';
+        host.appendChild(bar);
+
+        var laterBtn = $("btn-sw-later");
+        if (laterBtn) {
+          laterBtn.addEventListener("click", function () {
+            dismissed = true;
+            removeUpdateBanner();
+          });
+        }
+        var saveBtn = $("btn-sw-safe-save");
+        if (saveBtn) {
+          saveBtn.addEventListener("click", function () {
+            var reason = hasBlockingWorkBeforeUpdate();
+            if (reason) {
+              showToast(reason, { tone: "warn", persist: true });
+              return;
+            }
+            saveBtn.disabled = true;
+            var flushP = store ? S.flushAndConfirm(store) : Promise.resolve({ ok: true });
+            flushP.then(function (r) {
+              if (!r || !r.ok) {
+                saveBtn.disabled = false;
+                showToast("本机保存未确认成功，已取消更新切换，请先重试保存或导出备份", { tone: "danger", persist: true });
+                return;
+              }
+              userRequestedReopen = true;
+              removeUpdateBanner();
+              showToast("数据已安全保存。请关闭当前工作台所有标签页/窗口后重新打开以启用新版。", { tone: "ok", persist: true });
+            });
+          });
+        }
+      }
+
+      bridge.onState(function (st) {
+        if (st === "waiting") {
+          showUpdateBanner();
+        } else if (st === "register_failed") {
+          showToast("离线缓存注册失败，当前离线能力受限，正常学习和本机保存不受影响", { tone: "warn" });
+        } else if (st === "controller_changed" && userRequestedReopen && !reloadedOnce) {
+          reloadedOnce = true;
+          try { global.location.reload(); } catch (e) {}
+        }
+      });
+    })();
+    global.addEventListener("focus", function () {
+      if (cloudRuntime.sync && cloudRuntime.account && cloudRuntime.account.inspect().signedIn) {
+        cloudRuntime.sync.notifyActivity();
+        cloudRuntime.sync.reconcile({ manual: false }).catch(function () {});
+      }
+      refreshGrowthOnDateRollover();
+    });
+    global.addEventListener("storage", function (ev) {
+      if (G && ev && ev.key === "winter2027_growth_prefs_v1") {
+        handleExternalGrowthPrefsSync();
+      }
+    });
+
+    // Global local-commit bridge -> cloud sync worker (fires only after durable local ack!)
+    S.onLocalCommit(function (evt) {
+      if (evt && evt.origin === "cloudApply") {
+        // Spec 3.3 #5: Invalidate any pending Feishu/team share preflight when cloud update lands!
+        ui.gShareDrySnapshot = null;
+        ui.gShareAttachGrowth = false;
+      }
+      if (cloudRuntime.sync) cloudRuntime.sync.enqueueCommit(evt);
+    });
+
+    // Cross-tab account event listener (never carries tokens or plan content)
+    S.onAccountChange(function (msg) {
+      if (!msg) return;
+      if (msg.kind === "auth_signed_out" && cloudRuntime.owner && msg.owner === cloudRuntime.owner) {
+        // F03: Immediately pause network & guard UI before attempting flush; abort guest switch if local flush fails!
+        var capOwnerOut = cloudRuntime.owner;
+        if (cloudRuntime.sync) cloudRuntime.sync.pause();
+        var flushP = store ? S.flushAndConfirm(store) : Promise.resolve({ ok: true });
+        flushP.then(function (flushRes) {
+          if (!flushRes || !flushRes.ok) {
+            if (cloudRuntime.account) cloudRuntime.account.handleExternalAuthEvent(msg);
+            if (cloudRuntime.sync) cloudRuntime.sync.bindOwner(null, 0);
+            showToast("其他标签页已退出账号，但当前页面有未保存改动，已暂停同步并保留界面。请先导出备份或重试保存后再切换。", { tone: "danger", persist: true });
+            renderAccountChip();
+            return;
+          }
+          if (cloudRuntime.account) cloudRuntime.account.handleExternalAuthEvent(msg);
+          if (cloudRuntime.sync) cloudRuntime.sync.bindOwner(null, 0);
+          if (isAccountWorkspace() && cloudRuntime.owner === capOwnerOut) {
+            teardownCurrentContext();
+            clearProfileMemoryAndDom();
+            clearCloudRelayMemory();
+            cloudRuntime.workspace = "guest";
+            cloudRuntime.owner = null;
+            cloudRuntime.legacyLink = null;
+            cloudRuntime.workspaceGeneration++;
+            appState.repo = appState.probe ? appState.probe.host.repo : null;
+            refreshPlanListMeta().then(function () {
+              reloadProfileForCurrentScope({ syncIfAccount: false });
+              showToast("已在其他标签页退出账号，已切回本机计划", { tone: "info" });
+              openPlanPicker();
+            });
+          }
+          renderAccountChip();
+        });
+        return;
+      }
+      if (msg.kind === "auth_session_updated" && cloudRuntime.account) {
+        cloudRuntime.account.handleExternalAuthEvent(msg);
+        return;
+      }
+      if (msg.kind === "plan_saved" && isAccountWorkspace() && msg.owner === cloudRuntime.owner) {
+        if (appState.ctx && !appState.ctx.store.isLegacy && appState.ctx.id === msg.planId && msg.localRev > appState.ctx.store.instance.revision) {
+          var busyExternal = appState.ctx.store.dirty || isUserCurrentlyEditing() || hasActiveTimerRunning() || ($("modal-root") && !$("modal-root").hidden);
+          if (!busyExternal) {
+            loadAndActivateTarget(msg.planId).then(function () {
+              showToast("另一个窗口已更新此账号计划，已自动刷新", { tone: "info" });
+            });
+          } else {
+            showToast("另一个窗口已更新此计划，完成当前操作后再查看", { tone: "warn", persist: true });
+          }
+        }
+      }
+    });
 
     // Multi-plan sidebar triggers
+    if ($("btn-profile-avatar")) $("btn-profile-avatar").addEventListener("click", function () {
+      var trigger = $("btn-profile-avatar");
+      var wasDrawer = document.body.classList.contains("drawer-open");
+      setDrawer(false);
+      openProfileModal(wasDrawer ? ($("btn-menu") || trigger) : trigger);
+    });
+    if ($("btn-profile-name")) $("btn-profile-name").addEventListener("click", function () {
+      var trigger = $("btn-profile-name");
+      var wasDrawer = document.body.classList.contains("drawer-open");
+      setDrawer(false);
+      openProfileModal(wasDrawer ? ($("btn-menu") || trigger) : trigger);
+    });
     if ($("btn-plans")) $("btn-plans").addEventListener("click", function () { setDrawer(false); openPlanPicker(); });
     if ($("btn-manage-plans")) $("btn-manage-plans").addEventListener("click", function () { setDrawer(false); openPlanPicker(); });
     if ($("btn-new-plan")) $("btn-new-plan").addEventListener("click", function () { setDrawer(false); startNewPlanFlow(); });
+    if ($("btn-account")) $("btn-account").addEventListener("click", function () {
+      var trigger = $("btn-account");
+      setDrawer(false);
+      openAccountModal(null, trigger);
+    });
+    if ($("btn-growth")) $("btn-growth").addEventListener("click", function () {
+      var wasDrawer = document.body.classList.contains("drawer-open");
+      var trigger = wasDrawer ? ($("btn-menu") || $("btn-growth")) : $("btn-growth");
+      setDrawer(false);
+      openGrowthModal(trigger);
+    });
+    if ($("btn-growth-toggle")) $("btn-growth-toggle").addEventListener("click", function () {
+      toggleGrowthPureMode(true);
+    });
+    if ($("btn-growth-restore")) $("btn-growth-restore").addEventListener("click", function () {
+      toggleGrowthPureMode(false);
+    });
+
+    // Legacy Feishu team nickname suggestion button (fills draft only — does NOT dispatch change or write feishu-config!)
+    if ($("view-root")) {
+      $("view-root").addEventListener("click", function (ev) {
+        var sBtn = ev.target && ev.target.closest ? ev.target.closest('[data-profile-suggest="team"]') : null;
+        if (!sBtn) return;
+        var sug = resolveMemberSuggestion($("team-member-name") ? $("team-member-name").value : "", "");
+        if (!sug || !$("team-member-name")) return;
+        $("team-member-name").value = sug;
+        sBtn.parentNode && (sBtn.parentNode.hidden = true);
+        var box = $("team-card-preview");
+        if (box && store && isRouteBMode()) {
+          var mLive = S.computeMetrics(store.state);
+          var tLive = buildTeamDailySummary(store.state, mLive);
+          tLive.memberName = sug.slice(0, 32);
+          box.innerHTML = renderTeamCardPreviewHtml(tLive);
+        }
+        $("team-member-name").focus();
+      });
+    }
 
     // Dedicated plan template/text import input (strictly separate from #file-import backup restore!)
     if ($("file-plan-import")) {
@@ -5303,27 +6199,80 @@
     if (wallInput) {
       wallInput.addEventListener("change", function (e) {
         var file = e.target.files && e.target.files[0];
+        wallInput.value = "";
         if (!file) return;
-        var reader = new FileReader();
-        reader.onload = function () {
+        var myUploadSeq = ++wallpaperUploadSeq;
+        if (file.size > 10 * 1024 * 1024) {
+          showToast("图片超过 10 MB 上限，请换一张小一点的图片", { tone: "danger", persist: true });
+          return;
+        }
+        var readBufP = typeof file.arrayBuffer === "function"
+          ? file.arrayBuffer()
+          : new Promise(function (resolve, reject) {
+              var fr = new FileReader();
+              fr.onload = function () { resolve(fr.result); };
+              fr.onerror = function () { reject(new Error("read error")); };
+              fr.readAsArrayBuffer(file);
+            });
+        readBufP.then(function (ab) {
+          if (myUploadSeq !== wallpaperUploadSeq) return;
+          var bytes = new Uint8Array(ab);
+          if (S && typeof S.inspectImageBinaryHeader === "function") {
+            var hdr = S.inspectImageBinaryHeader(bytes, file.type || "");
+            if (!hdr || !hdr.ok) {
+              showToast((hdr && hdr.error) || "图片格式不受支持（仅支持静态 JPG/PNG/WebP，拒绝 SVG/动图）", { tone: "danger", persist: true });
+              return;
+            }
+            if ((hdr.width || 0) > 8192 || (hdr.height || 0) > 8192 || ((hdr.width || 0) * (hdr.height || 0)) > 20000000) {
+              showToast("图片分辨率超出限制（单边 ≤ 8192、总像素 ≤ 2000 万）", { tone: "danger", persist: true });
+              return;
+            }
+          }
+          var blobUrl = URL.createObjectURL(new Blob([bytes], { type: file.type || "image/jpeg" }));
           var img = new Image();
           img.onload = function () {
-            var maxSide = 1920;
-            var w = img.width, h = img.height;
-            if (w > maxSide || h > maxSide) {
-              var scale = maxSide / Math.max(w, h);
-              w = Math.round(w * scale);
-              h = Math.round(h * scale);
+            try { URL.revokeObjectURL(blobUrl); } catch (e2) {}
+            if (myUploadSeq !== wallpaperUploadSeq) return;
+            var origW = img.naturalWidth || img.width;
+            var origH = img.naturalHeight || img.height;
+            if (!origW || !origH || origW > 8192 || origH > 8192 || (origW * origH) > 20000000) {
+              showToast("图片尺寸超出限制，请更换图片", { tone: "danger", persist: true });
+              return;
             }
-            var c = document.createElement("canvas");
-            c.width = w; c.height = h;
-            c.getContext("2d").drawImage(img, 0, 0, w, h);
-            var dataUrl = c.toDataURL("image/webp", 0.80);
-            if (!dataUrl || dataUrl.indexOf("data:image/webp") !== 0) {
-              dataUrl = c.toDataURL("image/jpeg", 0.82);
+            // F14: Stepped resize (1920/1440/1080) x quality (0.80/0.68) enforcing <= 512 KiB binary cap
+            var sides = [1920, 1440, 1080];
+            var qualities = [0.80, 0.68];
+            var bestDataUrl = "";
+            for (var si = 0; si < sides.length && !bestDataUrl; si++) {
+              var maxSide = sides[si];
+              var w = origW, h = origH;
+              if (w > maxSide || h > maxSide) {
+                var scale = maxSide / Math.max(w, h);
+                w = Math.max(1, Math.round(w * scale));
+                h = Math.max(1, Math.round(h * scale));
+              }
+              var c = document.createElement("canvas");
+              c.width = w; c.height = h;
+              var g2d = c.getContext("2d");
+              if (!g2d) break;
+              g2d.drawImage(img, 0, 0, w, h);
+              for (var qi = 0; qi < qualities.length && !bestDataUrl; qi++) {
+                var q = qualities[qi];
+                var cand = c.toDataURL("image/webp", q);
+                if (!cand || cand.indexOf("data:image/webp") !== 0) {
+                  cand = c.toDataURL("image/jpeg", q);
+                }
+                if (validateCustomWallpaperDataUrl(cand, WALLPAPER_NEW_MAX_BYTES).ok) {
+                  bestDataUrl = cand;
+                }
+              }
+            }
+            if (!bestDataUrl) {
+              showToast("图片压缩后仍超过 512 KiB 上限，请换一张更简洁的图片", { tone: "danger", persist: true });
+              return;
             }
             var cur = loadAppearance();
-            cur.customBg = dataUrl;
+            cur.customBg = bestDataUrl;
             cur.customTone = SCROLL_THEMES[cur.theme].tone;
             if (saveAppearance(cur)) {
               applyAppearance(cur, false);
@@ -5331,10 +6280,16 @@
               showToast("已应用自选图片", { tone: "ok" });
             }
           };
-          img.onerror = function () { showToast("读不到图片，请换一张", { tone: "danger", persist: true }); };
-          img.src = String(reader.result || "");
-        };
-        reader.readAsDataURL(file);
+          img.onerror = function () {
+            try { URL.revokeObjectURL(blobUrl); } catch (e3) {}
+            if (myUploadSeq !== wallpaperUploadSeq) return;
+            showToast("读不到图片，请换一张静态 JPG/PNG/WebP", { tone: "danger", persist: true });
+          };
+          img.src = blobUrl;
+        }).catch(function () {
+          if (myUploadSeq !== wallpaperUploadSeq) return;
+          showToast("读取图片失败，请重试", { tone: "danger", persist: true });
+        });
       });
     }
 
@@ -5526,10 +6481,226 @@
     });
 
     // Main view click delegation
+    // F04: Allowlisted device-share settings handler BEFORE mode early-return (shared permission model with renderFeishuSettingsPanel)
+    function handleDeviceShareSettingsClick(e) {
+      var legacyMode = isLegacyMode();
+      if (e.target.id === "btn-close-fs-settings") {
+        if (legacyMode) {
+          ui.fsSettingsOpen = false;
+          render();
+          if ($("btn-toggle-fs-settings")) $("btn-toggle-fs-settings").focus({ preventScroll: true });
+        } else {
+          ui.gShareSettingsOpen = false;
+          render();
+          if ($("btn-g-share-settings")) $("btn-g-share-settings").focus({ preventScroll: true });
+        }
+        return true;
+      }
+
+      var cfgTab = e.target.closest("[data-fs-cfg-tab]");
+      if (cfgTab) {
+        var nextTab = cfgTab.getAttribute("data-fs-cfg-tab");
+        if (nextTab === "personal" && !legacyMode) return true;
+        if (nextTab === "team" || nextTab === "cloud" || (nextTab === "personal" && legacyMode)) {
+          ui.fsSettingsTab = nextTab;
+          render();
+        }
+        return true;
+      }
+
+      if (e.target.id === "btn-cfg-save-cloud") {
+        var existingRelay = loadCloudRelay();
+        var rawUrl = ($("cfg-cloud-url") && $("cfg-cloud-url").value || "").trim();
+        var parsedUrl = parseCloudRelayUrl(rawUrl);
+        var cTokInput = ($("cfg-cloud-token") && $("cfg-cloud-token").value || "").trim();
+        if (!parsedUrl.ok) {
+          ui.fsSettingsLogTone = "danger";
+          ui.fsSettingsLog = parsedUrl.error || "请填写有效的 HTTPS 服务地址（例如 https://xxx.workers.dev）";
+          render();
+          if ($("cfg-cloud-url")) $("cfg-cloud-url").focus();
+          return true;
+        }
+        // F13: Changing any URL component clears prior token reference & requires explicit re-entry
+        var sameTarget = existingRelay.url && existingRelay.url === parsedUrl.normalized;
+        var cTok = cTokInput || (sameTarget ? existingRelay.token : "");
+        if (!cTok) {
+          ui.fsSettingsLogTone = "danger";
+          ui.fsSettingsLog = (!sameTarget && existingRelay.token)
+            ? "服务地址已变更，请重新输入新地址对应的访问口令（不会沿用旧地址口令）"
+            : "请填写访问口令";
+          if (!sameTarget && existingRelay.token) clearCloudRelayMemory();
+          render();
+          if ($("cfg-cloud-token")) $("cfg-cloud-token").focus();
+          return true;
+        }
+        var saveRes = saveCloudRelay(parsedUrl.normalized, cTok);
+        if (!saveRes.ok) {
+          ui.fsSettingsLogTone = "danger";
+          ui.fsSettingsLog = saveRes.error || "未能应用中转配置";
+          render();
+          return true;
+        }
+        var cMem = legacyMode ? (($("cfg-cloud-member") && $("cfg-cloud-member").value || "").trim()) : "";
+        if (legacyMode && cMem) store.mutate(function (st) { st.teamProfile.memberName = cMem.slice(0, 32); });
+        ui.fsSettingsLogTone = "ok";
+        ui.fsSettingsLog = "已应用到当前页面内存（退出账号或关闭页即清除，不落盘），现在可以点“测试连接”。";
+        showToast("已应用本次中转配置", { tone: "ok" });
+        render();
+        return true;
+      }
+
+      if (e.target.id === "btn-cfg-test-cloud") {
+        var capTest = captureShareContext(++relayTestReqSeq);
+        var rNow = loadCloudRelay();
+        var inputUrl = ($("cfg-cloud-url") && $("cfg-cloud-url").value || "").trim();
+        var rawTarget = inputUrl || rNow.url;
+        var parsedTarget = parseCloudRelayUrl(rawTarget);
+        var tokInput = ($("cfg-cloud-token") && $("cfg-cloud-token").value || "").trim();
+        if (!parsedTarget.ok) {
+          ui.fsSettingsLogTone = "warn";
+          ui.fsSettingsLog = parsedTarget.error || "请填写有效的服务地址后再测试。";
+          render();
+          return true;
+        }
+        // F13: NEVER send previous token to a different normalized origin/basePath!
+        var sameTargetTest = rNow.url && rNow.url === parsedTarget.normalized;
+        var tTok = tokInput || (sameTargetTest ? rNow.token : "");
+        if (!tTok) {
+          ui.fsSettingsLogTone = "warn";
+          ui.fsSettingsLog = (!sameTargetTest && rNow.token)
+            ? "地址与上次不同，请重新输入访问口令后再测试（已阻止携带旧口令）"
+            : "请填写访问口令后再测试。";
+          if (!sameTargetTest && rNow.token) clearCloudRelayMemory();
+          render();
+          return true;
+        }
+        if (capTest.isLegacy) ui.feishuBusy = "cloud_test";
+        else ui.gShareBusy = "cloud_test";
+        render();
+        fetch(parsedTarget.normalized + "/health", {
+          method: "GET",
+          redirect: "error",
+          headers: { "Authorization": "Bearer " + tTok }
+        })
+          .then(function (r) { return r.json(); })
+          .then(function (d) {
+            if (!isSameShareContext(capTest, relayTestReqSeq)) return;
+            if (capTest.isLegacy) ui.feishuBusy = "";
+            else ui.gShareBusy = "";
+            if (d && d.ok) {
+              ui.fsSettingsLogTone = d.webhookReady ? "ok" : "warn";
+              ui.fsSettingsLog = d.webhookReady
+                ? ("已连上中转，群机器人已设置" + (d.signed ? "（已设置签名）" : "") + "（测试成功不代表群里已收到消息）")
+                : "已连接，服务端还没设置群机器人";
+              showToast(d.webhookReady ? "已连上中转，群机器人已设置" : "已连接，服务端还没设置群机器人", { tone: d.webhookReady ? "ok" : "warn" });
+            } else {
+              ui.fsSettingsLogTone = "danger";
+              ui.fsSettingsLog = "请检查访问口令";
+              showToast("请检查访问口令", { tone: "danger" });
+            }
+            render();
+          })
+          .catch(function () {
+            if (!isSameShareContext(capTest, relayTestReqSeq)) return;
+            if (capTest.isLegacy) ui.feishuBusy = "";
+            else ui.gShareBusy = "";
+            ui.fsSettingsLogTone = "danger";
+            ui.fsSettingsLog = "无法连接或目标发生重定向，已中止测试";
+            render();
+          });
+        return true;
+      }
+
+      if (e.target.id === "btn-cfg-clear-cloud") {
+        clearCloudRelay();
+        ui.fsSettingsLogTone = "info";
+        ui.fsSettingsLog = "已清除当前页面内存中的中转口令";
+        showToast("已清除本次中转口令", { tone: "info" });
+        render();
+        return true;
+      }
+
+      if (e.target.id === "btn-cfg-clear-legacy-cloud") {
+        var clrRes = clearLegacyCloudRelayStorage();
+        ui.fsSettingsLogTone = clrRes.ok ? "info" : "danger";
+        ui.fsSettingsLog = clrRes.ok ? "已清除浏览器中旧版明文保存的中转记录" : (clrRes.error || "清除失败");
+        showToast(clrRes.ok ? "已清除旧版明文记录" : "清除失败，请手动清理站点数据", { tone: clrRes.ok ? "info" : "danger" });
+        render();
+        return true;
+      }
+
+      if (e.target.id === "btn-cfg-save-team-wh") {
+        var whPayload = {
+          action: "save_team_webhook",
+          groupName: ($("cfg-team-group") && $("cfg-team-group").value) || "",
+          webhookUrl: ($("cfg-team-wh-url") && $("cfg-team-wh-url").value) || "",
+          webhookSecret: ($("cfg-team-wh-sec") && $("cfg-team-wh-sec").value) || "",
+          clearSecret: !!($("cfg-team-clear-sec") && $("cfg-team-clear-sec").checked)
+        };
+        if (legacyMode && $("cfg-team-member")) {
+          whPayload.memberName = $("cfg-team-member").value || "";
+        }
+        submitFeishuSettings(whPayload);
+        return true;
+      }
+
+      if (e.target.id === "btn-cfg-clear-team-wh") {
+        submitFeishuSettings({ action: "clear_team_webhook" });
+        return true;
+      }
+
+      if (e.target.id === "btn-cfg-save-team-tbl") {
+        if (!legacyMode) return true;
+        submitFeishuSettings({
+          action: "save_team_table",
+          baseUrlOrToken: ($("cfg-team-base") && $("cfg-team-base").value) || "",
+          tableId: ($("cfg-team-tid") && $("cfg-team-tid").value) || ""
+        });
+        return true;
+      }
+
+      if (e.target.id === "btn-cfg-clear-team-tbl") {
+        if (!legacyMode) return true;
+        submitFeishuSettings({ action: "save_team_table", clear: true });
+        return true;
+      }
+
+      if (e.target.id === "btn-cfg-save-pers-base") {
+        if (!legacyMode) return true;
+        submitFeishuSettings({
+          action: "save_personal_base",
+          baseUrlOrToken: ($("cfg-pers-base") && $("cfg-pers-base").value) || "",
+          appUrlOrToken: ($("cfg-pers-app") && $("cfg-pers-app").value) || ""
+        });
+        return true;
+      }
+
+      if (e.target.id === "btn-cfg-save-pers-wh") {
+        if (!legacyMode) return true;
+        submitFeishuSettings({
+          action: "save_personal_webhook",
+          webhookUrl: ($("cfg-pers-wh-url") && $("cfg-pers-wh-url").value) || "",
+          webhookSecret: ($("cfg-pers-wh-sec") && $("cfg-pers-wh-sec").value) || ""
+        });
+        return true;
+      }
+
+      if (e.target.id === "btn-cfg-clear-pers-wh") {
+        if (!legacyMode) return true;
+        submitFeishuSettings({ action: "save_personal_webhook", clearUrl: true });
+        return true;
+      }
+
+      return false;
+    }
+
     var root = $("view-root");
     root.addEventListener("click", function (e) {
       if (appState.overlayMode) {
         if (handleOverlayClick(e)) return;
+      }
+      if (hasActivePlan() && handleDeviceShareSettingsClick(e)) {
+        return;
       }
       if (hasActivePlan() && (isGenericMode() || (isRouteBMode() && !isLegacyMode() && store.state.activeView === "feishu"))) {
         if (handleGenericClick(e)) return;
@@ -5635,80 +6806,12 @@
         var pMode = preset.getAttribute("data-preset-mode");
         var pSec = Number(preset.getAttribute("data-preset-sec")) || 0;
         var pTrack = preset.getAttribute("data-preset-track");
+        var curTm = store.state.timer;
+        // F10 #1: Clicking the exact same active preset is a strict no-op (never resets!)
+        if (curTm.presetLabel === pLabel && curTm.mode === pMode && (Number(curTm.targetSeconds) || 0) === pSec) {
+          return;
+        }
         var applyPresetSwitch = function () {
-          ui.deskTimerFinished = false;
-          store.mutate(function (st) {
-            st.timer.running = false;
-            st.timer.startedAt = null;
-            st.timer.accumulatedSec = 0;
-            st.timer.presetLabel = pLabel;
-            st.timer.mode = pMode;
-            st.timer.targetSeconds = pSec;
-            st.timer.track = pTrack || st.timer.track;
-          });
-        };
-        var curElapsed = getTimerElapsedSeconds(store.state.timer);
-        if (curElapsed > 0 && store.state.timer.presetLabel !== pLabel) {
-          openModal(
-            "切换计时模式会清空本轮计时吗？",
-            "<p>当前已计时 <strong>" + esc(formatHms(curElapsed)) + "</strong> 尚未记入。切换到「" + esc(presetDisplay(pLabel)) + "」会清零本轮计时。</p>",
-            [
-              { label: "取消", cls: "btn-secondary", defaultFocus: true },
-              { label: "清空并切换", cls: "btn-primary", onClick: applyPresetSwitch }
-            ]
-          );
-          return;
-        }
-        applyPresetSwitch();
-        return;
-      }
-
-      if (e.target.id === "btn-timer-toggle") {
-        var willRun = !store.state.timer.running;
-        if (willRun) ui.deskTimerFinished = false;
-        store.mutate(function (st) {
-          if (st.timer.running) {
-            st.timer.accumulatedSec = getTimerElapsedSeconds(st.timer);
-            st.timer.running = false;
-            st.timer.startedAt = null;
-          } else {
-            st.timer.running = true;
-            st.timer.startedAt = Date.now();
-          }
-        });
-        showToast(willRun ? "计时中" : "已暂停", { target: "timer-feedback", tone: "info" });
-        return;
-      }
-
-      if (e.target.id === "btn-timer-reset") {
-        ui.deskTimerFinished = false;
-        store.mutate(function (st) {
-          st.timer.running = false;
-          st.timer.startedAt = null;
-          st.timer.accumulatedSec = 0;
-          st.timer.taskId = "";
-          st.timer.taskTitle = "";
-        });
-        showToast("已清空计时（未形成记录）", { target: "timer-feedback", tone: "info" });
-        return;
-      }
-
-      // Accurate timer commit: validate & commit FIRST, only reset timer on success!
-      if (e.target.id === "btn-timer-commit") {
-        var elapsed = getTimerElapsedSeconds(store.state.timer);
-        if (elapsed < 60) {
-          var leftSec = Math.max(1, 60 - elapsed);
-          showToast("还差 " + leftSec + " 秒满 1 分钟（也可改用手动记录）", { target: "timer-feedback", tone: "warn" });
-          return;
-        }
-        var hrs = Math.max(0.02, Math.round((elapsed / 3600) * 100) / 100);
-        var trk = store.state.timer.track;
-        var lbl = presetDisplay(store.state.timer.presetLabel);
-        var tTitle = store.state.timer.taskTitle || "";
-        var noteStr = tTitle
-          ? ("计时 · " + tTitle + "（" + Math.round(elapsed / 60) + " 分钟）")
-          : ("计时 · " + lbl + "（" + Math.round(elapsed / 60) + " 分钟）");
-        if (addTimeLog(trk, hrs, noteStr, null, "timer-feedback")) {
           ui.deskTimerFinished = false;
           store.mutate(function (st) {
             st.timer.running = false;
@@ -5716,8 +6819,48 @@
             st.timer.accumulatedSec = 0;
             st.timer.taskId = "";
             st.timer.taskTitle = "";
+            st.timer.presetLabel = pLabel;
+            st.timer.mode = pMode;
+            st.timer.targetSeconds = pSec;
+            st.timer.track = pTrack || st.timer.track;
           });
-        }
+        };
+        guardTimerBeforeChange({
+          verb: "切换模式",
+          actionDesc: "切换到「" + presetDisplay(pLabel) + "」",
+          onSwitch: applyPresetSwitch
+        });
+        return;
+      }
+
+      if (e.target.id === "btn-timer-toggle") {
+        toggleTimerRunning();
+        return;
+      }
+
+      if (e.target.id === "btn-timer-reset") {
+        guardTimerBeforeChange({
+          verb: "重置",
+          hideSave: true,
+          actionDesc: "清空当前计时",
+          onSwitch: function () {
+            ui.deskTimerFinished = false;
+            store.mutate(function (st) {
+              st.timer.running = false;
+              st.timer.startedAt = null;
+              st.timer.accumulatedSec = 0;
+              st.timer.taskId = "";
+              st.timer.taskTitle = "";
+            });
+            showToast("已清空计时（未形成记录）", { target: "timer-feedback", tone: "info" });
+          }
+        });
+        return;
+      }
+
+      // Accurate atomic timer commit: single mutate + flushAndConfirm!
+      if (e.target.id === "btn-timer-commit") {
+        commitRouteBTimer();
         return;
       }
 
@@ -5764,6 +6907,7 @@
           openIronLawModal(tid, taskDisplayTitle(taskObj));
           return;
         }
+        registerGrowthIntent("task", capBtn, { eligible: true });
         store.mutate(function (st) {
           st.tasks[tid].status = nxt;
           st.tasks[tid].updatedAt = new Date().toISOString();
@@ -5998,13 +7142,6 @@
         return;
       }
 
-      if (e.target.id === "btn-close-fs-settings") {
-        ui.fsSettingsOpen = false;
-        render();
-        if ($("btn-toggle-fs-settings")) $("btn-toggle-fs-settings").focus({ preventScroll: true });
-        return;
-      }
-
       if (e.target.id === "btn-open-team-settings") {
         ui.fsSettingsOpen = true;
         ui.fsSettingsTab = (ui.feishu.available || hasAndroidNative()) ? "team" : "cloud";
@@ -6018,149 +7155,6 @@
         ui.fsSettingsTab = "cloud";
         render();
         jumpTo(root.querySelector(".settings-panel"));
-        return;
-      }
-
-      if (e.target.id === "btn-cfg-save-cloud") {
-        var existingRelay = loadCloudRelay();
-        var cUrl = ($("cfg-cloud-url") && $("cfg-cloud-url").value || "").trim();
-        var cTokInput = ($("cfg-cloud-token") && $("cfg-cloud-token").value || "").trim();
-        var cTok = cTokInput || existingRelay.token;
-        var cMem = ($("cfg-cloud-member") && $("cfg-cloud-member").value || "").trim();
-        if (!isValidCloudUrl(cUrl)) {
-          ui.fsSettingsLogTone = "danger";
-          ui.fsSettingsLog = "请填写有效的服务地址（例如 https://xxx.workers.dev）";
-          render();
-          if ($("cfg-cloud-url")) $("cfg-cloud-url").focus();
-          return;
-        }
-        if (!cTok) {
-          ui.fsSettingsLogTone = "danger";
-          ui.fsSettingsLog = "请填写访问口令";
-          render();
-          if ($("cfg-cloud-token")) $("cfg-cloud-token").focus();
-          return;
-        }
-        saveCloudRelay(cUrl, cTok);
-        if (cMem) store.mutate(function (st) { st.teamProfile.memberName = cMem; });
-        ui.fsSettingsLogTone = "ok";
-        ui.fsSettingsLog = "已保存到本浏览器（不随学习备份导出），现在可以点“测试连接”。";
-        showToast("已保存到本浏览器", { tone: "ok" });
-        render();
-        return;
-      }
-
-      if (e.target.id === "btn-cfg-test-cloud") {
-        var rNow = loadCloudRelay();
-        var tUrl = normalizeCloudUrl(($("cfg-cloud-url") && $("cfg-cloud-url").value) || rNow.url);
-        var tTok = (($("cfg-cloud-token") && $("cfg-cloud-token").value) || rNow.token || "").trim();
-        if (!isValidCloudUrl(tUrl)) {
-          ui.fsSettingsLogTone = "warn";
-          ui.fsSettingsLog = "请填写有效的服务地址后再测试。";
-          render();
-          return;
-        }
-        if (!tTok) {
-          ui.fsSettingsLogTone = "warn";
-          ui.fsSettingsLog = "请填写访问口令后再测试。";
-          render();
-          return;
-        }
-        ui.feishuBusy = "cloud_test";
-        render();
-        fetch(tUrl + "/health", { headers: { "Authorization": "Bearer " + tTok } })
-          .then(function (r) { return r.json(); })
-          .then(function (d) {
-            ui.feishuBusy = "";
-            if (d.ok) {
-              ui.fsSettingsLogTone = d.webhookReady ? "ok" : "warn";
-              ui.fsSettingsLog = d.webhookReady
-                ? ("已连上中转，群机器人已设置" + (d.signed ? "（已设置签名）" : "") + "（测试成功不代表群里已收到消息）")
-                : "已连接，服务端还没设置群机器人";
-              showToast(d.webhookReady ? "已连上中转，群机器人已设置" : "已连接，服务端还没设置群机器人", { tone: d.webhookReady ? "ok" : "warn" });
-            } else {
-              ui.fsSettingsLogTone = "danger";
-              ui.fsSettingsLog = "请检查访问口令";
-              showToast("请检查访问口令", { tone: "danger" });
-            }
-            render();
-          })
-          .catch(function () {
-            ui.feishuBusy = "";
-            ui.fsSettingsLogTone = "danger";
-            ui.fsSettingsLog = "无法连接，请检查地址和网络";
-            render();
-          });
-        return;
-      }
-
-      if (e.target.id === "btn-cfg-clear-cloud") {
-        clearCloudRelay();
-        ui.fsSettingsLogTone = "info";
-        ui.fsSettingsLog = "中转设置已移除（仅影响当前浏览器）";
-        showToast("中转设置已移除", { tone: "info" });
-        render();
-        return;
-      }
-
-      var cfgTab = e.target.closest("[data-fs-cfg-tab]");
-      if (cfgTab) {
-        ui.fsSettingsTab = cfgTab.getAttribute("data-fs-cfg-tab");
-        render();
-        return;
-      }
-
-      if (e.target.id === "btn-cfg-save-team-wh") {
-        submitFeishuSettings({
-          action: "save_team_webhook",
-          memberName: ($("cfg-team-member") && $("cfg-team-member").value) || "",
-          groupName: ($("cfg-team-group") && $("cfg-team-group").value) || "",
-          webhookUrl: ($("cfg-team-wh-url") && $("cfg-team-wh-url").value) || "",
-          webhookSecret: ($("cfg-team-wh-sec") && $("cfg-team-wh-sec").value) || "",
-          clearSecret: !!($("cfg-team-clear-sec") && $("cfg-team-clear-sec").checked)
-        });
-        return;
-      }
-
-      if (e.target.id === "btn-cfg-clear-team-wh") {
-        submitFeishuSettings({ action: "clear_team_webhook" });
-        return;
-      }
-
-      if (e.target.id === "btn-cfg-save-team-tbl") {
-        submitFeishuSettings({
-          action: "save_team_table",
-          baseUrlOrToken: ($("cfg-team-base") && $("cfg-team-base").value) || "",
-          tableId: ($("cfg-team-tid") && $("cfg-team-tid").value) || ""
-        });
-        return;
-      }
-
-      if (e.target.id === "btn-cfg-clear-team-tbl") {
-        submitFeishuSettings({ action: "save_team_table", clear: true });
-        return;
-      }
-
-      if (e.target.id === "btn-cfg-save-pers-base") {
-        submitFeishuSettings({
-          action: "save_personal_base",
-          baseUrlOrToken: ($("cfg-pers-base") && $("cfg-pers-base").value) || "",
-          appUrlOrToken: ($("cfg-pers-app") && $("cfg-pers-app").value) || ""
-        });
-        return;
-      }
-
-      if (e.target.id === "btn-cfg-save-pers-wh") {
-        submitFeishuSettings({
-          action: "save_personal_webhook",
-          webhookUrl: ($("cfg-pers-wh-url") && $("cfg-pers-wh-url").value) || "",
-          webhookSecret: ($("cfg-pers-wh-sec") && $("cfg-pers-wh-sec").value) || ""
-        });
-        return;
-      }
-
-      if (e.target.id === "btn-cfg-clear-pers-wh") {
-        submitFeishuSettings({ action: "save_personal_webhook", clearUrl: true });
         return;
       }
 
@@ -6449,7 +7443,27 @@
         store.uiMutate(function (st) { st.selectedDate = el.value; });
         return;
       }
-      if (el.id === "timer-track") { store.mutate(function (st) { st.timer.track = el.value; }); return; }
+      if (el.id === "timer-track") {
+        var nextTrk = el.value;
+        var oldTrk = store.state.timer.track;
+        if (nextTrk === oldTrk) return;
+        guardTimerBeforeChange({
+          verb: "换方向",
+          actionDesc: "切换计时方向到「" + trackDisplay(nextTrk).name + "」",
+          onCancel: function () { render(); },
+          onSwitch: function () {
+            store.mutate(function (st) {
+              st.timer.running = false;
+              st.timer.startedAt = null;
+              st.timer.accumulatedSec = 0;
+              st.timer.taskId = "";
+              st.timer.taskTitle = "";
+              st.timer.track = nextTrk;
+            });
+          }
+        });
+        return;
+      }
 
       if (el.hasAttribute("data-d1-id")) {
         var gId = el.getAttribute("data-d1-id");
@@ -6478,6 +7492,7 @@
 
       if (el.hasAttribute("data-exam-done")) {
         var exId = el.getAttribute("data-exam-done");
+        registerGrowthIntent("exam", el, { eligible: !!el.checked });
         store.mutate(function (st) { st.exams[exId].completed = !!el.checked; });
         return;
       }
@@ -6485,6 +7500,7 @@
       if (el.hasAttribute("data-exam-field")) {
         var parts = el.getAttribute("data-exam-field").split(":");
         var eid = parts[0], field = parts[1];
+        registerGrowthIntent("exam", el, { eligible: field === "bodyMinutes" || field === "checkMinutes" || field === "date" });
         commitField(function (st) {
           if (field === "bodyMinutes" || field === "checkMinutes" || field === "objectiveScore") {
             st.exams[eid][field] = el.value === "" ? null : Number(el.value);
@@ -6497,12 +7513,14 @@
 
       if (el.hasAttribute("data-exam-flag")) {
         var fp = el.getAttribute("data-exam-flag").split(":");
+        registerGrowthIntent("exam", el, { eligible: true });
         store.mutate(function (st) { st.exams[fp[0]][fp[1]] = !!el.checked; });
         return;
       }
 
       if (el.hasAttribute("data-exam-sg")) {
         var sp = el.getAttribute("data-exam-sg").split(":");
+        registerGrowthIntent("exam", el, { eligible: !!el.checked });
         store.mutate(function (st) { st.exams[sp[0]].submitChecklist[sp[1]] = !!el.checked; });
         return;
       }
@@ -6515,6 +7533,7 @@
 
       if (el.hasAttribute("data-mk-toggle")) {
         var mid = el.getAttribute("data-mk-toggle");
+        registerGrowthIntent("mistake", el, { eligible: !!el.checked });
         store.mutate(function (st) {
           st.mistakes.forEach(function (x) { if (x.id === mid) x.mastered = !!el.checked; });
         });
@@ -6558,17 +7577,17 @@
 
       if (el.id === "team-member-name") {
         if (!isLegacyMode()) return;
+        var capMem = captureShareContext(++feishuConfigReqSeq);
         var nextName = (el.value || "").trim().slice(0, 32);
-        store.state.teamProfile.memberName = nextName;
-        store._saveLocal();
-        store._scheduleDiskSync();
+        capMem.storeRef.mutate(function (st) { st.teamProfile.memberName = nextName; });
         if (ui.feishu.available) {
           fetch("./api/feishu/config", {
             method: "POST",
             headers: { "Content-Type": "application/json; charset=utf-8" },
             body: JSON.stringify({ memberName: nextName })
           }).then(function (r) { return r.json(); }).then(function (d) {
-            if (d.ok && d.config) { ui.feishu.config = d.config; }
+            if (!isSameShareContext(capMem, feishuConfigReqSeq)) return;
+            if (d && d.ok && d.config) { ui.feishu.config = d.config; }
           }).catch(function () {});
         }
         return;
@@ -6653,6 +7672,7 @@
   }
 
   function teardownCurrentContext() {
+    invalidateGrowthBinding();
     var prev = appState.ctx;
     if (!prev) return;
     if (ui.timerInterval) { clearInterval(ui.timerInterval); ui.timerInterval = null; }
@@ -6681,8 +7701,11 @@
     unsubs.push(store.subscribe(render));
     unsubs.push(store.subscribeStatus(renderStorageStatus));
 
+    var sc = getCurrentScope();
     var ctx = {
       id: id,
+      workspace: sc.workspace,
+      owner: sc.owner,
       epoch: appState.epoch,
       mode: compiledPlan.mode,
       plan: compiledPlan,
@@ -6700,18 +7723,37 @@
       store.state.activeView = "today";
     }
 
-    var ptrOk = S.setActivePointer(id);
-    if (!ptrOk) {
-      showToast("已经保存，下次请从「我的计划」打开", { tone: "warn" });
+    if (sc.workspace === "guest") {
+      var ptrOk = S.setActivePointer(id);
+      if (!ptrOk) {
+        showToast("已经保存，下次请从「我的计划」打开", { tone: "warn" });
+      }
+    } else if (cloudRuntime.ledger && sc.owner) {
+      cloudRuntime.activePlanId = id;
+      cloudRuntime.ledger.getProfile(sc.owner).then(function (prof) {
+        var nextProf = Object.assign({ owner: sc.owner, firstReviewVersion: 1 }, prof || {}, { activePlanId: id });
+        return cloudRuntime.ledger.putProfile(nextProf);
+      }).catch(function () {});
     }
 
-    global.__WORKBENCH__ = {
-      ctx: ctx,
-      store: store,
-      selfCheck: compiledPlan.capabilities.isRouteB ? S.runSelfCheck(compiledPlan.definition) : { ok: true, checks: 0, errors: [] }
-    };
+    // Spec 1.3: Never expose live account store or sensitive fields on window.__WORKBENCH__!
+    if (sc.workspace === "account") {
+      global.__WORKBENCH__ = {
+        workspace: "account",
+        planId: id,
+        mode: compiledPlan.mode,
+        selfCheck: compiledPlan.capabilities.isRouteB ? S.runSelfCheck(compiledPlan.definition) : { ok: true, checks: 0, errors: [] }
+      };
+    } else {
+      global.__WORKBENCH__ = {
+        ctx: ctx,
+        store: store,
+        selfCheck: compiledPlan.capabilities.isRouteB ? S.runSelfCheck(compiledPlan.definition) : { ok: true, checks: 0, errors: [] }
+      };
+    }
 
     ensureTimerTicker();
+    bindGrowthContext(ctx);
     render();
 
     // Only confirmed legacy context probes local topics & full Feishu status
@@ -6731,25 +7773,41 @@
       if (!leg || leg.status !== "present") {
         return Promise.reject(new Error("原版存档当前不可直接打开"));
       }
-      var reg = P.getRegisteredPlans();
-      var tplKey = (leg.originInfo && leg.originInfo.templateKey) || "route-b-140h";
-      var rawDef = reg[tplKey] || P.getBuiltinRouteB();
-      var compiled = P.compileRouteB(rawDef, { isLegacy: true, diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable) });
-      var localUi = (leg.effectiveSource === "disk" && leg.localRawObj) ? leg.localRawObj : null;
-      var legacyStore = new S.LegacyStore({
-        definition: rawDef,
-        initialState: leg.effectiveRawObj,
-        diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable),
-        diskRevision: leg.diskRevision || "",
-        localUiState: localUi
+      // Spec 3.1 #5: Always re-read fresh disk/local legacy state on activation!
+      return S.readFreshLegacy(appState.probe).then(function (fresh) {
+        var rawToUse = (fresh && fresh.ok && fresh.exists && fresh.rawObj) ? fresh.rawObj : leg.effectiveRawObj;
+        var diskRevToUse = (fresh && fresh.ok && fresh.diskRevision) ? fresh.diskRevision : (leg.diskRevision || "");
+        if (fresh && fresh.ok && fresh.exists) {
+          leg.effectiveRawObj = rawToUse;
+          leg.diskRevision = diskRevToUse;
+        }
+        var reg = P.getRegisteredPlans();
+        var tplKey = (leg.originInfo && leg.originInfo.templateKey) || "route-b-140h";
+        var rawDef = reg[tplKey] || P.getBuiltinRouteB();
+        var compiled = P.compileRouteB(rawDef, { isLegacy: true, diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable) });
+        var localUi = (leg.effectiveSource === "disk" && leg.localRawObj) ? leg.localRawObj : null;
+        var linkedOwner = (cloudRuntime.legacyLink && cloudRuntime.legacyLink.owner && cloudRuntime.owner && cloudRuntime.legacyLink.owner === cloudRuntime.owner) ? cloudRuntime.legacyLink.owner : null;
+        var linkedPid = linkedOwner ? cloudRuntime.legacyLink.planId : null;
+        var legacyStore = new S.LegacyStore({
+          definition: rawDef,
+          initialState: rawToUse,
+          diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable),
+          diskExists: !!(fresh && fresh.ok ? fresh.exists : (leg.diskStatus === "present")),
+          diskRevision: diskRevToUse,
+          initialLocalRaw: (leg && typeof leg.localRawText === "string") ? leg.localRawText : null,
+          localUiState: localUi,
+          linkedCloudOwner: linkedOwner,
+          linkedCloudPlanId: linkedPid
+        });
+        activateContext(legacyStore, compiled, "legacy", urlViewIntent);
+        return appState.ctx;
       });
-      activateContext(legacyStore, compiled, "legacy", urlViewIntent);
-      return Promise.resolve(appState.ctx);
     }
 
     if (!appState.repo || appState.repo.readOnlyUnavailable) {
       return Promise.reject(new Error("当前环境无法读取计划库"));
     }
+    var sc = getCurrentScope();
     return appState.repo.read(targetId).then(function (inst) {
       var val = P.validatePlan(inst.plan);
       if (!val.ok || !val.plan) {
@@ -6767,7 +7825,7 @@
         orphans = r.orphans;
       }
       inst.progress = progress;
-      var instStore = new S.InstanceStore({ instance: inst, compiled: compiled, repo: appState.repo, orphans: orphans });
+      var instStore = new S.InstanceStore({ instance: inst, compiled: compiled, repo: appState.repo, orphans: orphans, scope: sc });
       activateContext(instStore, compiled, inst.id, urlViewIntent);
       return appState.ctx;
     });
@@ -6779,7 +7837,7 @@
       showToast("当前操作完成后再切换", { tone: "warn" });
       return Promise.resolve(false);
     }
-    if (appState.ctx && appState.ctx.id === targetId && !appState.overlayMode) {
+    if (isSameScopedPlan(targetId) && !appState.overlayMode) {
       return Promise.resolve(true);
     }
 
@@ -6788,11 +7846,7 @@
       var activeEl = document.activeElement;
       if (activeEl && activeEl.matches("input, textarea, select")) { try { activeEl.blur(); } catch (e) {} }
 
-      var flushPrev = store
-        ? (store.isLegacy
-            ? store.flushNow().then(function (ok) { return { ok: !!ok, message: store.saveError || "保存原计划失败" }; })
-            : store.flushNow().then(function (r) { return (r === true || (r && r.ok)) ? { ok: true } : { ok: false, message: (r && r.message) || "保存原计划失败" }; }))
-        : Promise.resolve({ ok: true });
+      var flushPrev = store ? S.flushAndConfirm(store) : Promise.resolve({ ok: true });
 
       return flushPrev.then(function (res) {
         if (!res.ok) {
@@ -6966,6 +8020,44 @@
         return;
       }
 
+      // Legacy v2 backup: in account mode import as an isolated new built-in copy (never mutates guest legacy or acquires personal 6-table auth!)
+      if (isAccountWorkspace()) {
+        openModal(
+          "将这份寒假备份导入为账号副本吗？",
+          '<p style="margin:0 0 8px;">当前在账号工作区，导入会创建一个独立的内置示范副本（全新编号，不改动本机原版存档，也不带入飞书个人表绑定）。</p>' +
+          '<ul class="phase-bullets">' +
+            '<li>学习记录：<strong>' + cls.summary.logsCount + ' 条</strong>（计入目标 <strong>' + cls.summary.committedLogged + ' 小时</strong>）</li>' +
+            '<li>错题记录：<strong>' + cls.summary.mistakesCount + ' 条</strong> · 独立完成任务：<strong>' + cls.summary.doneTasks + ' 项</strong></li>' +
+          '</ul>',
+          [
+            { label: "取消", cls: "btn-secondary", defaultFocus: true },
+            { label: "创建账号副本", cls: "btn-primary", keepOpen: true, onClick: function (btn) {
+              btn.disabled = true; btn.textContent = "正在创建…";
+              var refPlan = { kind: "study-plan", schemaVersion: 1, mode: "builtin", templateId: "route-b-140h", revision: P.getBuiltinRevision("route-b-140h") || "2026-12-26" };
+              var existingSet = Object.create(null);
+              (appState.planItems || []).forEach(function (x) { existingSet[x.id] = true; });
+              var cleanProg = S.normalizeRouteB(cls.normalizedState, P.getBuiltinRouteB());
+              cleanProg.teamProfile = { memberName: "", lastPushAt: "" };
+              cleanProg.unlockedMocks = {};
+              cleanProg.feishuSync = S.createDefaultRouteBState(P.getBuiltinRouteB()).feishuSync;
+              var built = S.buildNewInstance(refPlan, existingSet, cleanProg);
+              appState.repo.create(built.instance, { origin: "import" }).then(function () {
+                closeModal();
+                refreshPlanListMeta().then(function () {
+                  requestSwitch(built.instance.id);
+                  showToast("已导入为独立的账号示范副本", { tone: "ok" });
+                });
+              }).catch(function (err) {
+                btn.disabled = false; btn.textContent = "重试";
+                $("modal-error").textContent = (err && err.message) || "保存副本失败";
+                $("modal-error").hidden = false;
+              });
+            }}
+          ]
+        );
+        return;
+      }
+
       // Legacy v2 backup: ONLY allowed to replace legacy archive (never overwrites a generic plan!)
       var warnHtml = cls.hadForceOpen ? '<div class="banner banner-warn" style="margin-top:8px;padding:8px 10px;">旧备份曾直接开放预研，恢复后按模考结果重算。</div>' : '';
       var isLegacyActive = isLegacyMode();
@@ -7020,6 +8112,52 @@
     if (!ctx || !ctx.store) return;
     var planTitle = ctx.plan.title;
     var logsCount = (ctx.store.state.timeLogs || []).length;
+
+    // Spec 3.4: Account plans default to "另开一份空白计划" (new ID) + optional verified cross-device reset!
+    if (isAccountWorkspace() && ctx.id !== "legacy") {
+      var syncSum = cloudRuntime.sync ? cloudRuntime.sync.getSummary() : null;
+      var pSt = syncSum && syncSum.plans ? syncSum.plans[ctx.id] : null;
+      var remoteRev = pSt && pSt.remoteRev ? pSt.remoteRev : 0;
+      var canCrossReset = !!(cloudRuntime.account && cloudRuntime.account.inspect().phase === "ready" && remoteRev >= 1);
+      openModal(
+        "重置「" + planTitle + "」的学习进度？",
+        '<p style="margin:0 0 8px;">这份计划已开启账号同步。推荐<strong>另开一份空白计划</strong>，原有 ' + logsCount + ' 条学习记录会完整保留。</p>' +
+        '<p class="muted" style="margin:0;">如果确实要清空这份计划在所有设备上的进度，必须联网并先保存可回读的恢复副本。</p>',
+        [
+          { label: "取消", cls: "btn-secondary" },
+          { label: "清空所有设备进度…", cls: "btn-danger", disabled: !canCrossReset, keepOpen: true, onClick: function () {
+            openAccountModal("confirm_reset_all", null, {
+              planId: ctx.id,
+              planTitle: planTitle,
+              logsCount: logsCount,
+              localRev: ctx.store.instance.revision,
+              remoteRev: remoteRev
+            });
+          }},
+          { label: "另开一份空白计划（推荐）", cls: "btn-primary", defaultFocus: true, keepOpen: true, onClick: function (btn) {
+            btn.disabled = true; btn.textContent = "正在创建…";
+            var copyPlan = JSON.parse(JSON.stringify(ctx.store.instance.plan));
+            if (copyPlan.mode === "generic") copyPlan.title = (copyPlan.title + "（新开始）").slice(0, 60);
+            var existingSet = Object.create(null);
+            (appState.planItems || []).forEach(function (x) { existingSet[x.id] = true; });
+            var built = S.buildNewInstance(copyPlan, existingSet);
+            appState.repo.create(built.instance, { origin: "fork" }).then(function () {
+              closeModal();
+              refreshPlanListMeta().then(function () {
+                requestSwitch(built.instance.id);
+                showToast("已另开一份空白计划，原进度保持不变", { tone: "ok" });
+              });
+            }).catch(function (err) {
+              btn.disabled = false; btn.textContent = "另开一份空白计划（推荐）";
+              $("modal-error").textContent = (err && err.message) || "创建失败";
+              $("modal-error").hidden = false;
+            });
+          }}
+        ]
+      );
+      return;
+    }
+
     openModal(
       "清空「" + planTitle + "」的学习进度吗？",
       '<p>将清空「<strong>' + esc(planTitle) + '</strong>」的 ' + logsCount + ' 条学习记录、任务状态和笔记，<strong>不会影响其他计划、三套画卷、设备设置或飞书原记录</strong>。清空前会自动保留一份可恢复副本（备份失败将中止清空）。</p>',
@@ -7271,7 +8409,7 @@
     var isBound = !!(tm && tm.taskId === t.id);
     var overdue = !done && t.due && t.due < gm.date;
     return (
-      '<div class="check-item' + (done ? ' is-done' : '') + (isFocusing ? ' is-focusing' : '') + '">' +
+      '<div class="check-item' + (done ? ' is-done' : '') + (isFocusing ? ' is-focusing' : '') + '" data-task-id="' + esc(t.id) + '">' +
         '<input type="checkbox" data-g-task-toggle="' + esc(t.id) + '" aria-label="' + esc("标记完成：" + t.title) + '"' + (done ? ' checked' : '') + '>' +
         '<div class="check-body">' +
           '<div class="check-title">' +
@@ -7464,7 +8602,7 @@
             plan.tracks.map(function (tr) { return '<option value="' + esc(tr.id) + '"' + (timer.trackId === tr.id ? ' selected' : '') + '>' + esc(tr.name) + '</option>'; }).join("") +
           '</select>' +
           '<button id="btn-g-timer-toggle" class="btn ' + (timer.running || elapsedSec < 60 ? 'btn-primary' : 'btn-secondary') + ' btn-sm" type="button"' + (!gm.inPlan ? ' disabled' : '') + '>' + (timer.running ? '暂停' : (elapsedSec > 0 ? '继续计时' : '开始计时')) + '</button>' +
-          '<button id="btn-timer-commit" class="btn ' + (!timer.running && elapsedSec >= 60 ? 'btn-primary' : 'btn-secondary') + ' btn-sm" type="button">保存 ' + elapsedMin + ' 分钟</button>' +
+          '<button id="btn-timer-commit" class="btn ' + (!timer.running && elapsedSec >= 60 ? 'btn-primary' : 'btn-secondary') + ' btn-sm" type="button">' + esc(genericTimerCommitLabel(elapsedSec)) + '</button>' +
           '<button id="btn-g-timer-reset" class="btn btn-ghost btn-sm" type="button">清空计时</button>' +
         '</div>' +
       '</section>';
@@ -7766,7 +8904,7 @@
             : '<div class="check-list">' + filtered.map(function (mk) {
                 var tp = mk.topicId ? plan.notebook.topicsById[mk.topicId] : null;
                 return (
-                  '<div class="check-item' + (mk.mastered ? ' is-done' : '') + '">' +
+                  '<div class="check-item' + (mk.mastered ? ' is-done' : '') + '" data-mistake-id="' + esc(mk.id) + '">' +
                     '<input type="checkbox" data-g-mk-toggle="' + esc(mk.id) + '"' + (mk.mastered ? ' checked' : '') + '>' +
                     '<div class="check-body">' +
                       '<div class="check-title">' + (tp ? ('<span class="badge" style="margin-right:6px;">' + esc(tp.name) + '</span>') : '') + esc(mk.title) + '</div>' +
@@ -7819,6 +8957,7 @@
       ui.gShareSummary = "";
       ui.gShareBlocker = "";
       ui.gShareEdited = { track: false, summary: false, blocker: false };
+      ui.gShareAttachGrowth = false;
       ui.gShareDrySnapshot = null;
     }
 
@@ -7832,12 +8971,66 @@
     };
   }
 
-  function makeShareSnapshotKey(ctx, summary, channel) {
-    return JSON.stringify([ctx.id, summary.date, channel, summary.memberName, summary.mainTrack, summary.effectiveHours, summary.completedSummary || "未填写", summary.blocker || "暂无"]);
+  function resolveShareGrowthAttachment(ctx, summary) {
+    var base = {
+      allowed: false,
+      active: false,
+      level: 0,
+      localRev: "",
+      composedText: summary.completedSummary,
+      overLimit: false,
+      errorMsg: ""
+    };
+    if (!G || !ctx || !ctx.store || ctx.id === "legacy" || (ctx.permissions && ctx.permissions.isLegacy)) {
+      return base;
+    }
+    if (growthRuntime.prefs.pure || !growthRuntime.binding || growthRuntime.binding.ctx !== ctx) {
+      return base;
+    }
+    if (summary.date !== S.todayIso()) return base;
+    var meta = S.readGrowthCommitMeta(ctx.store);
+    if (!meta.available || meta.dirty || meta.saveError || meta.hasConflict || meta.ackedSeq < meta.changeSeq) {
+      return base;
+    }
+    var view = growthRuntime.binding.lastView;
+    if (!view || view.quality !== "ok" || view.preview || !view.level || view.level.level < 1) {
+      return base;
+    }
+    base.allowed = true;
+    base.level = view.level.level;
+    base.localRev = String(meta.localRev || "");
+    if (!ui.gShareAttachGrowth) return base;
+
+    var comp = G.composeShareSummaryWithGrowth(summary.completedSummary, view.level.level);
+    base.active = true;
+    if (!comp.ok && comp.overLimit) {
+      base.overLimit = true;
+      base.errorMsg = "附上等级后完成摘要共 " + comp.length + " 字，超出 360 字上限；请先缩短原文或取消「这次附上等级」（不会截断原文）。";
+      return base;
+    }
+    base.composedText = comp.text;
+    return base;
+  }
+
+  function makeShareSnapshotKey(ctx, summary, channel, growthAtt) {
+    var ga = growthAtt || resolveShareGrowthAttachment(ctx, summary);
+    var finalCompleted = (ga && ga.active && !ga.overLimit) ? ga.composedText : (summary.completedSummary || "未填写");
+    var targetKey = channel === "cloud_relay" ? (relayRuntime.url || "") : "";
+    var baseKey = [ctx.id, summary.date, channel, targetKey, deviceShareSettingsGeneration, summary.memberName, summary.mainTrack, summary.effectiveHours, finalCompleted || "未填写", summary.blocker || "暂无"];
+    if (ga && ga.active) {
+      baseKey.push("growth", ctx.epoch, ga.level, ga.localRev, growthRuntime.prefs.pure ? 1 : 0);
+    }
+    return JSON.stringify(baseKey);
   }
 
   function renderGenericShareView(ctx, metrics) {
     var summary = buildSharedSummary(ctx, metrics);
+    var growthAtt = resolveShareGrowthAttachment(ctx, summary);
+    if (!growthAtt.allowed && ui.gShareAttachGrowth) {
+      ui.gShareAttachGrowth = false;
+      ui.gShareDrySnapshot = null;
+    }
+    var finalSummaryText = (growthAtt.active && !growthAtt.overLimit) ? growthAtt.composedText : summary.completedSummary;
     var dev = appState.deviceFeishu;
     var anSt = readAndroidNativeStatus();
     var cloudOk = !dev.available && !anSt && hasCloudRelay();
@@ -7853,13 +9046,13 @@
     }
 
     var activeCh = channelOptions.some(function (c) { return c.id === ui.gShareChannel; }) ? ui.gShareChannel : "";
-    var curSnapKey = activeCh ? makeShareSnapshotKey(ctx, summary, activeCh) : "";
-    var preflightValid = !!(activeCh && ui.gShareDrySnapshot && ui.gShareDrySnapshot === curSnapKey);
+    var curSnapKey = activeCh ? makeShareSnapshotKey(ctx, summary, activeCh, growthAtt) : "";
+    var preflightValid = !!(activeCh && !growthAtt.overLimit && ui.gShareDrySnapshot && ui.gShareDrySnapshot === curSnapKey);
 
     var previewText =
       "学习进度 · " + (summary.memberName || "待填名字") + "（" + summary.date + "）\n" +
       "学习方向：" + (summary.mainTrack || "综合练习") + " ｜ 计入时长：" + summary.effectiveHours + " 小时\n" +
-      "完成摘要：" + (summary.completedSummary || "（未填写）") + "\n" +
+      "完成摘要：" + (finalSummaryText || "（未填写）") + "\n" +
       "当前卡点：" + (summary.blocker || "暂无");
 
     return (
@@ -7878,19 +9071,32 @@
           renderFeishuSettingsPanel({ teamProfile: { memberName: "" } }, {
             available: dev.available, teamWebhookReady: dev.teamWebhookReady, teamWebhookSigned: dev.teamWebhookSigned,
             webhookReady: false, webhookSigned: false, auth: dev.auth, config: { baseBound: false, team: { groupName: dev.teamGroupName, tableBound: false } }
-          }, { baseBound: false, team: { groupName: dev.teamGroupName, tableBound: false } }, { groupName: dev.teamGroupName, tableBound: false }, ui.gShareBusy) +
+          }, { baseBound: false, team: { groupName: dev.teamGroupName, tableBound: false } }, { groupName: dev.teamGroupName, tableBound: false }, ui.gShareBusy, { allowLegacyPersonal: false }) +
         '</section>'
       ) : '') +
       '<section class="card">' +
         '<div class="card-header"><h2 class="card-title">今日 6 项脱敏进度</h2><button id="btn-g-import-daily-note" class="btn btn-ghost btn-sm" type="button">带入今天的小结</button></div>' +
         '<div class="grid-2" style="gap:10px;margin-bottom:10px;">' +
-          '<div class="field-group"><label class="field-label" for="g-share-member">群里显示的名字（发群必填）</label><input id="g-share-member" class="input input-sm" type="text" maxlength="32" value="' + esc(ui.gShareMember) + '" placeholder="例如：小王"></div>' +
+          '<div class="field-group"><label class="field-label" for="g-share-member">群里显示的名字（发群必填）</label><input id="g-share-member" class="input input-sm" type="text" maxlength="32" value="' + esc(ui.gShareMember) + '" placeholder="例如：小王">' +
+          (function () {
+            var gsug = resolveMemberSuggestion(ui.gShareMember, (ctx.store.state.teamProfile && ctx.store.state.teamProfile.memberName) || "");
+            return gsug ? ('<div class="profile-suggest-row"><button type="button" class="profile-suggest-btn" data-profile-suggest="gshare">使用用户名：' + esc(gsug) + '</button></div>') : "";
+          })() +
+          '</div>' +
           '<div class="field-group"><label class="field-label" for="g-share-track">学习方向（1–48 字）</label><input id="g-share-track" class="input input-sm" type="text" maxlength="48" value="' + esc(summary.mainTrack) + '"></div>' +
         '</div>' +
         '<div class="grid-2" style="gap:10px;margin-bottom:10px;">' +
           '<div class="field-group"><label class="field-label" for="g-share-summary">今日完成摘要（选填，不自动带入私人笔记）</label><textarea id="g-share-summary" class="textarea" maxlength="360" placeholder="写下想发给队友的简短摘要">' + esc(ui.gShareSummary) + '</textarea></div>' +
           '<div class="field-group"><label class="field-label" for="g-share-blocker">当前卡点（选填）</label><textarea id="g-share-blocker" class="textarea" maxlength="240" placeholder="不要填写本机路径、私密链接或内部 ID">' + esc(ui.gShareBlocker) + '</textarea></div>' +
         '</div>' +
+        (growthAtt.allowed ? (
+          '<div class="field-row" style="margin-bottom:10px;">' +
+            '<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;">' +
+              '<input id="chk-g-share-growth" type="checkbox"' + (ui.gShareAttachGrowth ? ' checked' : '') + '> 这次附上等级（仅追加「学习进阶 · 第 ' + growthAtt.level + ' 级」，默认关闭且不记住）' +
+            '</label>' +
+          '</div>'
+        ) : '') +
+        (growthAtt.overLimit ? '<div class="banner banner-danger" style="margin-bottom:10px;padding:8px 12px;font-size:12.5px;">' + esc(growthAtt.errorMsg) + '</div>' : '') +
         '<div class="team-card-preview" style="margin-bottom:10px;"><pre style="margin:0;white-space:pre-wrap;font-family:inherit;font-size:13px;">' + esc(previewText) + '</pre></div>' +
         '<div class="field-row" style="margin-bottom:10px;">' +
           '<label class="field-label" for="g-share-channel">发送渠道（本次会话有效）</label>' +
@@ -7902,11 +9108,11 @@
         '</div>' +
         (ui.gShareLog ? '<div class="banner banner-' + esc(ui.gShareLogTone) + '" style="margin-bottom:10px;padding:8px 12px;font-size:12.5px;">' + esc(ui.gShareLog) + '</div>' : '') +
         '<div class="field-row">' +
-          '<button id="btn-g-share-copy" class="btn btn-secondary btn-sm" type="button">复制 6 项摘要</button>' +
-          '<button id="btn-g-share-dry" class="btn btn-secondary btn-sm" type="button"' + (!activeCh || ui.gShareBusy ? ' disabled' : '') + '>' + (ui.gShareBusy === "dry" ? '预检中…' : '预检（不发送）') + '</button>' +
+          '<button id="btn-g-share-copy" class="btn btn-secondary btn-sm" type="button"' + (growthAtt.overLimit ? ' disabled' : '') + '>复制 6 项摘要</button>' +
+          '<button id="btn-g-share-dry" class="btn btn-secondary btn-sm" type="button"' + (!activeCh || growthAtt.overLimit || ui.gShareBusy ? ' disabled' : '') + '>' + (ui.gShareBusy === "dry" ? '预检中…' : '预检（不发送）') + '</button>' +
           '<button id="btn-g-share-send" class="btn btn-primary btn-sm" type="button"' + (!preflightValid || ui.gShareBusy ? ' disabled' : '') + '>' + (ui.gShareBusy === "send" ? '发送中…' : '确认发送到群（不写团队表）') + '</button>' +
         '</div>' +
-        '<p class="muted" style="font-size:12px;margin:8px 0 0;">发群前必须先通过预检；修改任何字段、日期或渠道后须重新预检。不包含计划标题、任务全文、成绩或错题。</p>' +
+        '<p class="muted" style="font-size:12px;margin:8px 0 0;">发群前必须先通过预检；修改任何字段、日期或渠道后须重新预检。不包含计划标题、任务全文、成绩或错题。发给队友和个人账号同步分开操作。</p>' +
       '</section>'
     );
   }
@@ -7914,14 +9120,31 @@
   function runGenericShare(dryRun) {
     var ctx = appState.ctx;
     if (!ctx || !ctx.store) return;
-    var capId = ctx.id, capEpoch = ctx.epoch;
+    var cap = captureShareContext(++genericShareReqSeq);
     var m = ctx.plan.mode === "generic" ? S.computeGenericMetrics(ctx.plan, ctx.store.state) : S.computeMetrics(ctx.store.state, DATA);
     var s = buildSharedSummary(ctx, m);
+    var growthAtt = resolveShareGrowthAttachment(ctx, s);
+    if (ui.gShareAttachGrowth && !growthAtt.allowed) {
+      ui.gShareAttachGrowth = false;
+      ui.gShareDrySnapshot = null;
+      ui.gShareLogTone = "warn";
+      ui.gShareLog = "进阶状态或日期已变化，已取消附带等级，请重新预检。";
+      render();
+      return;
+    }
+    if (growthAtt.overLimit) {
+      ui.gShareLogTone = "danger";
+      ui.gShareLog = growthAtt.errorMsg;
+      ui.gShareDrySnapshot = null;
+      render();
+      return;
+    }
+    var finalCompletedSummary = growthAtt.active ? growthAtt.composedText : s.completedSummary;
     var ch = ui.gShareChannel;
     if (!ch) { showToast("请先选择发送渠道", { tone: "warn" }); return; }
     if (!s.memberName) { showToast("请先填写群里显示的名字", { tone: "warn" }); if ($("g-share-member")) $("g-share-member").focus(); return; }
 
-    var combined = [s.memberName, s.mainTrack, s.completedSummary, s.blocker].join("\n");
+    var combined = [s.memberName, s.mainTrack, finalCompletedSummary, s.blocker].join("\n");
     var leak = P.testSensitiveText(combined);
     if (leak) {
       ui.gShareLogTone = "danger";
@@ -7931,10 +9154,10 @@
       return;
     }
 
-    var snapKey = makeShareSnapshotKey(ctx, s, ch);
+    var snapKey = makeShareSnapshotKey(ctx, s, ch, growthAtt);
     if (!dryRun && ui.gShareDrySnapshot !== snapKey) {
       ui.gShareLogTone = "warn";
-      ui.gShareLog = "内容或渠道已变化，请先重新预检再发送。";
+      ui.gShareLog = "内容、渠道或设备群设置已变化，请先重新预检再发送。";
       render();
       return;
     }
@@ -7945,7 +9168,7 @@
       date: s.date,
       mainTrack: s.mainTrack || "综合练习",
       effectiveHours: s.effectiveHours,
-      completedSummary: s.completedSummary || "未填写",
+      completedSummary: finalCompletedSummary || "未填写",
       blocker: s.blocker || "暂无",
       syncToTable: false,
       dryRun: !!dryRun
@@ -7959,8 +9182,18 @@
       req = callAndroidTeamPush(payload);
     } else if (ch === "cloud_relay") {
       var relay = loadCloudRelay();
-      req = fetch(normalizeCloudUrl(relay.url) + "/team/push", {
+      var parsedRelay = parseCloudRelayUrl(relay.url);
+      if (!parsedRelay.ok || !relay.token) {
+        ui.gShareBusy = "";
+        ui.gShareDrySnapshot = null;
+        ui.gShareLogTone = "warn";
+        ui.gShareLog = "中转配置或内存口令已失效，请重新配置后再试。";
+        render();
+        return;
+      }
+      req = fetch(parsedRelay.normalized + "/team/push", {
         method: "POST",
+        redirect: "error",
         headers: { "Content-Type": "application/json; charset=utf-8", "Authorization": "Bearer " + relay.token },
         body: JSON.stringify(payload)
       }).then(function (r) { return r.json(); });
@@ -7974,15 +9207,29 @@
     }
 
     req.then(function (d) {
-      if (!isCurrentEpoch(capId, capEpoch)) return;
+      if (!isSameShareContext(cap, genericShareReqSeq)) return;
       ui.gShareBusy = "";
+      if (deviceShareSettingsGeneration !== cap.devGen) {
+        ui.gShareDrySnapshot = null;
+        ui.gShareLogTone = "warn";
+        ui.gShareLog = "请求期间设备群设置已变更，旧结果已作废，请重新预检。";
+        render();
+        return;
+      }
       if (d && d.ok) {
         if (dryRun) {
           var chReady = ch === "lark_im" ? !!(d.imCheck && d.imCheck.ok) : !!d.webhookReady;
-          if (chReady) {
+          var recheckM = ctx.plan.mode === "generic" ? S.computeGenericMetrics(ctx.plan, ctx.store.state) : S.computeMetrics(ctx.store.state, DATA);
+          var recheckS = buildSharedSummary(ctx, recheckM);
+          var recheckKey = makeShareSnapshotKey(ctx, recheckS, ch, resolveShareGrowthAttachment(ctx, recheckS));
+          if (chReady && recheckKey === snapKey) {
             ui.gShareDrySnapshot = snapKey;
             ui.gShareLogTone = "ok";
             ui.gShareLog = "预检通过（未发送，不写团队表）：可点击「确认发送到群」。";
+          } else if (chReady) {
+            ui.gShareDrySnapshot = null;
+            ui.gShareLogTone = "warn";
+            ui.gShareLog = "预检期间内容已变化，请重新预检。";
           } else {
             ui.gShareDrySnapshot = null;
             ui.gShareLogTone = "warn";
@@ -7990,7 +9237,7 @@
           }
         } else {
           ui.gShareDrySnapshot = null;
-          ctx.store.mutate(function (st) {
+          cap.storeRef.mutate(function (st) {
             st.teamProfile.memberName = s.memberName;
             st.teamProfile.lastPushAt = d.lastPushAt || new Date().toISOString();
           });
@@ -8005,7 +9252,7 @@
       }
       render();
     }).catch(function () {
-      if (!isCurrentEpoch(capId, capEpoch)) return;
+      if (!isSameShareContext(cap, genericShareReqSeq)) return;
       ui.gShareBusy = "";
       ui.gShareDrySnapshot = null;
       ui.gShareLogTone = "danger";
@@ -8049,9 +9296,11 @@
     showToast(willStart ? "计时中" : "已暂停计时", { target: "timer-feedback", tone: "info" });
   }
 
-  function commitGenericTimer() {
+  function commitGenericTimer(onAfterSaved) {
     var ctx = appState.ctx;
-    if (!ctx || !ctx.store) return;
+    if (!ctx || !ctx.store || timerCommitInFlight) return;
+    var capCtx = ctx;
+    var capEpoch = appState.epoch;
     var tm = ctx.store.state.timer;
     var elapsedSec = getTimerElapsedSeconds(tm);
     var mins = S.roundElapsedSecondsToMinutes(elapsedSec);
@@ -8062,34 +9311,152 @@
     var today = S.todayIso();
     var startDate = (tm.date && P.isValidIsoDate(tm.date)) ? tm.date : today;
 
-    // Midnight rollover or > 1 day confirmation (Spec 2.3 & 3.3)
+    // F11: Multi-day dynamic row split for overnight, multi-day, or >1440m timers (strict integer sum conservation)
     if (startDate !== today || mins > 1440) {
-      var d1 = startDate;
-      var d2 = today;
-      var def1 = Math.min(mins, 1440);
-      var def2 = Math.max(0, mins - def1);
-      openModal(
+      var splitOpBase = pendingTimerOpId || S.generateId("l_");
+      pendingTimerOpId = splitOpBase;
+      var rangeDates = [];
+      var curD = startDate <= today ? startDate : today;
+      var endD = today >= startDate ? today : startDate;
+      for (var guardDay = 0; guardDay < 14 && curD <= endD; guardDay++) {
+        rangeDates.push(curD);
+        curD = addIsoDays(curD, 1);
+      }
+      if (rangeDates.length === 0) rangeDates = [today];
+      if (rangeDates.length === 1 && mins > 1440) {
+        var prevDay = addIsoDays(today, -1);
+        if (prevDay >= ctx.plan.start) rangeDates.unshift(prevDay);
+      }
+      var splitRows = [];
+      var remMins = mins;
+      for (var ri = 0; ri < rangeDates.length; ri++) {
+        var alloc = Math.min(remMins, 1440);
+        splitRows.push({ date: rangeDates[ri], minutes: alloc });
+        remMins -= alloc;
+      }
+      var overRangeCapacity = remMins > 0;
+
+      function renderSplitRowsHtml() {
+        var rowsHtml = splitRows.map(function (row, idx) {
+          return (
+            '<div class="field-row" data-split-row="' + idx + '" style="gap:8px;align-items:center;margin-bottom:6px;">' +
+              '<input type="date" class="input input-sm mono" data-split-date="' + idx + '" min="' + esc(ctx.plan.start) + '" max="' + esc(today) + '" value="' + esc(row.date) + '">' +
+              '<input type="number" class="input input-sm mono" data-split-mins="' + idx + '" min="0" max="1440" step="1" value="' + row.minutes + '" style="width:96px;" aria-label="分钟">' +
+              '<span class="muted" style="font-size:12px;">分钟</span>' +
+              (splitRows.length > 1 ? '<button type="button" class="btn btn-ghost btn-xs" data-split-del="' + idx + '">删</button>' : '') +
+            '</div>'
+          );
+        }).join("");
+        return (
+          '<p style="margin:0 0 8px;">本轮共计时 <strong>' + mins + ' 分钟</strong>（开始于 ' + esc(startDate) + '）。请按日期分配整数分钟数（日期不可重复、每日 ≤ 1440 分钟，合计须严格等于 <strong>' + mins + '</strong> 分钟）：</p>' +
+          (overRangeCapacity ? '<div class="banner banner-warn" style="padding:8px 10px;font-size:12px;margin-bottom:8px;">当前跨度内的默认行未能容纳全部 ' + mins + ' 分钟，请补充计划内其他日期行或点「取消」保留原计时再人工校正（不会自动截断）。</div>' : '') +
+          '<div id="g-split-rows-wrap">' + rowsHtml + '</div>' +
+          '<div class="field-row" style="margin-top:6px;">' +
+            '<button type="button" id="btn-g-split-add" class="btn btn-secondary btn-xs">＋ 添加日期行</button>' +
+            '<span id="g-split-sum" class="muted mono" style="font-size:12px;"></span>' +
+          '</div>'
+        );
+      }
+
+      function syncSplitUi() {
+        var wrap = $("g-split-rows-wrap");
+        var sumEl = $("g-split-sum");
+        if (!wrap) return;
+        var sum = splitRows.reduce(function (acc, r) { return acc + (Number.isInteger(r.minutes) ? r.minutes : 0); }, 0);
+        if (sumEl) {
+          sumEl.textContent = "当前合计：" + sum + " / " + mins + " 分钟" + (sum === mins ? "（吻合）" : "（差 " + (mins - sum) + " 分钟）");
+        }
+      }
+
+      function wireSplitModal() {
+        var body = $("modal-body");
+        if (!body) return;
+        body.innerHTML = renderSplitRowsHtml();
+        body.querySelectorAll("[data-split-date]").forEach(function (inp) {
+          inp.addEventListener("change", function () {
+            var idx = Number(inp.getAttribute("data-split-date"));
+            if (splitRows[idx]) splitRows[idx].date = inp.value;
+          });
+        });
+        body.querySelectorAll("[data-split-mins]").forEach(function (inp) {
+          inp.addEventListener("input", function () {
+            var idx = Number(inp.getAttribute("data-split-mins"));
+            if (splitRows[idx]) {
+              var v = parseInt(inp.value, 10);
+              splitRows[idx].minutes = Number.isInteger(v) ? v : 0;
+              syncSplitUi();
+            }
+          });
+        });
+        body.querySelectorAll("[data-split-del]").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            var idx = Number(btn.getAttribute("data-split-del"));
+            if (splitRows.length > 1) {
+              splitRows.splice(idx, 1);
+              wireSplitModal();
+            }
+          });
+        });
+        var addRowBtn = $("btn-g-split-add");
+        if (addRowBtn) {
+          addRowBtn.addEventListener("click", function () {
+            var used = {};
+            splitRows.forEach(function (r) { used[r.date] = true; });
+            var cand = today;
+            for (var k = 0; k < 30; k++) {
+              if (!used[cand] && cand >= ctx.plan.start) break;
+              cand = addIsoDays(cand, -1);
+            }
+            splitRows.push({ date: cand >= ctx.plan.start ? cand : today, minutes: 0 });
+            wireSplitModal();
+          });
+        }
+        syncSplitUi();
+      }
+
+      var splitGen = openModal(
         "确认跨日或长时计时拆分",
-        '<p style="margin:0 0 8px;">本轮共计时 <strong>' + mins + ' 分钟</strong>（开始于 ' + esc(d1) + '）。请确认拆分到各日期的分钟数（合计须等于 ' + mins + ' 分钟）：</p>' +
-        '<div class="grid-2" style="gap:8px;">' +
-          '<label class="field-group"><span class="field-label">' + esc(d1) + '（分钟）</span><input id="g-split-m1" type="number" min="0" max="1440" class="input input-sm mono" value="' + def1 + '"></label>' +
-          '<label class="field-group"><span class="field-label">' + esc(d2) + '（分钟）</span><input id="g-split-m2" type="number" min="0" max="1440" class="input input-sm mono" value="' + def2 + '"></label>' +
-        '</div>',
+        "",
         [
           { label: "取消", cls: "btn-secondary" },
-          { label: "确认保存全部", cls: "btn-primary", keepOpen: true, onClick: function () {
-            var m1 = parseInt(($("g-split-m1") && $("g-split-m1").value) || "0", 10);
-            var m2 = parseInt(($("g-split-m2") && $("g-split-m2").value) || "0", 10);
-            if (!Number.isInteger(m1) || !Number.isInteger(m2) || m1 < 0 || m2 < 0 || (m1 + m2) !== mins) {
-              $("modal-error").textContent = "两日分钟数之和必须严格等于 " + mins + " 分钟。";
+          { label: "确认保存全部", cls: "btn-primary", keepOpen: true, onClick: function (btn) {
+            if (timerCommitInFlight) return;
+            var seenDates = Object.create(null);
+            var sum = 0;
+            var entries = [];
+            for (var i = 0; i < splitRows.length; i++) {
+              var rd = String(splitRows[i].date || "").trim();
+              var rm = splitRows[i].minutes;
+              if (!P.isValidIsoDate(rd)) {
+                $("modal-error").textContent = "第 " + (i + 1) + " 行日期格式无效。";
+                $("modal-error").hidden = false;
+                return;
+              }
+              if (seenDates[rd]) {
+                $("modal-error").textContent = "日期 " + rd + " 重复，请合并到同一行。";
+                $("modal-error").hidden = false;
+                return;
+              }
+              seenDates[rd] = true;
+              if (!Number.isInteger(rm) || rm < 0 || rm > 1440) {
+                $("modal-error").textContent = rd + " 的分钟数必须为 0–1440 的整数。";
+                $("modal-error").hidden = false;
+                return;
+              }
+              sum += rm;
+              if (rm > 0) {
+                var suffix = String(entries.length + 1).padStart(2, "0");
+                var entryId = entries.length === 0 ? splitOpBase : (splitOpBase.slice(0, 32) + suffix);
+                entries.push({ id: entryId, date: rd, minutes: rm });
+              }
+            }
+            if (sum !== mins || entries.length === 0) {
+              $("modal-error").textContent = "各日分钟数之和必须严格等于 " + mins + " 分钟（当前 " + sum + " 分钟）。";
               $("modal-error").hidden = false;
               return;
             }
-            var entries = [];
-            if (m1 > 0) entries.push({ date: d1, minutes: m1 });
-            if (m2 > 0) entries.push({ date: d2, minutes: m2 });
-            for (var i = 0; i < entries.length; i++) {
-              var chk = S.validateNewGenericLog(ctx.plan, ctx.store.state, { date: entries[i].date, kind: "study", trackId: tm.trackId, taskId: tm.taskId, minutes: entries[i].minutes }, today);
+            for (var j = 0; j < entries.length; j++) {
+              var chk = S.validateNewGenericLog(ctx.plan, ctx.store.state, { date: entries[j].date, kind: "study", trackId: tm.trackId, taskId: tm.taskId, minutes: entries[j].minutes }, today);
               if (!chk.ok) {
                 $("modal-error").textContent = chk.error;
                 $("modal-error").hidden = false;
@@ -8098,21 +9465,47 @@
             }
             var nowIso = new Date().toISOString();
             var tObj = tm.taskId ? ctx.plan.tasksById[tm.taskId] : null;
-            ctx.store.mutate(function (st) {
+            timerCommitInFlight = true;
+            if (btn) btn.disabled = true;
+            registerGrowthIntent("time", $("btn-timer-commit"), { eligible: entries.some(function (ent) { return ent.date === today; }) });
+            var mutated = ctx.store.mutate(function (st) {
               entries.forEach(function (ent) {
-                st.timeLogs.push({
-                  id: S.generateId("l_"), date: ent.date, kind: "study", trackId: tm.trackId, taskId: tm.taskId || null,
-                  minutes: ent.minutes, note: tObj ? ("计时 · " + tObj.title) : "专注计时", createdAt: nowIso, updatedAt: nowIso
-                });
+                if (!st.timeLogs.some(function (x) { return x.id === ent.id; })) {
+                  st.timeLogs.push({
+                    id: ent.id, date: ent.date, kind: "study", trackId: tm.trackId, taskId: tm.taskId || null,
+                    minutes: ent.minutes, note: tObj ? ("计时 · " + tObj.title) : "专注计时", createdAt: nowIso, updatedAt: nowIso
+                  });
+                }
               });
               st.timer.running = false; st.timer.startedAt = null; st.timer.accumulatedSec = 0; st.timer.date = null; st.timer.taskId = null;
             });
-            ui.deskTimerFinished = false;
-            closeModal();
-            showToast("已按日拆分保存共 " + P.formatMinutesZh(mins), { target: "timer-feedback", tone: "ok" });
+            if (mutated === false) {
+              timerCommitInFlight = false;
+              if (btn) btn.disabled = false;
+              $("modal-error").textContent = "正在应用云端更新，请稍后再试。";
+              $("modal-error").hidden = false;
+              return;
+            }
+            S.flushAndConfirm(ctx.store).then(function (r) {
+              timerCommitInFlight = false;
+              if (appState.epoch !== capEpoch || appState.ctx !== capCtx) return;
+              if (!r || !r.ok) {
+                if (btn) btn.disabled = false;
+                $("modal-error").textContent = (r && r.message) || "保存失败，请重试或导出备份。";
+                $("modal-error").hidden = false;
+                return;
+              }
+              pendingTimerOpId = "";
+              ui.deskTimerFinished = false;
+              syncTimerDocumentTitle();
+              closeModal(splitGen);
+              showToast("已按日拆分保存共 " + P.formatMinutesZh(mins), { target: "timer-feedback", tone: "ok" });
+              if (typeof onAfterSaved === "function") onAfterSaved();
+            });
           }}
         ]
       );
+      wireSplitModal();
       return;
     }
 
@@ -8121,17 +9514,35 @@
 
     var tObj2 = tm.taskId ? ctx.plan.tasksById[tm.taskId] : null;
     var nowIso2 = new Date().toISOString();
-    ctx.store.mutate(function (st) {
-      st.timeLogs.push({
-        id: S.generateId("l_"), date: startDate, kind: "study", trackId: tm.trackId, taskId: tm.taskId || null,
-        minutes: mins, note: tObj2 ? ("计时 · " + tObj2.title) : "专注计时", createdAt: nowIso2, updatedAt: nowIso2
-      });
+    var opId2 = pendingTimerOpId || S.generateId("l_");
+    pendingTimerOpId = opId2;
+    timerCommitInFlight = true;
+    registerGrowthIntent("time", $("btn-timer-commit"), { eligible: startDate === today });
+    var mutated2 = ctx.store.mutate(function (st) {
+      if (!st.timeLogs.some(function (x) { return x.id === opId2; })) {
+        st.timeLogs.push({
+          id: opId2, date: startDate, kind: "study", trackId: tm.trackId, taskId: tm.taskId || null,
+          minutes: mins, note: tObj2 ? ("计时 · " + tObj2.title) : "专注计时", createdAt: nowIso2, updatedAt: nowIso2
+        });
+      }
       st.timer.running = false; st.timer.startedAt = null; st.timer.accumulatedSec = 0; st.timer.date = null; st.timer.taskId = null;
     });
-    ctx.store.flushNow().then(function (r) {
+    if (mutated2 === false) {
+      timerCommitInFlight = false;
+      showToast("正在应用云端更新，请稍后再试", { target: "timer-feedback", tone: "warn" });
+      return;
+    }
+    S.flushAndConfirm(ctx.store).then(function (r) {
+      timerCommitInFlight = false;
+      if (appState.epoch !== capEpoch || appState.ctx !== capCtx) return;
       if (r && r.ok) {
+        pendingTimerOpId = "";
         ui.deskTimerFinished = false;
+        if ($("modal-root") && !$("modal-root").hidden) closeModal();
         showToast("已保存 " + P.formatMinutesZh(mins), { target: "timer-feedback", tone: "ok" });
+        if (typeof onAfterSaved === "function") onAfterSaved();
+      } else {
+        showToast("保存计时失败，请重试保存或导出备份", { target: "timer-feedback", tone: "danger", persist: true });
       }
     });
   }
@@ -8150,38 +9561,37 @@
       showToast("已暂停计时：" + task.title, { target: "timer-feedback", tone: "info" });
       return;
     }
-    var prevSec = getTimerElapsedSeconds(tm);
-    if (prevSec > 0 && tm.taskId && tm.taskId !== taskId) {
-      openModal(
-        "已有未保存的计时（" + formatHms(prevSec) + "）",
-        "<p>切换任务前，请选择如何处理上一项未保存的计时（不会自动转移到新任务）：</p>",
-        [
-          { label: "继续原任务", cls: "btn-secondary", defaultFocus: true },
-          { label: "保存上一项", cls: "btn-primary", onClick: function () { commitGenericTimer(); } },
-          { label: "放弃这段计时", cls: "btn-danger", keepOpen: true, onClick: function () {
-            openModal("确认放弃这段计时吗？", "<p>将清零已计的 <strong>" + esc(formatHms(prevSec)) + "</strong> 并切换到「" + esc(task.title) + "」。</p>", [
-              { label: "取消", cls: "btn-secondary" },
-              { label: "确认放弃并切换", cls: "btn-danger", onClick: function () {
-                ctx.store.mutate(function (st) {
-                  st.timer.accumulatedSec = 0; st.timer.taskId = task.id; st.timer.trackId = task.trackId;
-                  st.timer.date = S.todayIso(); st.timer.running = true; st.timer.startedAt = Date.now();
-                });
-              }}
-            ]);
-          }}
-        ]
-      );
+    if (!tm.running && tm.taskId === taskId) {
+      var todayResume = S.todayIso();
+      if (!ctx.plan.periodAt(todayResume)) { showToast("今天不在计划范围内，不能开始计时", { tone: "warn" }); return; }
+      ui.deskTimerFinished = false;
+      ctx.store.mutate(function (st) {
+        if (!st.timer.date) st.timer.date = todayResume;
+        st.timer.running = true; st.timer.startedAt = Date.now();
+      });
+      showToast("继续计时：" + task.title, { target: "timer-feedback", tone: "ok" });
       return;
     }
-    var today = S.todayIso();
-    if (!ctx.plan.periodAt(today)) { showToast("今天不在计划范围内，不能开始计时", { tone: "warn" }); return; }
-    ui.deskTimerFinished = false;
-    ctx.store.mutate(function (st) {
-      st.timer.taskId = task.id; st.timer.trackId = task.trackId;
-      if (!st.timer.date) st.timer.date = today;
-      st.timer.running = true; st.timer.startedAt = Date.now();
+    var switchToTask = function () {
+      var today = S.todayIso();
+      if (!ctx.plan.periodAt(today)) { showToast("今天不在计划范围内，不能开始计时", { tone: "warn" }); return; }
+      ui.deskTimerFinished = false;
+      ctx.store.mutate(function (st) {
+        st.timer.accumulatedSec = 0;
+        st.timer.taskId = task.id;
+        st.timer.trackId = task.trackId;
+        st.timer.date = today;
+        st.timer.running = true;
+        st.timer.startedAt = Date.now();
+      });
+      showToast("开始计时：" + task.title, { target: "timer-feedback", tone: "ok" });
+    };
+    // F10 #1: Guard BOTH bound-task AND unbound non-zero/running timers!
+    guardTimerBeforeChange({
+      verb: "切换任务",
+      actionDesc: "切换到任务「" + task.title + "」",
+      onSwitch: switchToTask
     });
-    showToast("开始计时：" + task.title, { target: "timer-feedback", tone: "ok" });
   }
 
   function openGenericFinishDayModal() {
@@ -8223,6 +9633,17 @@
     var t = e.target;
 
     // Shared view handlers (work for both generic & builtin_copy)
+    var gSugBtn = t.closest ? t.closest('[data-profile-suggest="gshare"]') : null;
+    if (gSugBtn) {
+      var sugName = resolveMemberSuggestion(ui.gShareMember, (ctx.store.state.teamProfile && ctx.store.state.teamProfile.memberName) || "");
+      if (sugName) {
+        ui.gShareMember = sugName.slice(0, 32);
+        ui.gShareDrySnapshot = null;
+        render();
+        if ($("g-share-member")) $("g-share-member").focus();
+      }
+      return true;
+    }
     if (t.id === "btn-g-share-settings") { ui.gShareSettingsOpen = !ui.gShareSettingsOpen; render(); return true; }
     if (t.id === "btn-g-import-daily-note") {
       var mNow = plan.mode === "generic" ? S.computeGenericMetrics(plan, ctx.store.state) : S.computeMetrics(ctx.store.state, DATA);
@@ -8238,10 +9659,16 @@
     if (t.id === "btn-g-share-copy") {
       var mCp = plan.mode === "generic" ? S.computeGenericMetrics(plan, ctx.store.state) : S.computeMetrics(ctx.store.state, DATA);
       var sCp = buildSharedSummary(ctx, mCp);
+      var gaCp = resolveShareGrowthAttachment(ctx, sCp);
+      if (gaCp.overLimit) {
+        showToast(gaCp.errorMsg, { tone: "danger", persist: true });
+        return true;
+      }
+      var finalSumCp = gaCp.active ? gaCp.composedText : sCp.completedSummary;
       var txt = [
         "学习进度 · " + (sCp.memberName || "成员") + "（" + sCp.date + "）",
         "学习方向：" + (sCp.mainTrack || "综合练习") + " ｜ 计入时长：" + sCp.effectiveHours + " 小时",
-        "完成摘要：" + (sCp.completedSummary || "（未填写）"),
+        "完成摘要：" + (finalSumCp || "（未填写）"),
         "当前卡点：" + (sCp.blocker || "暂无")
       ].join("\n");
       copyTextWithFeedback(txt, "6 项摘要已复制（未发群）", "摘要");
@@ -8274,9 +9701,15 @@
       var val = P.validatePlan(nextDef);
       if (!val.ok) { showToast(val.issues[0] ? val.issues[0].message : "任务信息有误", { tone: "danger", persist: true }); return true; }
       var nextComp = P.compilePlan(val.plan, ctx.permissions);
-      ui.gAddTaskOpen = false;
+      // F02 #3: Keep add-task draft open until persistence succeeds so user can retry on failure!
       ctx.store.updatePlanDefinition(val.plan, nextComp).then(function (r) {
-        if (r && r.ok) showToast("已添加新任务", { tone: "ok" });
+        if (r && r.ok) {
+          ui.gAddTaskOpen = false;
+          render();
+          showToast("已添加新任务", { tone: "ok" });
+        } else {
+          showToast((r && r.message) || "保存新任务失败，草稿已保留，可重试", { tone: "danger", persist: true });
+        }
       });
       return true;
     }
@@ -8290,6 +9723,7 @@
       var lid25 = S.generateId("l_");
       var now25 = new Date().toISOString();
       var trName25 = (plan.tracksById[trackId25] && plan.tracksById[trackId25].name) || "学习";
+      registerGrowthIntent("time", t, { eligible: gmNow.date === S.todayIso() });
       ctx.store.mutate(function (st) {
         st.timeLogs.push({ id: lid25, date: gmNow.date, kind: "study", trackId: trackId25, taskId: null, minutes: 25, note: "快速记 25 分钟", createdAt: now25, updatedAt: now25 });
       });
@@ -8322,6 +9756,7 @@
       var chk = S.validateNewGenericLog(plan, ctx.store.state, { date: gmQ.date, kind: isBuf ? "buffer" : "study", trackId: isBuf ? null : trSel, minutes: parsedDur.value }, S.todayIso());
       if (!chk.ok) { showToast(chk.error, { target: "quick-feedback", tone: "danger", persist: true }); return true; }
       var nowQ = new Date().toISOString();
+      registerGrowthIntent("time", t, { eligible: gmQ.date === S.todayIso() });
       ctx.store.mutate(function (st) {
         st.timeLogs.push({ id: S.generateId("l_"), date: gmQ.date, kind: isBuf ? "buffer" : "study", trackId: isBuf ? null : trSel, taskId: null, minutes: parsedDur.value, note: noteVal, createdAt: nowQ, updatedAt: nowQ });
       });
@@ -8344,27 +9779,38 @@
     if (t.id === "btn-g-timer-toggle") { toggleGenericTimerRunning(); return true; }
     if (t.id === "btn-timer-commit") { commitGenericTimer(); return true; }
     if (t.id === "btn-g-timer-reset") {
-      ui.deskTimerFinished = false;
-      ctx.store.mutate(function (st) { st.timer.running = false; st.timer.startedAt = null; st.timer.accumulatedSec = 0; st.timer.date = null; st.timer.taskId = null; });
-      showToast("已清空计时", { target: "timer-feedback", tone: "info" });
+      guardTimerBeforeChange({
+        verb: "重置",
+        hideSave: true,
+        actionDesc: "清空当前计时",
+        onSwitch: function () {
+          ui.deskTimerFinished = false;
+          ctx.store.mutate(function (st) { st.timer.running = false; st.timer.startedAt = null; st.timer.accumulatedSec = 0; st.timer.date = null; st.timer.taskId = null; });
+          showToast("已清空计时", { target: "timer-feedback", tone: "info" });
+        }
+      });
       return true;
     }
     var gPreset = t.closest("[data-g-preset]");
     if (gPreset) {
       var pVal = gPreset.getAttribute("data-g-preset");
+      var targetMode = pVal === "free" ? "stopwatch" : "countdown";
+      var targetSec = pVal === "free" ? 0 : (parseInt(pVal, 10) * 60);
+      var curGTm = ctx.store.state.timer;
+      if (curGTm.mode === targetMode && (Number(curGTm.targetSeconds) || 0) === targetSec) return true;
       var applyP = function () {
         ui.deskTimerFinished = false;
         ctx.store.mutate(function (st) {
-          st.timer.running = false; st.timer.startedAt = null; st.timer.accumulatedSec = 0; st.timer.date = null;
-          st.timer.mode = pVal === "free" ? "stopwatch" : "countdown";
-          st.timer.targetSeconds = pVal === "free" ? 0 : (parseInt(pVal, 10) * 60);
+          st.timer.running = false; st.timer.startedAt = null; st.timer.accumulatedSec = 0; st.timer.date = null; st.timer.taskId = null;
+          st.timer.mode = targetMode;
+          st.timer.targetSeconds = targetSec;
         });
       };
-      if (getTimerElapsedSeconds(ctx.store.state.timer) > 0) {
-        openModal("切换预设会清空本轮计时吗？", "<p>当前有未保存计时，切换模式将清零。</p>", [
-          { label: "取消", cls: "btn-secondary" }, { label: "清空并切换", cls: "btn-primary", onClick: applyP }
-        ]);
-      } else applyP();
+      guardTimerBeforeChange({
+        verb: "切换模式",
+        actionDesc: "切换到「" + (pVal === "free" ? "自由计时" : (pVal + " 分钟")) + "」",
+        onSwitch: applyP
+      });
       return true;
     }
 
@@ -8389,13 +9835,20 @@
     if (exTimer) {
       var exObj = plan.eventsById[exTimer.getAttribute("data-g-exam-timer")];
       if (exObj && exObj.limitMinutes) {
-        ctx.store.mutate(function (st) {
-          st.timer.mode = "countdown"; st.timer.targetSeconds = exObj.limitMinutes * 60;
-          st.timer.running = false; st.timer.startedAt = null; st.timer.accumulatedSec = 0; st.timer.date = null;
-          if (exObj.trackId && plan.tracksById[exObj.trackId]) st.timer.trackId = exObj.trackId;
-          st.activeView = "today";
+        guardTimerBeforeChange({
+          verb: "设为模考限时",
+          actionDesc: "设为「" + exObj.title + "」限时 " + exObj.limitMinutes + " 分钟",
+          onSwitch: function () {
+            ui.deskTimerFinished = false;
+            ctx.store.mutate(function (st) {
+              st.timer.mode = "countdown"; st.timer.targetSeconds = exObj.limitMinutes * 60;
+              st.timer.running = false; st.timer.startedAt = null; st.timer.accumulatedSec = 0; st.timer.date = null; st.timer.taskId = null;
+              if (exObj.trackId && plan.tracksById[exObj.trackId]) st.timer.trackId = exObj.trackId;
+              st.activeView = "today";
+            });
+            showToast("已设为「" + exObj.title + "」限时 " + exObj.limitMinutes + " 分钟", { tone: "ok" });
+          }
         });
-        showToast("已设为「" + exObj.title + "」限时 " + exObj.limitMinutes + " 分钟", { tone: "ok" });
       }
       return true;
     }
@@ -8438,12 +9891,30 @@
     var el = e.target;
 
     if (el.id === "g-share-channel") { ui.gShareChannel = el.value; ui.gShareDrySnapshot = null; render(); return true; }
+    if (el.id === "chk-g-share-growth") { ui.gShareAttachGrowth = !!el.checked; ui.gShareDrySnapshot = null; render(); return true; }
     if (ctx.plan.mode !== "generic") return false;
 
     if (el.id === "g-eff-date") { ctx.store.uiMutate(function (st) { st.selectedDate = el.value; }); return true; }
-    if (el.id === "g-timer-track") { ctx.store.mutate(function (st) { st.timer.trackId = el.value; }); return true; }
+    if (el.id === "g-timer-track") {
+      var nextGTrk = el.value;
+      if (nextGTrk === ctx.store.state.timer.trackId) return true;
+      var trLabel = (ctx.plan.tracksById[nextGTrk] && ctx.plan.tracksById[nextGTrk].name) || nextGTrk;
+      guardTimerBeforeChange({
+        verb: "换方向",
+        actionDesc: "切换计时方向到「" + trLabel + "」",
+        onCancel: function () { render(); },
+        onSwitch: function () {
+          ctx.store.mutate(function (st) {
+            st.timer.running = false; st.timer.startedAt = null; st.timer.accumulatedSec = 0; st.timer.date = null; st.timer.taskId = null;
+            st.timer.trackId = nextGTrk;
+          });
+        }
+      });
+      return true;
+    }
     if (el.hasAttribute("data-g-task-toggle")) {
       var tid = el.getAttribute("data-g-task-toggle");
+      registerGrowthIntent("task", el, { eligible: !!el.checked });
       ctx.store.mutate(function (st) { st.tasks[tid] = { status: el.checked ? "done" : "todo", updatedAt: new Date().toISOString() }; });
       return true;
     }
@@ -8458,6 +9929,7 @@
     }
     if (el.hasAttribute("data-g-ev-done")) {
       var eid = el.getAttribute("data-g-ev-done");
+      registerGrowthIntent("exam", el, { eligible: !!el.checked });
       ctx.store.mutate(function (st) {
         if (!st.events[eid]) st.events[eid] = { completed: false, actualDate: null, elapsedMinutes: null, score: null, note: "" };
         st.events[eid].completed = !!el.checked;
@@ -8468,6 +9940,7 @@
       var parts = el.getAttribute("data-g-ev-field").split(":");
       var evId = parts[0], field = parts[1];
       var evDef = ctx.plan.eventsById[evId];
+      registerGrowthIntent("exam", el, { eligible: field === "score" || field === "elapsedMinutes" || field === "actualDate" });
       commitField(function (st) {
         if (!st.events[evId]) st.events[evId] = { completed: false, actualDate: null, elapsedMinutes: null, score: null, note: "" };
         if (field === "score") {
@@ -8494,6 +9967,7 @@
     }
     if (el.hasAttribute("data-g-mk-toggle")) {
       var mid = el.getAttribute("data-g-mk-toggle");
+      registerGrowthIntent("mistake", el, { eligible: !!el.checked });
       ctx.store.mutate(function (st) { st.mistakes.forEach(function (m) { if (m.id === mid) m.mastered = !!el.checked; }); });
       return true;
     }
@@ -8747,10 +10221,14 @@
             '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="pick_template_file">选队友发来的模板</button>' +
             '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="preview_builtin">体验寒假示范</button>' +
             '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="open_restore">从备份恢复</button>' +
+            '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="account_open">已有账号？登录找回计划</button>' +
             ((appState.planItems.length > 0 || (appState.probe && appState.probe.legacy.status === "present"))
               ? '<button type="button" class="btn btn-ghost btn-sm" data-ov-action="open_picker">查看已有计划</button>'
               : '') +
           '</div>' +
+          (isAccountWorkspace()
+            ? '<p class="muted" style="font-size:12px;margin:8px 0 0;">当前在账号工作区，创建的新计划将保存到这个账号并自动同步。</p>'
+            : '') +
         '</section>' +
       '</div>'
     );
@@ -8983,8 +10461,8 @@
           (d.persistError
             ? '<div class="banner banner-danger" style="padding:8px 10px;margin-bottom:8px;font-size:12.5px;">' + esc(d.persistError) + '</div>'
             : '') +
-          '<p class="muted" style="font-size:12px;margin:0 0 8px;">' + (isEditing ? '保留原任务与记录编号；涉及已有数据的破坏性删除将提示新建空白副本。' : '会新建一份计划，现有记录不变。') + '</p>' +
-          '<div style="display:flex;flex-direction:column;gap:8px;">' +
+          '<p class="muted" style="font-size:12px;margin:0 0 8px;">' + (isEditing ? '保留原任务与记录编号；涉及已有数据的破坏性删除将提示新建空白副本。' : (isAccountWorkspace() ? '将保存到这个账号并纳入云同步，现有记录不变。' : '会新建一份本机计划，现有记录不变。')) + '</p>' +
+          '<div class="plan-preview-confirm-bar" style="display:flex;flex-direction:column;gap:8px;">' +
             '<button id="btn-ov-commit" type="button" class="btn btn-primary"' + (errCount > 0 || d.stage === "saving" ? ' disabled' : '') + '>' +
               (d.stage === "saving" ? '正在保存…' : (isEditing ? '保存修改' : '创建并开始')) +
             '</button>' +
@@ -9006,7 +10484,8 @@
   }
 
   function renderBuiltinPreviewView() {
-    var hasLegacy = !!(appState.probe && appState.probe.legacy && appState.probe.legacy.status === "present");
+    var inAcc = isAccountWorkspace();
+    var hasLegacy = !inAcc && !!(appState.probe && appState.probe.legacy && appState.probe.legacy.status === "present");
     var rev = P.getBuiltinRevision("route-b-140h") || "2026-12-26";
     return (
       '<div class="plan-start">' +
@@ -9022,8 +10501,10 @@
             (hasLegacy
               ? '<button type="button" class="btn btn-primary" data-ov-action="open_legacy">打开原计划</button>' +
                 '<button type="button" class="btn btn-secondary" data-ov-action="create_builtin_copy">新建空白进度副本</button>'
-              : '<button type="button" class="btn btn-primary" data-ov-action="create_builtin_copy">使用本机示范，新建空白副本</button>' +
-                '<button type="button" class="btn btn-secondary" data-ov-action="init_legacy_demo">建立原版示范存档</button>') +
+              : (inAcc
+                  ? '<button type="button" class="btn btn-primary" data-ov-action="create_builtin_copy">在账号中新建空白示范副本</button>'
+                  : '<button type="button" class="btn btn-primary" data-ov-action="create_builtin_copy">使用本机示范，新建空白副本</button>' +
+                    '<button type="button" class="btn btn-secondary" data-ov-action="init_legacy_demo">建立原版示范存档</button>')) +
             '<button type="button" class="btn btn-ghost" data-ov-action="cancel_overlay">返回</button>' +
           '</div>' +
         '</section>' +
@@ -9032,7 +10513,13 @@
   }
 
   function renderPlanPickerView() {
-    var hasLegacy = !!(appState.probe && appState.probe.legacy && appState.probe.legacy.status === "present");
+    var inAccount = isAccountWorkspace();
+    var accSnap = cloudRuntime.account ? cloudRuntime.account.inspect() : null;
+    var signedIn = !!(accSnap && (accSnap.signedIn || accSnap.phase === "reauthRequired"));
+    var syncSum = cloudRuntime.sync ? cloudRuntime.sync.getSummary() : null;
+    // Spec 1.4 & 3.1: NEVER unconditionally mix guest legacy into account list (only show legacy in guest OR when explicitly linked to this owner!)
+    var legacyLinkedHere = !!(inAccount && cloudRuntime.legacyLink && cloudRuntime.legacyLink.owner === cloudRuntime.owner && cloudRuntime.legacyLink.planId);
+    var hasLegacy = !!(appState.probe && appState.probe.legacy && appState.probe.legacy.status === "present") && (!inAccount || legacyLinkedHere);
     var activeId = appState.ctx ? appState.ctx.id : "";
     var list = (appState.planItems || []).slice();
     // Sort: active first, then updatedAt desc, then id
@@ -9047,23 +10534,55 @@
     list.forEach(function (x) { titleCounts[x.title] = (titleCounts[x.title] || 0) + 1; });
     var storageLbl = (appState.repo && appState.repo.label) || "仅此浏览器";
 
+    var accountToolbarHtml = signedIn
+      ? ('<div class="account-toolbar">' +
+           '<div class="account-toolbar-info">' +
+             '<strong>' + esc(inAccount ? '账号计划' : '仅本机计划（游客）') + '</strong>' +
+             '<span>' + esc(accSnap.emailMasked || '') + '</span>' +
+             (!inAccount ? '<span class="badge">正在看本机计划</span>' : '') +
+           '</div>' +
+           '<div class="account-toolbar-actions">' +
+             '<button type="button" class="btn btn-secondary btn-xs" data-ov-action="account_switch_space">' + (inAccount ? '切到仅本机计划' : '切回账号计划') + '</button>' +
+             '<button id="cloud-sync-now" type="button" class="btn btn-secondary btn-xs" data-ov-action="account_sync"' + (syncSum && syncSum.state === "syncing" ? ' disabled' : '') + '>立即同步</button>' +
+             '<button type="button" class="btn btn-secondary btn-xs" data-ov-action="account_import_local">从本机加入</button>' +
+             '<button type="button" class="btn btn-ghost btn-xs" data-ov-action="account_open">账号与同步</button>' +
+           '</div>' +
+         '</div>')
+      : ('<div class="account-toolbar">' +
+           '<div class="account-toolbar-info"><span>仅保存在这台设备 · 登录后可换设备继续</span></div>' +
+           '<div class="account-toolbar-actions">' +
+             '<button type="button" class="btn btn-secondary btn-xs" data-ov-action="account_open">登录同步</button>' +
+           '</div>' +
+         '</div>');
+
     var rowsHtml = "";
     if (hasLegacy) {
+      var legCloudPid = legacyLinkedHere ? cloudRuntime.legacyLink.planId : "";
+      var legCloudSt = legCloudPid && syncSum && syncSum.plans ? syncSum.plans[legCloudPid] : null;
       rowsHtml +=
         '<div class="plan-picker-item' + (activeId === "legacy" ? ' is-active' : '') + '">' +
           '<div class="plan-picker-info">' +
-            '<div class="plan-picker-title">2027 寒假学习计划 <span class="song-seal song-seal-xs">丙午</span>' + (activeId === "legacy" ? '<span class="badge badge-primary">当前</span>' : '') + '<span class="badge">原版存档</span></div>' +
-            '<div class="plan-picker-sub"><span>2027-01-10 至 2027-02-28</span><span>保留个人 6 表同步与全部专属规则</span></div>' +
+            '<div class="plan-picker-title">2027 寒假学习计划 <span class="song-seal song-seal-xs">丙午</span>' +
+              (activeId === "legacy" ? '<span class="badge badge-primary">当前</span>' : '') +
+              '<span class="badge">' + (legacyLinkedHere ? '原版（已关联同步）' : '原版存档') + '</span>' +
+            '</div>' +
+            '<div class="plan-picker-sub"><span>2027-01-10 至 2027-02-28</span><span>保留个人 6 表同步与全部专属规则</span>' +
+              (legCloudPid ? ('<span class="cloud-plan-tag" data-cloud-plan="' + esc(legCloudPid) + '"></span>') : '') +
+            '</div>' +
           '</div>' +
           '<div class="field-row">' +
             '<button type="button" class="btn btn-primary btn-sm" data-pick-open="legacy">' + (activeId === "legacy" ? '继续使用' : '打开') + '</button>' +
+            (legCloudSt && legCloudSt.state === "conflict" ? '<button type="button" class="btn btn-secondary btn-sm" data-cloud-resolve="' + esc(legCloudPid) + '">处理不同的记录</button>' : '') +
             '<button type="button" class="btn btn-secondary btn-sm" data-pick-tpl="legacy">导出纯模板</button>' +
           '</div>' +
         '</div>';
     }
 
     list.forEach(function (item) {
+      // Hide frozen duplicate disk instance when legacy is linked to the same planId on this computer (Spec 3.3 #3)
+      if (legacyLinkedHere && item.id === cloudRuntime.legacyLink.planId) return;
       var tail = titleCounts[item.title] > 1 ? (" #" + item.id.slice(-4)) : "";
+      var pCloudSt = inAccount && syncSum && syncSum.plans ? syncSum.plans[item.id] : null;
       rowsHtml +=
         '<div class="plan-picker-item' + (activeId === item.id ? ' is-active' : '') + (item.damaged ? ' is-damaged' : '') + '">' +
           '<div class="plan-picker-info">' +
@@ -9076,10 +10595,12 @@
               (item.start && item.end ? ('<span>' + esc(item.start + " 至 " + item.end) + '</span>') : '') +
               '<span>' + esc(storageLbl) + '</span>' +
               (item.updatedAt ? ('<span>最近修改：' + esc(formatShortTime(item.updatedAt)) + '</span>') : '') +
+              (inAccount ? ('<span class="cloud-plan-tag" data-cloud-plan="' + esc(item.id) + '"></span>') : '') +
             '</div>' +
           '</div>' +
           '<div class="field-row">' +
             (!item.damaged ? '<button type="button" class="btn btn-primary btn-sm" data-pick-open="' + esc(item.id) + '">' + (activeId === item.id ? '继续使用' : '打开') + '</button>' : '') +
+            (pCloudSt && pCloudSt.state === "conflict" ? '<button type="button" class="btn btn-secondary btn-sm" data-cloud-resolve="' + esc(item.id) + '">处理不同的记录</button>' : '') +
             (!item.damaged && item.mode === "generic" ? '<button type="button" class="btn btn-secondary btn-sm" data-pick-tpl="' + esc(item.id) + '">导出纯模板</button>' : '') +
             (item.hasPreReset ? '<button type="button" class="btn btn-ghost btn-sm" data-pick-prereset="' + esc(item.id) + '">恢复前一份进度</button>' : '') +
           '</div>' +
@@ -9093,6 +10614,9 @@
             '<div><h1 class="view-title" style="margin:0;">我的学习计划</h1><p class="view-sub" style="margin:4px 0 0;">每份计划独立保存，互不干扰。首版不做物理删除以防误删。</p></div>' +
             (hasActivePlan() ? '<button type="button" class="btn btn-ghost btn-sm" data-ov-action="cancel_overlay">返回当前计划</button>' : '') +
           '</div>' +
+          accountToolbarHtml +
+          (cloudRuntime.libraryWarning ? '<div class="banner banner-warn" style="margin-bottom:10px;">' + esc(cloudRuntime.libraryWarning) + '</div>' : '') +
+          (cloudRuntime.portNotice ? '<div class="banner banner-warn" style="margin-bottom:10px;">' + esc(cloudRuntime.portNotice) + '</div>' : '') +
           '<div class="field-row" style="margin-bottom:12px;">' +
             '<button type="button" class="btn btn-primary btn-sm" data-ov-action="start_new">＋ 新建计划</button>' +
             '<button type="button" class="btn btn-secondary btn-sm" data-ov-action="pick_template_file">导入模板文件</button>' +
@@ -9311,6 +10835,24 @@
     var t = e.target;
     var d = appState.draft;
 
+    // Account & Cloud Sync overlay actions (MUST run BEFORE any draft-dependent early returns! Spec 4.1)
+    var cloudResBtn = t.closest("[data-cloud-resolve]");
+    if (cloudResBtn) {
+      openSyncConflict(cloudResBtn.getAttribute("data-cloud-resolve"), cloudResBtn);
+      return true;
+    }
+    var preAct = t.closest("[data-ov-action]");
+    if (preAct) {
+      var paName = preAct.getAttribute("data-ov-action");
+      if (paName === "account_open") { openAccountModal(null, preAct); return true; }
+      if (paName === "account_sync") { triggerManualCloudSync(); return true; }
+      if (paName === "account_import_local") { openAccountModal("import_local", preAct); return true; }
+      if (paName === "account_switch_space") {
+        switchWorkspace(isAccountWorkspace() ? "guest" : "account");
+        return true;
+      }
+    }
+
     // Legacy recovery / origin actions
     var legPick = t.closest("[data-legacy-pick]");
     if (legPick) {
@@ -9471,7 +11013,7 @@
     if (aName === "init_legacy_demo") {
       var rawDef = P.getBuiltinRouteB();
       var comp = P.compileRouteB(rawDef, { isLegacy: true, diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable) });
-      var ls = new S.LegacyStore({ definition: rawDef, diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable) });
+      var ls = new S.LegacyStore({ definition: rawDef, diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable), diskExists: false });
       ls.mutate(function () {});
       if (appState.probe) { appState.probe.legacy.status = "present"; appState.probe.legacy.effectiveRawObj = ls.state; }
       activateContext(ls, comp, "legacy");
@@ -9679,10 +11221,4894 @@
     return false;
   }
 
+  function hasActiveTimerRunning() {
+    if (!store || !store.state || !store.state.timer) return false;
+    return !!(store.state.timer.running || getTimerElapsedSeconds(store.state.timer) > 0);
+  }
+
+  function isUserCurrentlyEditing() {
+    var active = document.activeElement;
+    if (active && active.matches("input, textarea, select") && $("view-root") && $("view-root").contains(active)) return true;
+    if (store && store.state && store.state.timer && store.state.timer.running) return true;
+    if ($("modal-root") && !$("modal-root").hidden) return true;
+    if (appState.draft && appState.draft.dirty) return true;
+    if (ui.feishuBusy || ui.gShareBusy) return true;
+    if (store && (store.dirty || store.saveError || store.lastConflict || store._conflictDetected)) return true;
+    return false;
+  }
+
+  function renderAccountChip() {
+    var btn = $("btn-account");
+    var lbl = $("account-label");
+    var pill = $("cloud-pill");
+    if (!btn || !lbl || !pill) return;
+
+    var hasLocalErr = !!(store && (store.saveError || store.lastConflict || store._conflictDetected || (!store.isLegacy && store.syncMode === "memory") || (store.isLegacy && !store.localSaveOk && store.syncMode !== "disk")));
+    var accSnap = cloudRuntime.account ? cloudRuntime.account.inspect() : null;
+    var syncSum = cloudRuntime.sync ? cloudRuntime.sync.getSummary() : null;
+
+    var state = "guest";
+    var pillText = "仅本机";
+    var labelText = "登录同步";
+
+    if (cloudRuntime.unavailableReason) {
+      labelText = "登录同步";
+      pillText = "需更新";
+      state = "blocked";
+    } else if (!accSnap || (!accSnap.signedIn && accSnap.phase !== "reauthRequired")) {
+      labelText = "登录同步";
+      pillText = hasLocalErr ? "还没存好" : "仅本机";
+      state = hasLocalErr ? "local-error" : "guest";
+    } else {
+      labelText = accSnap.emailMasked || "已登录";
+      if (hasLocalErr) {
+        state = "local-error"; pillText = "还没存好";
+      } else if (accSnap.phase === "reauthRequired") {
+        state = "reauth"; pillText = "需重新登录";
+      } else if (syncSum && syncSum.hasFirstReview) {
+        state = "review"; pillText = "先选计划";
+      } else if (syncSum && syncSum.conflictCount > 0) {
+        state = "conflict"; pillText = "需核对 " + syncSum.conflictCount + " 份";
+      } else if (syncSum && syncSum.blockedCount > 0) {
+        state = "blocked"; pillText = "同步暂停";
+      } else if (syncSum && syncSum.paused) {
+        state = "paused"; pillText = "已暂停";
+      } else if (syncSum && syncSum.state === "offline") {
+        state = "offline"; pillText = "离线待同步";
+      } else if (syncSum && syncSum.state === "offline-clean") {
+        state = "offline-clean"; pillText = "当前离线";
+      } else if (syncSum && syncSum.state === "syncing") {
+        state = "syncing"; pillText = "同步中";
+      } else if (syncSum && syncSum.state === "queued") {
+        state = "queued"; pillText = "待同步";
+      } else {
+        state = "clean"; pillText = "已同步";
+      }
+    }
+
+    lbl.textContent = labelText;
+    pill.textContent = pillText;
+    pill.dataset.state = state;
+    btn.setAttribute("aria-label", "账号与同步，" + labelText + "，" + pillText);
+
+    // Subtle accessible dot indicator on mobile "More" tab when conflict/reauth needs attention
+    var moreBtn = $("mobile-nav") && $("mobile-nav").querySelector('[data-mobile="more"]');
+    if (moreBtn) {
+      var needsAttn = (state === "conflict" || state === "reauth" || state === "review");
+      moreBtn.classList.toggle("has-cloud-dot", needsAttn);
+      moreBtn.setAttribute("aria-label", needsAttn ? ("更多（账号同步" + pillText + "）") : "更多");
+    }
+  }
+
+  /* =========================================================================
+   * Phase 3 P1 + P2-01: Account Modal, First-Sync Review, Conflict Resolver,
+   * Recovery Center, Workspace Switcher & Voluntary Windows Legacy Link
+   * ========================================================================= */
+
+  function announceCloudStatus(text) {
+    var el = $("cloud-announcer");
+    if (!el || !text) return;
+    el.textContent = "";
+    setTimeout(function () {
+      if ($("cloud-announcer")) $("cloud-announcer").textContent = String(text);
+    }, 30);
+  }
+
+  function formatCloudPlanTag(st) {
+    if (!st) return { text: "等待检查", state: "queued" };
+    if (st.state === "clean") return { text: "已同步", state: "clean" };
+    if (st.state === "checking" || st.state === "pulling" || st.state === "uploading") return { text: "同步中…", state: "syncing" };
+    if (st.state === "conflict") return { text: "需核对", state: "conflict" };
+    if (st.state === "waitNetwork") return { text: "离线待同步", state: "waitNetwork" };
+    if (st.state === "blocked") return { text: "同步暂停", state: "blocked" };
+    if (st.state === "queued" || st.state === "unknownCommit") return { text: "待同步", state: "queued" };
+    return { text: "仅本机", state: "localOnly" };
+  }
+
+  function patchCloudIndicators(root) {
+    if (!root) return;
+    var sum = cloudRuntime.sync ? cloudRuntime.sync.getSummary() : null;
+    var tags = root.querySelectorAll("[data-cloud-plan]");
+    for (var i = 0; i < tags.length; i++) {
+      var pid = tags[i].getAttribute("data-cloud-plan");
+      var info = formatCloudPlanTag(sum && sum.plans ? sum.plans[pid] : null);
+      if (tags[i].textContent !== info.text) tags[i].textContent = info.text;
+      tags[i].dataset.state = info.state;
+    }
+    var syncBtn = $("cloud-sync-now");
+    if (syncBtn && sum) {
+      var busy = sum.state === "syncing";
+      syncBtn.disabled = busy;
+      syncBtn.textContent = busy ? "同步中…" : "立即同步";
+    }
+  }
+
+  function formatLocalDateTime(iso) {
+    if (!iso) return "尚未同步";
+    var d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "尚未同步";
+    var pad = function (n) { return n < 10 ? "0" + n : String(n); };
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+
+  function ensureCloudReadyForInteractive(ackRebuild) {
+    if (!A || !CS) {
+      return Promise.reject({ code: "MISSING_MODULES", message: "请更新工作台后再同步。" });
+    }
+    var env = A.checkCloudEnvironment();
+    if (!env.supported) {
+      return Promise.reject({ code: "ENV_UNSUPPORTED", message: env.reason });
+    }
+    var host = appState.probe && appState.probe.host;
+    if (host && host.diskAvailable) {
+      if ((host.accountPlansApi || 0) < 1) {
+        return Promise.reject({ code: "SERVER_OUTDATED", message: "当前电脑端服务版本较旧，请先关闭并重新启动新版工作台。" });
+      }
+      var initP = host.libraryId
+        ? Promise.resolve({ ok: true, libraryId: host.libraryId })
+        : S.initDiskAccountLibrary(!!ackRebuild).then(function (r) {
+            host.libraryId = r.libraryId;
+            host.libraryIdMissingWithFiles = false;
+            return r;
+          });
+      return initP.then(function (r) {
+        return S.writeCloudBootRecord({
+          key: "libraryBinding",
+          libraryId: r.libraryId,
+          updatedAt: new Date().toISOString()
+        }).catch(function () {}).then(function () {
+          cloudRuntime.libraryWarning = "";
+          return attachCloudDbAndEngines(r.libraryId, appState.probe, false);
+        });
+      });
+    }
+    return attachCloudDbAndEngines("", appState.probe, false);
+  }
+
+  // F15 #3: Surface any guest repo list/read or legacy read errors explicitly instead of silently swallowing to []!
+  function collectGuestPlanSources() {
+    var guestRepo = appState.probe && appState.probe.host && appState.probe.host.repo;
+    var readErrors = [];
+    var itemsP = (guestRepo && !guestRepo.readOnlyUnavailable)
+      ? guestRepo.list().then(function (list) {
+          var arr = list || [];
+          arr.forEach(function (x) {
+            if (x && x.damaged) readErrors.push("本机计划「" + (x.id || "未知") + "」已损坏，无法参与自动核对");
+          });
+          return Promise.all(arr.filter(function (x) { return !x.damaged; }).map(function (it) {
+            return guestRepo.read(it.id).then(function (inst) {
+              return { id: inst.id, isLegacy: false, plan: inst.plan, progress: inst.progress, updatedAt: inst.updatedAt || "" };
+            }).catch(function () {
+              readErrors.push("读取本机计划「" + (it.title || it.id) + "」失败");
+              return null;
+            });
+          })).then(function (resArr) { return resArr.filter(Boolean); });
+        }).catch(function () {
+          readErrors.push("读取本机游客计划列表失败");
+          return [];
+        })
+      : Promise.resolve([]);
+
+    var legacyP = (appState.probe && appState.probe.legacy && appState.probe.legacy.status === "present")
+      ? S.readFreshLegacy(appState.probe).then(function (r) {
+          if (r && r.ok && r.exists && r.rawObj) {
+            var norm = S.normalizeRouteB(r.rawObj, P.getBuiltinRouteB());
+            return [{ id: "legacy", isLegacy: true, state: norm, updatedAt: norm.updatedAt || "" }];
+          }
+          if (!r || !r.ok) readErrors.push("读取本机原版存档失败");
+          return [];
+        }).catch(function () {
+          readErrors.push("读取本机原版存档失败");
+          return [];
+        })
+      : Promise.resolve([]);
+
+    return Promise.all([legacyP, itemsP]).then(function (pair) {
+      return {
+        ok: readErrors.length === 0,
+        items: pair[0].concat(pair[1]),
+        errors: readErrors
+      };
+    });
+  }
+
+  function loadDiskLegacyLinkSafe(targetOwner) {
+    var effOwner = (targetOwner !== undefined) ? targetOwner : cloudRuntime.owner;
+    if (!(appState.probe && appState.probe.host && appState.probe.host.diskAvailable && appState.probe.host.accountPlansApi >= 1)) {
+      cloudRuntime.legacyLink = null;
+      return Promise.resolve({ ok: true, link: null, linkedPlanId: null });
+    }
+    return S.readDiskLegacyLink().then(function (res) {
+      if (!res || !res.ok) {
+        return { ok: false, link: null, linkedPlanId: null, error: (res && res.error) || "读取原版关联状态失败，已暂停关联判定" };
+      }
+      cloudRuntime.legacyLink = res.link || null;
+      var pid = (cloudRuntime.legacyLink && effOwner && cloudRuntime.legacyLink.owner === effOwner) ? cloudRuntime.legacyLink.planId : null;
+      if (cloudRuntime.sync && effOwner && effOwner === cloudRuntime.owner) {
+        cloudRuntime.sync.setLinkedLegacyPlanId(pid);
+      }
+      return { ok: true, link: cloudRuntime.legacyLink, linkedPlanId: pid };
+    }).catch(function () {
+      return { ok: false, link: null, linkedPlanId: null, error: "读取原版关联状态失败，已暂停关联判定" };
+    });
+  }
+
+  function switchWorkspace(targetSpace, preferredPlanId) {
+    if (isOperationBusy()) {
+      showToast("当前操作完成后再切换工作区", { tone: "warn" });
+      return Promise.resolve(false);
+    }
+    var accSnap = cloudRuntime.account ? cloudRuntime.account.inspect() : null;
+    if (targetSpace === "account" && (!accSnap || (!accSnap.signedIn && accSnap.phase !== "reauthRequired"))) {
+      openAccountModal("login");
+      return Promise.resolve(false);
+    }
+
+    function executeSpaceSwitch() {
+      appState.switching = true;
+      var activeEl = document.activeElement;
+      if (activeEl && activeEl.matches("input, textarea, select")) { try { activeEl.blur(); } catch (e) {} }
+      var flushP = store ? S.flushAndConfirm(store) : Promise.resolve({ ok: true });
+      return flushP.then(function (res) {
+        if (!res.ok) {
+          appState.switching = false;
+          showToast("切换已中止：" + (res.message || "原计划尚未保存成功，请先重试或导出备份"), { tone: "danger", persist: true });
+          return false;
+        }
+        var targetOwner = targetSpace === "account" ? accSnap.owner : null;
+        // F03: Compute target legacy link WITH targetOwner BEFORE binding/listing; never treat read failure as unlinked!
+        return loadDiskLegacyLinkSafe(targetOwner).then(function (linkRes) {
+          if (targetSpace === "account" && (!linkRes || !linkRes.ok)) {
+            appState.switching = false;
+            showToast((linkRes && linkRes.error) || "无法核对本机原版关联状态，已中止切换以防重复建档", { tone: "danger", persist: true });
+            return false;
+          }
+          cloudRuntime.workspace = targetSpace;
+          cloudRuntime.owner = targetOwner;
+          cloudRuntime.workspaceGeneration++;
+          clearCloudRelayMemory();
+          if (cloudRuntime.sync) {
+            if (targetSpace === "account") {
+              cloudRuntime.sync.setLinkedLegacyPlanId(linkRes.linkedPlanId || null);
+            } else {
+              cloudRuntime.sync.setLinkedLegacyPlanId(null);
+            }
+          }
+          clearProfileMemoryAndDom();
+          try {
+            appState.repo = S.openScopedRepo(getCurrentScope(), appState.probe, cloudRuntime.db);
+          } catch (err) {
+            cloudRuntime.workspace = "guest";
+            cloudRuntime.owner = null;
+            appState.repo = appState.probe ? appState.probe.host.repo : null;
+            appState.switching = false;
+            showToast((err && err.message) || "无法打开目标工作区存储", { tone: "danger", persist: true });
+            return false;
+          }
+          teardownCurrentContext();
+          return refreshPlanListMeta().then(function (items) {
+            appState.switching = false;
+            var valid = (items || []).filter(function (x) { return !x.damaged; });
+            var openTarget = preferredPlanId || "";
+            if (!openTarget && targetSpace === "account" && cloudRuntime.ledger) {
+              return cloudRuntime.ledger.getProfile(cloudRuntime.owner).then(function (prof) {
+                var savedId = prof && prof.activePlanId ? prof.activePlanId : "";
+                if (savedId && valid.some(function (x) { return x.id === savedId; })) {
+                  return loadAndActivateTarget(savedId);
+                }
+                if (valid.length === 1) return loadAndActivateTarget(valid[0].id);
+                if (valid.length > 1) { appState.overlayMode = "picker"; render(); return true; }
+                startNewPlanFlow(false);
+                return true;
+              });
+            }
+            if (openTarget && (openTarget === "legacy" || valid.some(function (x) { return x.id === openTarget; }))) {
+              return loadAndActivateTarget(openTarget);
+            }
+            if (targetSpace === "guest") {
+              var dec = S.resolveActive(Object.assign({}, appState.probe, { plans: { status: "ok", items: items } }), {});
+              if (dec.action === "open") return loadAndActivateTarget(dec.id);
+              if (dec.action === "picker") { appState.overlayMode = "picker"; render(); return true; }
+              startNewPlanFlow(true);
+              return true;
+            }
+            if (valid.length === 1) return loadAndActivateTarget(valid[0].id);
+            if (valid.length > 1) { appState.overlayMode = "picker"; render(); return true; }
+            startNewPlanFlow(false);
+            return true;
+          }).then(function () {
+            renderAccountChip();
+            reloadProfileForCurrentScope({ syncIfAccount: true });
+            return true;
+          });
+        });
+      }).catch(function (err) {
+        appState.switching = false;
+        showToast("切换工作区失败：" + ((err && err.message) || "未知错误"), { tone: "danger", persist: true });
+        return false;
+      });
+    }
+
+    if (store && store.state && store.state.timer && store.state.timer.running) {
+      openModal(
+        "当前计划正在计时",
+        "<p>切换工作区前，请先暂停或保存当前正在进行的计时。</p>",
+        [
+          { label: "取消", cls: "btn-secondary", defaultFocus: true },
+          { label: "暂停并切换", cls: "btn-primary", onClick: function () {
+            store.mutate(function (st) {
+              st.timer.accumulatedSec = getTimerElapsedSeconds(st.timer);
+              st.timer.running = false;
+              st.timer.startedAt = null;
+            });
+            executeSpaceSwitch();
+          }}
+        ]
+      );
+      return Promise.resolve(false);
+    }
+
+    return tryLeaveOverlay(function () { executeSpaceSwitch(); });
+  }
+
+  function triggerManualCloudSync() {
+    if (!cloudRuntime.sync || !cloudRuntime.account) {
+      openAccountModal();
+      return;
+    }
+    var snap = cloudRuntime.account.inspect();
+    if (!snap.signedIn) {
+      openAccountModal(snap.phase === "reauthRequired" ? "login" : null);
+      return;
+    }
+    var flushP = (store && isAccountWorkspace()) ? S.flushAndConfirm(store) : Promise.resolve({ ok: true });
+    flushP.then(function (fl) {
+      if (!fl.ok) {
+        showToast("本机还没存好，请先解决本机保存错误再同步", { tone: "danger", persist: true });
+        return;
+      }
+      return cloudRuntime.sync.reconcile({ manual: true, retryBlocked: true }).then(function (r) {
+        if (!r || !r.ok) {
+          var msg = (r && r.message) || "暂时连不上，已保存在本机。";
+          showToast(msg, { tone: "warn" });
+          announceCloudStatus(msg);
+          return;
+        }
+        var summaryText = r.conflicted > 0
+          ? (r.synced + " 份已同步，" + r.conflicted + " 份需要核对")
+          : ("已同步 " + r.synced + " 份计划" + (r.pending > 0 ? ("，" + r.pending + " 份待重试") : ""));
+        showToast(summaryText, { tone: r.conflicted > 0 ? "warn" : "ok" });
+        announceCloudStatus(summaryText);
+        if (isAccountWorkspace()) {
+          refreshPlanListMeta().then(function () {
+            if (appState.overlayMode === "picker") { render(); }
+          });
+        }
+        syncUserProfile("manual");
+      });
+    });
+  }
+
+  function openSyncConflict(planId, triggerEl) {
+    openAccountModal("conflict", triggerEl, { planId: planId });
+  }
+
+  function openFirstSyncReview(reviewModel, triggerEl) {
+    openAccountModal("review", triggerEl, { reviewModel: reviewModel });
+  }
+
+  function openAccountModal(initialStep, triggerEl, stepData) {
+    if (cloudRuntime.unavailableReason) {
+      openModal("暂无法使用账号同步", "<p>" + esc(cloudRuntime.unavailableReason) + "</p>", [
+        { label: "知道了", cls: "btn-primary", defaultFocus: true }
+      ]);
+      return;
+    }
+    if (A) {
+      var env = A.checkCloudEnvironment();
+      if (!env.supported) {
+        openModal("当前环境仅支持本机学习", "<p>" + esc(env.reason) + "</p>", [
+          { label: "继续只用本机", cls: "btn-primary", defaultFocus: true }
+        ]);
+        return;
+      }
+    }
+
+    var flow = {
+      step: initialStep || "",
+      email: "",
+      busy: false,
+      needsReauth: false,
+      cooldownTimer: null,
+      reviewModel: (stepData && stepData.reviewModel) || null,
+      conflictPlanId: (stepData && stepData.planId) || "",
+      perItemMode: false,
+      replaceSpec: null,
+      resetSpec: stepData || null,
+      pendingConfig: null,
+      vvHandler: null
+    };
+
+    var savedTrigger = triggerEl || document.activeElement;
+
+    function clearStepResources() {
+      if (flow.cooldownTimer) { clearInterval(flow.cooldownTimer); flow.cooldownTimer = null; }
+      var body = $("modal-body");
+      if (body) {
+        body.querySelectorAll('input[type="password"], #account-code, #account-public-key').forEach(function (inp) {
+          inp.value = "";
+        });
+      }
+    }
+
+    function disposeModalSession() {
+      clearStepResources();
+      if (flow.vvHandler && global.visualViewport) {
+        global.visualViewport.removeEventListener("resize", flow.vvHandler);
+        flow.vvHandler = null;
+      }
+      var panel = $("modal-root") && $("modal-root").querySelector(".modal-panel");
+      if (panel) {
+        panel.style.maxHeight = "";
+        panel.removeAttribute("data-account-size");
+      }
+      if (cloudRuntime.account && cloudRuntime.account.inspect().hasRecoverySession) {
+        cloudRuntime.account.cancelRecovery();
+      }
+      if ($("modal-body")) $("modal-body").innerHTML = "";
+    }
+
+    function setModalError(msg, fieldId) {
+      var errEl = $("modal-error");
+      if (!errEl) return;
+      if (!msg) {
+        errEl.textContent = "";
+        errEl.hidden = true;
+        return;
+      }
+      errEl.textContent = msg;
+      errEl.hidden = false;
+      if (fieldId && $(fieldId)) {
+        $(fieldId).setAttribute("aria-invalid", "true");
+        $(fieldId).focus();
+      }
+    }
+
+    function setDialogSize(wide) {
+      var panel = $("modal-root") && $("modal-root").querySelector(".modal-panel");
+      if (!panel) return;
+      panel.setAttribute("data-dialog-kind", "account");
+      if (wide) panel.setAttribute("data-account-size", "wide");
+      else panel.removeAttribute("data-account-size");
+    }
+
+    function attachViewportFit() {
+      // F12: Handled globally by openModal()/closeModal() for all dialogs
+      attachGlobalModalViewportFit();
+    }
+
+    function wirePasswordToggles(root) {
+      root.querySelectorAll("[data-pw-toggle]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var targetId = btn.getAttribute("data-pw-toggle");
+          var inp = $(targetId);
+          if (!inp) return;
+          var show = inp.type === "password";
+          inp.type = show ? "text" : "password";
+          btn.setAttribute("aria-pressed", String(show));
+          btn.textContent = show ? "隐藏" : "显示";
+        });
+      });
+    }
+
+    function afterSignedInFlow(loginRes) {
+      cloudRuntime.owner = loginRes.owner;
+      var sessEpoch = cloudRuntime.account.inspect().sessionEpoch;
+      if (loginRes.warning) showToast(loginRes.warning, { tone: "warn", persist: true });
+
+      return loadDiskLegacyLinkSafe(loginRes.owner).then(function (linkRes) {
+        if (!linkRes || !linkRes.ok) {
+          showToast((linkRes && linkRes.error) || "无法核对本机原版关联状态，已暂停账号同步", { tone: "danger", persist: true });
+          closeModal();
+          return null;
+        }
+        cloudRuntime.sync.bindOwner(loginRes.owner, sessEpoch, { linkedLegacyPlanId: linkRes.linkedPlanId || null });
+        return collectGuestPlanSources();
+      }).then(function (guestRes) {
+        if (guestRes === null) return null;
+        if (!guestRes.ok) {
+          showToast("无法完整读取本机计划（" + guestRes.errors.join("；") + "），已中止首次自动核对以防误判为空，本机学习和导出不受影响。", { tone: "danger", persist: true });
+          closeModal();
+          return null;
+        }
+        return cloudRuntime.sync.prepareLogin(guestRes.items);
+      }).then(function (review) {
+        if (review === null) return;
+        if (!review || !review.ok) {
+          showToast((review && review.message) || "暂时没法核对两边的计划，先在本机学习。", { tone: "warn", persist: true });
+          closeModal();
+          return;
+        }
+        if (review.scenario === "existing_account") {
+          closeModal();
+          switchWorkspace("account").then(function () {
+            cloudRuntime.sync.reconcile({ manual: false }).catch(function () {});
+          });
+          return;
+        }
+        if (review.scenario === "empty_both") {
+          return cloudRuntime.sync.decideFirstSync({ action: "keep_both", selectedGuests: [], remoteIdsToPull: [] }).then(function () {
+            closeModal();
+            switchWorkspace("account");
+            showToast("账号已就绪，粘贴清单即可开始学习", { tone: "ok" });
+          });
+        }
+        if (review.scenario === "remote_only") {
+          var rIds = review.remotePlans.map(function (r) { return r.planId; });
+          return cloudRuntime.sync.decideFirstSync({ action: "use_cloud", selectedGuests: [], remoteIdsToPull: rIds }).then(function (dec) {
+            closeModal();
+            var openPid = rIds.length === 1 ? rIds[0] : "";
+            switchWorkspace("account", openPid);
+            showToast("已同步 " + rIds.length + " 份云端计划", { tone: "ok" });
+            announceCloudStatus("已同步 " + rIds.length + " 份云端计划");
+          });
+        }
+        flow.reviewModel = review;
+        renderStep("review");
+      });
+    }
+
+    function renderStep(stepName) {
+      clearStepResources();
+      flow.step = stepName;
+      flow.busy = false;
+      setModalError("");
+
+      var acc = cloudRuntime.account;
+      var snap = acc ? acc.inspect() : null;
+      var syncSum = cloudRuntime.sync ? cloudRuntime.sync.getSummary() : null;
+
+      if (!stepName) {
+        if (!snap || !snap.configured) stepName = "setup";
+        else if (snap.signedIn) stepName = "manage";
+        else stepName = "login";
+        flow.step = stepName;
+      }
+
+      if (stepName === "import_local") {
+        collectGuestPlanSources().then(function (gRes) {
+          if (!gRes || !gRes.ok) {
+            return { ok: false, message: "本机部分计划读取失败（" + ((gRes && gRes.errors && gRes.errors.join("；")) || "读取异常") + "），无法安全核对。" };
+          }
+          return cloudRuntime.sync.prepareLogin(gRes.items);
+        }).then(function (rev) {
+          if (!rev || !rev.ok) {
+            setModalError((rev && rev.message) || "暂时没法核对本机与云端计划。");
+            return;
+          }
+          flow.reviewModel = rev;
+          renderStep("review");
+        });
+        openModal("正在读取本机与云端计划…", '<div class="account-panel" data-step="loading"><p class="account-lead">正在核对两边计划摘要，请稍候…</p></div>', [
+          { label: "取消", cls: "btn-secondary" }
+        ]);
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        return;
+      }
+
+      /* ---------- STEP: SETUP (No public project configured OR switching server) ---------- */
+      if (stepName === "setup") {
+        var hostHint = flow.pendingConfig
+          ? '<div class="banner banner-ok" style="padding:8px 10px;">已读取连接文件，目标同步服务：<strong>' + esc(flow.pendingConfig.projectHost) + '</strong>。请确认与管理员提供的地址一致。</div>'
+          : '';
+        var htmlSetup =
+          '<div class="account-panel" data-step="setup">' +
+            '<p class="account-lead">不登录也能学习。车队发过连接文件的话，选一次就好。</p>' +
+            hostHint +
+            '<div class="field-row">' +
+              '<button id="btn-pick-cloud-cfg" type="button" class="btn btn-primary btn-sm">选择连接文件</button>' +
+              '<input id="account-config-file" type="file" accept=".json,application/json" hidden>' +
+            '</div>' +
+            '<details id="account-advanced" class="details-box"' + (flow.pendingConfig ? '' : '') + '>' +
+              '<summary><span>自建服务器高级设置</span></summary>' +
+              '<form id="account-form" class="account-form" style="margin-top:8px;" novalidate>' +
+                '<div class="field-group">' +
+                  '<label class="field-label" for="account-project-url">项目地址（Project URL）</label>' +
+                  '<input id="account-project-url" class="input input-sm" type="url" inputmode="url" autocapitalize="none" spellcheck="false" placeholder="https://你的项目.supabase.co 或自建 HTTPS 域名" value="' + esc(flow.pendingConfig ? flow.pendingConfig.projectUrl : (snap && snap.projectUrl ? snap.projectUrl : "")) + '">' +
+                '</div>' +
+                '<div class="field-group">' +
+                  '<label class="field-label" for="account-public-key">公开连接码（Publishable Key 或旧版 Anon Key）</label>' +
+                  '<input id="account-public-key" class="input input-sm" type="text" autocapitalize="none" spellcheck="false" placeholder="sb_publishable_... 或旧版 anon key">' +
+                  '<span class="muted" style="font-size:12px;">只填公开连接码，不要填管理员密钥（Secret / service_role）。保存后不回显全文。</span>' +
+                '</div>' +
+                '<button id="btn-save-cloud-cfg" type="submit" class="btn btn-secondary btn-sm">核对主机并保存</button>' +
+              '</form>' +
+            '</details>' +
+          '</div>';
+
+        var setupBtns = [{ label: "继续只用本机", cls: "btn-secondary", defaultFocus: !flow.pendingConfig }];
+        if (flow.pendingConfig) {
+          setupBtns.push({
+            label: "确认连接到此服务",
+            cls: "btn-primary",
+            defaultFocus: true,
+            keepOpen: true,
+            onClick: function () {
+              var cfg = flow.pendingConfig;
+              acc.configurePublicProject({
+                projectUrl: cfg.projectUrl,
+                publishableKey: cfg.publicKey,
+                provider: cfg.provider,
+                inviteRequired: cfg.inviteRequired
+              }).then(function (r) {
+                if (!r.ok) { setModalError(r.message); return; }
+                flow.pendingConfig = null;
+                renderStep("login");
+              });
+            }
+          });
+        }
+        openModal("连接你的同步服务", htmlSetup, setupBtns);
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        attachViewportFit();
+
+        var pickBtn = $("btn-pick-cloud-cfg");
+        var fileInp = $("account-config-file");
+        if (pickBtn && fileInp) {
+          pickBtn.addEventListener("click", function () { fileInp.value = ""; fileInp.click(); });
+          fileInp.addEventListener("change", function (e) {
+            var f = e.target.files && e.target.files[0];
+            if (!f) return;
+            var reader = new FileReader();
+            reader.onload = function () {
+              var parsed = A.parsePublicConfigFile(String(reader.result || ""));
+              if (!parsed.ok) { setModalError(parsed.error); return; }
+              flow.pendingConfig = parsed.config;
+              renderStep("setup");
+            };
+            reader.readAsText(f, "utf-8");
+          });
+        }
+        var formS = $("account-form");
+        if (formS) {
+          formS.addEventListener("submit", function (e) {
+            e.preventDefault();
+            if (flow.busy) return;
+            setModalError("");
+            var uVal = $("account-project-url") ? $("account-project-url").value : "";
+            var kVal = $("account-public-key") ? $("account-public-key").value : "";
+            var uCheck = A.normalizeProjectUrl(uVal);
+            if (!uCheck.ok) { setModalError(uCheck.error, "account-project-url"); return; }
+            var kCheck = A.validatePublicKey(kVal, uCheck.projectRef);
+            if (!kCheck.ok) { setModalError(kCheck.error, "account-public-key"); return; }
+            flow.pendingConfig = { projectUrl: uCheck.origin, projectHost: uCheck.host, projectRef: uCheck.projectRef, provider: uCheck.provider, publicKey: kCheck.key };
+            if ($("account-public-key")) $("account-public-key").value = "";
+            renderStep("setup");
+          });
+        }
+        return;
+      }
+
+      /* ---------- STEP: LOGIN ---------- */
+      if (stepName === "login") {
+        var htmlLogin =
+          '<div class="account-panel" data-step="login">' +
+            '<p class="account-lead">用同一个邮箱登录，计划和已记学时就能同步。</p>' +
+            '<div class="account-host-bar">' +
+              '<span>同步服务：<strong>' + esc(snap.projectHost) + '</strong></span>' +
+              '<button type="button" class="btn btn-ghost btn-xs" data-acc-go="setup">更换服务</button>' +
+            '</div>' +
+            '<form id="account-form" class="account-form" novalidate>' +
+              '<div class="field-group">' +
+                '<label class="field-label" for="account-email">邮箱</label>' +
+                '<input id="account-email" class="input" type="email" autocomplete="username" inputmode="email" autocapitalize="none" spellcheck="false" value="' + esc(flow.email) + '" placeholder="name@example.com">' +
+              '</div>' +
+              '<div class="field-group">' +
+                '<label class="field-label" for="account-password">密码</label>' +
+                '<div class="account-pw-row">' +
+                  '<input id="account-password" class="input" type="password" autocomplete="current-password" placeholder="输入密码">' +
+                  '<button type="button" class="btn btn-ghost btn-sm" data-pw-toggle="account-password" aria-pressed="false">显示</button>' +
+                '</div>' +
+              '</div>' +
+              '<label class="account-remember-label">' +
+                '<input id="account-remember" type="checkbox">' +
+                '<span>记住这台设备<span class="account-remember-sub">私人设备可选。下次离线也能打开账号计划。</span></span>' +
+              '</label>' +
+            '</form>' +
+            '<div class="account-links">' +
+              '<button type="button" class="btn btn-ghost btn-xs" data-acc-go="signup">注册账号</button>' +
+              '<button type="button" class="btn btn-ghost btn-xs" data-acc-go="recover">忘记密码</button>' +
+            '</div>' +
+          '</div>';
+
+        openModal("登录后换设备接着学", htmlLogin, [
+          { label: "继续只用本机", cls: "btn-secondary" },
+          { label: "登录", cls: "btn-primary", defaultFocus: true, keepOpen: true, onClick: function () {
+            var f = $("account-form");
+            if (f) f.requestSubmit();
+          }}
+        ]);
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        attachViewportFit();
+        wirePasswordToggles($("modal-body"));
+        $("modal-body").querySelectorAll("[data-acc-go]").forEach(function (b) {
+          b.addEventListener("click", function () {
+            if ($("account-email")) flow.email = $("account-email").value.trim();
+            renderStep(b.getAttribute("data-acc-go"));
+          });
+        });
+        $("account-form").addEventListener("submit", function (e) {
+          e.preventDefault();
+          if (flow.busy) return;
+          setModalError("");
+          var em = $("account-email").value.trim();
+          var pw = $("account-password").value;
+          var rem = !!$("account-remember").checked;
+          flow.email = em;
+          flow.busy = true;
+          var subBtn = $("modal-footer").querySelector(".btn-primary");
+          if (subBtn) { subBtn.disabled = true; subBtn.setAttribute("aria-busy", "true"); subBtn.textContent = "正在登录…"; }
+          acc.signIn(em, pw, { remember: rem }).then(function (res) {
+            if (!res.ok) {
+              flow.busy = false;
+              if (subBtn) { subBtn.disabled = false; subBtn.removeAttribute("aria-busy"); subBtn.textContent = "登录"; }
+              setModalError(res.message);
+              return;
+            }
+            if ($("account-password")) $("account-password").value = "";
+            return afterSignedInFlow(res);
+          });
+        });
+        if ($("account-email") && !flow.email) $("account-email").focus();
+        return;
+      }
+
+      /* ---------- STEP: SIGNUP ---------- */
+      if (stepName === "signup") {
+        var isSelfHostedSign = snap && snap.provider === "selfhosted";
+        var needInvite = !!(snap && snap.inviteRequired);
+        var signSubmitLabel = isSelfHostedSign ? "注册并立即登录" : "注册并验证邮箱";
+        var inviteFieldHtml = isSelfHostedSign
+          ? ('<div class="field-group">' +
+               '<label class="field-label" for="account-invite-code">' + (needInvite ? '邀请码（必填）' : '邀请码（如服务器有设置）') + '</label>' +
+               '<input id="account-invite-code" class="input mono" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="' + (needInvite ? '输入车队/管理员提供的邀请码' : '无邀请码可留空') + '">' +
+             '</div>')
+          : '';
+        var signRememberHtml = isSelfHostedSign
+          ? ('<label class="account-remember-label">' +
+               '<input id="account-remember" type="checkbox">' +
+               '<span>记住这台设备<span class="account-remember-sub">私人设备可选。下次离线也能打开账号计划。</span></span>' +
+             '</label>')
+          : '';
+        var htmlSign =
+          '<div class="account-panel" data-step="signup">' +
+            '<p class="account-lead">' + (isSelfHostedSign ? '用邮箱和密码直接注册，注册完立即进入个人云同步空间。' : '每个人用自己的邮箱，学习记录互相独立。') + '</p>' +
+            '<div class="account-host-bar"><span>同步服务：<strong>' + esc(snap.projectHost) + '</strong></span></div>' +
+            '<form id="account-form" class="account-form" novalidate>' +
+              '<div class="field-group">' +
+                '<label class="field-label" for="account-email">邮箱</label>' +
+                '<input id="account-email" class="input" type="email" autocomplete="username" inputmode="email" autocapitalize="none" spellcheck="false" value="' + esc(flow.email) + '" placeholder="name@example.com">' +
+              '</div>' +
+              '<div class="field-group">' +
+                '<label class="field-label" for="account-new-password">设置密码</label>' +
+                '<div class="account-pw-row">' +
+                  '<input id="account-new-password" class="input" type="password" autocomplete="new-password" placeholder="至少 8 个字符">' +
+                  '<button type="button" class="btn btn-ghost btn-sm" data-pw-toggle="account-new-password" aria-pressed="false">显示</button>' +
+                '</div>' +
+                '<span class="muted" style="font-size:12px;">至少 8 个字符，建议使用长且独立的密码。</span>' +
+              '</div>' +
+              '<div class="field-group">' +
+                '<label class="field-label" for="account-confirm-password">再输一次密码</label>' +
+                '<div class="account-pw-row">' +
+                  '<input id="account-confirm-password" class="input" type="password" autocomplete="new-password">' +
+                  '<button type="button" class="btn btn-ghost btn-sm" data-pw-toggle="account-confirm-password" aria-pressed="false">显示</button>' +
+                '</div>' +
+              '</div>' +
+              inviteFieldHtml +
+              signRememberHtml +
+            '</form>' +
+            '<div class="account-links"><button type="button" class="btn btn-ghost btn-xs" data-acc-go="login">已有账号，去登录</button></div>' +
+          '</div>';
+
+        openModal("注册个人账号", htmlSign, [
+          { label: "取消", cls: "btn-secondary" },
+          { label: signSubmitLabel, cls: "btn-primary", defaultFocus: true, keepOpen: true, onClick: function () {
+            var f = $("account-form");
+            if (f) f.requestSubmit();
+          }}
+        ]);
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        attachViewportFit();
+        wirePasswordToggles($("modal-body"));
+        $("modal-body").querySelector("[data-acc-go='login']").addEventListener("click", function () {
+          flow.email = $("account-email").value.trim();
+          renderStep("login");
+        });
+        $("account-form").addEventListener("submit", function (e) {
+          e.preventDefault();
+          if (flow.busy) return;
+          setModalError("");
+          var em = $("account-email").value.trim();
+          var pw1 = $("account-new-password").value;
+          var pw2 = $("account-confirm-password").value;
+          var invCode = $("account-invite-code") ? $("account-invite-code").value.trim() : "";
+          var remSign = $("account-remember") ? !!$("account-remember").checked : false;
+          flow.email = em;
+          if (pw1 !== pw2) { setModalError("两次密码不一样，请再输一次。", "account-confirm-password"); return; }
+          if (needInvite && !invCode) { setModalError("请先填写邀请码。", "account-invite-code"); return; }
+          flow.busy = true;
+          var subBtn = $("modal-footer").querySelector(".btn-primary");
+          if (subBtn) { subBtn.disabled = true; subBtn.setAttribute("aria-busy", "true"); subBtn.textContent = "正在提交…"; }
+          acc.signUp(em, pw1, { inviteCode: invCode, remember: remSign }).then(function (res) {
+            if (!res.ok) {
+              flow.busy = false;
+              if (subBtn) { subBtn.disabled = false; subBtn.removeAttribute("aria-busy"); subBtn.textContent = signSubmitLabel; }
+              setModalError(res.message, res.code === "INVALID_INVITE_CODE" ? "account-invite-code" : undefined);
+              return;
+            }
+            if ($("account-new-password")) $("account-new-password").value = "";
+            if ($("account-confirm-password")) $("account-confirm-password").value = "";
+            if ($("account-invite-code")) $("account-invite-code").value = "";
+            if (!res.needsVerification) {
+              return afterSignedInFlow(res);
+            }
+            renderStep("verify");
+          });
+        });
+        return;
+      }
+
+      /* ---------- STEP: VERIFY SIGNUP OTP ---------- */
+      if (stepName === "verify") {
+        var htmlVer =
+          '<div class="account-panel" data-step="verify">' +
+            '<p class="account-lead">请把邮件里的数字填在这里。没找到可看看垃圾邮件。</p>' +
+            '<form id="account-form" class="account-form" novalidate>' +
+              '<div class="field-group">' +
+                '<label class="field-label" for="account-code">邮箱验证码（数字）</label>' +
+                '<input id="account-code" class="input mono" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="输入邮件里的数字验证码">' +
+              '</div>' +
+            '</form>' +
+            '<div class="account-links">' +
+              '<button id="btn-resend-otp" type="button" class="btn btn-secondary btn-xs">重新发送</button>' +
+              '<button type="button" class="btn btn-ghost btn-xs" data-acc-go="signup">改用其他邮箱</button>' +
+            '</div>' +
+          '</div>';
+
+        openModal("查看邮箱里的验证码", htmlVer, [
+          { label: "取消", cls: "btn-secondary" },
+          { label: "确认邮箱", cls: "btn-primary", defaultFocus: true, keepOpen: true, onClick: function () {
+            var f = $("account-form");
+            if (f) f.requestSubmit();
+          }}
+        ]);
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        attachViewportFit();
+
+        function updateCooldownBtn() {
+          var b = $("btn-resend-otp");
+          if (!b) return;
+          var rem = Math.ceil(((acc.inspect().resendCooldownUntil || 0) - Date.now()) / 1000);
+          if (rem > 0) { b.disabled = true; b.textContent = "重新发送（还需 " + rem + " 秒）"; }
+          else { b.disabled = flow.busy; b.textContent = "重新发送"; }
+        }
+        updateCooldownBtn();
+        flow.cooldownTimer = setInterval(updateCooldownBtn, 1000);
+
+        $("btn-resend-otp").addEventListener("click", function () {
+          setModalError("");
+          acc.resendSignup(flow.email).then(function (r) {
+            if (!r.ok) setModalError(r.message);
+            else showToast(r.message, { tone: "info" });
+            updateCooldownBtn();
+          });
+        });
+        $("modal-body").querySelector("[data-acc-go='signup']").addEventListener("click", function () { renderStep("signup"); });
+        $("account-form").addEventListener("submit", function (e) {
+          e.preventDefault();
+          if (flow.busy) return;
+          setModalError("");
+          var code = $("account-code").value.trim();
+          if (!/^\d{4,12}$/.test(code)) { setModalError("请输入邮件里的纯数字验证码（保留前导 0）。", "account-code"); return; }
+          flow.busy = true;
+          var subBtn = $("modal-footer").querySelector(".btn-primary");
+          if (subBtn) { subBtn.disabled = true; subBtn.setAttribute("aria-busy", "true"); subBtn.textContent = "正在验证…"; }
+          acc.verifySignup(flow.email, code, { remember: false }).then(function (res) {
+            if (!res.ok) {
+              flow.busy = false;
+              if (subBtn) { subBtn.disabled = false; subBtn.removeAttribute("aria-busy"); subBtn.textContent = "确认邮箱"; }
+              setModalError(res.message, "account-code");
+              return;
+            }
+            if ($("account-code")) $("account-code").value = "";
+            return afterSignedInFlow(res);
+          });
+        });
+        if ($("account-code")) $("account-code").focus();
+        return;
+      }
+
+      /* ---------- STEP: RECOVER / RECOVERY-CODE / RESET ---------- */
+      if (stepName === "recover") {
+        if (snap && snap.provider === "selfhosted") {
+          openModal("找回密码（自建同步服务）",
+            '<div class="account-panel" data-step="recover">' +
+              '<p class="account-lead">当前连接的同步服务（<strong>' + esc(snap.projectHost) + '</strong>）未开启外部自动发信，无法发送邮件验证码。</p>' +
+              '<div class="banner banner-info" style="padding:8px 10px;font-size:12.5px;">' +
+                '• <strong>已登录状态</strong>：可在「账号与同步 → 修改密码」验证当前密码后直接改密。<br>' +
+                '• <strong>忘记密码</strong>：请联系管理员核验身份后重置，请勿发送密码。' +
+              '</div>' +
+            '</div>',
+            [{ label: "返回登录", cls: "btn-primary", defaultFocus: true, keepOpen: true, onClick: function () { renderStep("login"); } }]
+          );
+          cloudRuntime.modalDisposeHook = disposeModalSession;
+          setDialogSize(false);
+          return;
+        }
+        openModal("找回密码",
+          '<div class="account-panel" data-step="recover">' +
+            '<p class="account-lead">填入注册时用的邮箱。</p>' +
+            '<form id="account-form" class="account-form" novalidate>' +
+              '<div class="field-group"><label class="field-label" for="account-email">邮箱</label>' +
+              '<input id="account-email" class="input" type="email" autocomplete="username" inputmode="email" autocapitalize="none" spellcheck="false" value="' + esc(flow.email) + '"></div>' +
+            '</form>' +
+          '</div>',
+          [
+            { label: "返回登录", cls: "btn-secondary", keepOpen: true, onClick: function () { renderStep("login"); } },
+            { label: "发送验证码", cls: "btn-primary", defaultFocus: true, keepOpen: true, onClick: function () { $("account-form").requestSubmit(); } }
+          ]
+        );
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        attachViewportFit();
+        $("account-form").addEventListener("submit", function (e) {
+          e.preventDefault();
+          if (flow.busy) return;
+          setModalError("");
+          flow.email = $("account-email").value.trim();
+          flow.busy = true;
+          acc.requestRecovery(flow.email).then(function (r) {
+            flow.busy = false;
+            if (!r.ok) { setModalError(r.message); return; }
+            renderStep("recovery-code");
+          });
+        });
+        return;
+      }
+
+      if (stepName === "recovery-code") {
+        openModal("输入找回密码的验证码",
+          '<div class="account-panel" data-step="recovery-code">' +
+            '<p class="account-lead">如果这个邮箱能用来找回密码，请查看验证码。</p>' +
+            '<form id="account-form" class="account-form" novalidate>' +
+              '<div class="field-group"><label class="field-label" for="account-code">找回验证码（数字）</label>' +
+              '<input id="account-code" class="input mono" type="text" inputmode="numeric" autocomplete="one-time-code"></div>' +
+            '</form>' +
+            '<div class="account-links"><button type="button" class="btn btn-ghost btn-xs" data-acc-go="recover">重新填写邮箱</button></div>' +
+          '</div>',
+          [
+            { label: "取消", cls: "btn-secondary" },
+            { label: "下一步", cls: "btn-primary", defaultFocus: true, keepOpen: true, onClick: function () { $("account-form").requestSubmit(); } }
+          ]
+        );
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        attachViewportFit();
+        $("modal-body").querySelector("[data-acc-go='recover']").addEventListener("click", function () { renderStep("recover"); });
+        $("account-form").addEventListener("submit", function (e) {
+          e.preventDefault();
+          if (flow.busy) return;
+          setModalError("");
+          var code = $("account-code").value.trim();
+          flow.busy = true;
+          acc.verifyRecovery(flow.email, code).then(function (r) {
+            flow.busy = false;
+            if (!r.ok) { setModalError(r.message, "account-code"); return; }
+            if ($("account-code")) $("account-code").value = "";
+            renderStep("reset");
+          });
+        });
+        return;
+      }
+
+      if (stepName === "reset") {
+        openModal("设置新密码",
+          '<div class="account-panel" data-step="reset">' +
+            '<p class="account-lead">保存后，请用新密码重新登录。</p>' +
+            '<form id="account-form" class="account-form" novalidate>' +
+              '<div class="field-group"><label class="field-label" for="account-new-password">新密码</label>' +
+                '<div class="account-pw-row"><input id="account-new-password" class="input" type="password" autocomplete="new-password"><button type="button" class="btn btn-ghost btn-sm" data-pw-toggle="account-new-password" aria-pressed="false">显示</button></div>' +
+              '</div>' +
+              '<div class="field-group"><label class="field-label" for="account-confirm-password">确认新密码</label>' +
+                '<div class="account-pw-row"><input id="account-confirm-password" class="input" type="password" autocomplete="new-password"><button type="button" class="btn btn-ghost btn-sm" data-pw-toggle="account-confirm-password" aria-pressed="false">显示</button></div>' +
+              '</div>' +
+            '</form>' +
+          '</div>',
+          [
+            { label: "取消", cls: "btn-secondary", onClick: function () { acc.cancelRecovery(); } },
+            { label: "保存新密码", cls: "btn-primary", defaultFocus: true, keepOpen: true, onClick: function () { $("account-form").requestSubmit(); } }
+          ]
+        );
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        attachViewportFit();
+        wirePasswordToggles($("modal-body"));
+        $("account-form").addEventListener("submit", function (e) {
+          e.preventDefault();
+          if (flow.busy) return;
+          setModalError("");
+          var p1 = $("account-new-password").value;
+          var p2 = $("account-confirm-password").value;
+          if (p1 !== p2) { setModalError("两次密码不一样，请再输一次。", "account-confirm-password"); return; }
+          flow.busy = true;
+          acc.resetPassword(p1).then(function (r) {
+            flow.busy = false;
+            if (!r.ok) { setModalError(r.message); return; }
+            showToast(r.message, { tone: "ok" });
+            renderStep("login");
+          });
+        });
+        return;
+      }
+
+      /* ---------- STEP: CHANGE PASSWORD (Signed-in) ---------- */
+      if (stepName === "change") {
+        openModal("修改密码",
+          '<div class="account-panel" data-step="change">' +
+            '<p class="account-lead">先输入现在的密码，再设置新密码。</p>' +
+            '<form id="account-form" class="account-form" novalidate>' +
+              '<div class="field-group"><label class="field-label" for="account-password">现在的密码</label>' +
+                '<div class="account-pw-row"><input id="account-password" class="input" type="password" autocomplete="current-password"><button type="button" class="btn btn-ghost btn-sm" data-pw-toggle="account-password" aria-pressed="false">显示</button></div>' +
+              '</div>' +
+              '<div class="field-group"><label class="field-label" for="account-new-password">新密码</label>' +
+                '<div class="account-pw-row"><input id="account-new-password" class="input" type="password" autocomplete="new-password"><button type="button" class="btn btn-ghost btn-sm" data-pw-toggle="account-new-password" aria-pressed="false">显示</button></div>' +
+              '</div>' +
+              '<div class="field-group"><label class="field-label" for="account-confirm-password">确认新密码</label>' +
+                '<div class="account-pw-row"><input id="account-confirm-password" class="input" type="password" autocomplete="new-password"><button type="button" class="btn btn-ghost btn-sm" data-pw-toggle="account-confirm-password" aria-pressed="false">显示</button></div>' +
+              '</div>' +
+              (flow.needsReauth ? (
+                '<div class="settings-box">' +
+                  '<p class="account-lead" style="margin-bottom:6px;">为了保护账号，再验证一次邮箱。</p>' +
+                  '<div class="field-row" style="margin-bottom:6px;"><button id="btn-send-reauth" type="button" class="btn btn-secondary btn-xs">发送验证码</button></div>' +
+                  '<input id="account-code" class="input mono" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="输入邮箱里的数字验证码">' +
+                '</div>'
+              ) : '') +
+            '</form>' +
+          '</div>',
+          [
+            { label: "取消", cls: "btn-secondary", keepOpen: true, onClick: function () { flow.needsReauth = false; renderStep("manage"); } },
+            { label: "保存新密码", cls: "btn-primary", defaultFocus: true, keepOpen: true, onClick: function () { $("account-form").requestSubmit(); } }
+          ]
+        );
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        attachViewportFit();
+        wirePasswordToggles($("modal-body"));
+        if ($("btn-send-reauth")) {
+          $("btn-send-reauth").addEventListener("click", function () {
+            acc.requestReauth().then(function (r) {
+              if (!r.ok) setModalError(r.message);
+              else showToast(r.message, { tone: "info" });
+            });
+          });
+        }
+        $("account-form").addEventListener("submit", function (e) {
+          e.preventDefault();
+          if (flow.busy) return;
+          setModalError("");
+          var cur = $("account-password").value;
+          var p1 = $("account-new-password").value;
+          var p2 = $("account-confirm-password").value;
+          var nonce = $("account-code") ? $("account-code").value.trim() : "";
+          if (p1 !== p2) { setModalError("两次密码不一样，请再输一次。", "account-confirm-password"); return; }
+          flow.busy = true;
+          acc.changePassword(cur, p1, nonce).then(function (r) {
+            flow.busy = false;
+            if (!r.ok) {
+              if (r.needsReauth) { flow.needsReauth = true; renderStep("change"); setModalError(r.message); return; }
+              setModalError(r.message);
+              return;
+            }
+            flow.needsReauth = false;
+            cloudRuntime.sync.bindOwner(null, 0);
+            switchWorkspace("guest");
+            showToast(r.message, { tone: "ok" });
+            renderStep("login");
+          });
+        });
+        return;
+      }
+
+      /* ---------- STEP: MANAGE (Account & Sync Hub) ---------- */
+      if (stepName === "manage") {
+        var counts = syncSum ? syncSum.counts : { clean: 0, queued: 0, conflict: 0, offline: 0 };
+        var pendingTotal = syncSum ? syncSum.pendingCount : 0;
+        var hasDiskLegacy = !!(appState.probe && appState.probe.host && appState.probe.host.diskAvailable && appState.probe.legacy && appState.probe.legacy.status === "present" && appState.probe.legacy.originInfo && appState.probe.legacy.originInfo.templateKey === "route-b-140h");
+        var isLegacyLinkedToMe = !!(cloudRuntime.legacyLink && cloudRuntime.legacyLink.owner === snap.owner && cloudRuntime.legacyLink.planId);
+        var isLegacyLinkedToOther = !!(cloudRuntime.legacyLink && cloudRuntime.legacyLink.owner && cloudRuntime.legacyLink.owner !== snap.owner);
+
+        var primaryLabel = "立即同步";
+        var primaryAction = function () { triggerManualCloudSync(); closeModal(); };
+        if (snap.phase === "reauthRequired") {
+          primaryLabel = "重新登录";
+          primaryAction = function () { renderStep("login"); };
+        } else if (syncSum && syncSum.conflictCount > 0) {
+          primaryLabel = "核对记录";
+          primaryAction = function () {
+            var firstCid = Object.keys(syncSum.plans).find(function (k) { return syncSum.plans[k].state === "conflict"; });
+            flow.conflictPlanId = firstCid || "";
+            renderStep("conflict");
+          };
+        }
+
+        var htmlManage =
+          '<div class="account-panel" data-step="manage">' +
+            '<div class="account-host-bar">' +
+              '<span><strong>' + esc(snap.emailMasked) + '</strong> · ' + esc(snap.projectHost) + '</span>' +
+              '<span class="badge">' + esc(isAccountWorkspace() ? '账号计划' : '正在看本机计划') + '</span>' +
+            '</div>' +
+            '<p class="account-lead">同步只保存在你的账号，不会发到队友群。上次同步：' + esc(formatLocalDateTime(syncSum && syncSum.lastSuccessAt)) + '</p>' +
+            '<div class="account-stat-grid">' +
+              '<div class="account-stat-box"><div class="account-stat-num">' + counts.clean + '</div><div class="account-stat-lbl">已同步</div></div>' +
+              '<div class="account-stat-box"><div class="account-stat-num">' + pendingTotal + '</div><div class="account-stat-lbl">待同步</div></div>' +
+              '<div class="account-stat-box"><div class="account-stat-num">' + counts.conflict + '</div><div class="account-stat-lbl">需核对</div></div>' +
+            '</div>' +
+            '<div class="field-row">' +
+              '<button type="button" class="btn btn-secondary btn-sm" data-mgr="switch_space">' + (isAccountWorkspace() ? '返回仅本机计划' : '切到账号计划') + '</button>' +
+              '<button type="button" class="btn btn-secondary btn-sm" data-mgr="import_local">从本机加入</button>' +
+              '<button type="button" class="btn btn-secondary btn-sm" data-mgr="recovery">查看替换前的记录</button>' +
+              '<button type="button" class="btn btn-secondary btn-sm" data-mgr="toggle_pause">' + (syncSum && syncSum.paused ? '恢复自动同步' : '暂停自动同步') + '</button>' +
+            '</div>' +
+            (hasDiskLegacy ? (
+              '<div class="settings-box">' +
+                '<div class="settings-box-title">本机原版寒假计划（2027 路线 B）</div>' +
+                '<p class="account-lead" style="margin-bottom:8px;">' +
+                  (isLegacyLinkedToMe
+                    ? '已开启原版关联同步。飞书个人 6 表、配置和本地题库仍只留在这台电脑。'
+                    : (isLegacyLinkedToOther ? '本机原版当前已关联另一个账号，不能直接接管。' : '默认关闭。开启后，这台电脑的原版打卡会与账号同步，其他设备只接收学习内容、不获得飞书个人表权限。')) +
+                '</p>' +
+                (!isLegacyLinkedToOther ? '<button type="button" class="btn btn-secondary btn-xs" data-mgr="legacy_link">' + (isLegacyLinkedToMe ? '解除原版关联…' : '让这台电脑的原版也跟着同步…') + '</button>' : '') +
+              '</div>'
+            ) : '') +
+            (profileRuntime.pendingConflict ? (
+              '<div class="banner banner-warn" style="padding:8px 10px;font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
+                '<span>个人资料（头像/用户名）在两端有不同修改，需要核对选择。</span>' +
+                '<button type="button" class="btn btn-secondary btn-xs" data-mgr="profile_edit">去核对</button>' +
+              '</div>'
+            ) : '') +
+            '<div class="account-links">' +
+              '<button type="button" class="btn btn-ghost btn-xs" data-mgr="profile_edit">编辑资料</button>' +
+              (snap.provider === "selfhosted" ? '<button type="button" class="btn btn-ghost btn-xs" data-mgr="sessions">在线设备</button>' : '') +
+              '<button type="button" class="btn btn-ghost btn-xs" data-mgr="change_pw">修改密码</button>' +
+              '<button type="button" class="btn btn-ghost btn-xs" data-mgr="export_pub">导出公开连接文件</button>' +
+              '<button type="button" class="btn btn-ghost btn-xs" data-mgr="change_srv">更换服务</button>' +
+              '<button type="button" class="btn btn-ghost btn-xs" style="color:var(--danger-text);" data-mgr="logout">退出这台设备</button>' +
+            '</div>' +
+          '</div>';
+
+        openModal("账号与同步", htmlManage, [
+          { label: "关闭", cls: "btn-secondary" },
+          { label: primaryLabel, cls: "btn-primary", defaultFocus: true, keepOpen: primaryLabel !== "立即同步", onClick: primaryAction }
+        ]);
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        attachViewportFit();
+
+        $("modal-body").querySelectorAll("[data-mgr]").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            var act = btn.getAttribute("data-mgr");
+            if (act === "switch_space") { closeModal(); switchWorkspace(isAccountWorkspace() ? "guest" : "account"); }
+            else if (act === "import_local") renderStep("import_local");
+            else if (act === "recovery") renderStep("recovery");
+            else if (act === "toggle_pause") {
+              if (syncSum && syncSum.paused) cloudRuntime.sync.resumeSync();
+              else cloudRuntime.sync.pause();
+              renderStep("manage");
+            }
+            else if (act === "profile_edit") { closeModal(); openProfileModal(savedTrigger); }
+            else if (act === "sessions") renderStep("sessions");
+            else if (act === "change_pw") renderStep("change");
+            else if (act === "export_pub") {
+              try {
+                triggerDownloadFile("workbench-cloud.public.json", acc.exportPublicConfig());
+                showToast("已导出公开连接文件（不含账号密码或学习记录）", { tone: "ok" });
+              } catch (e) { setModalError(e.message); }
+            }
+            else if (act === "change_srv") {
+              if (pendingTotal > 0) {
+                setModalError("还有 " + pendingTotal + " 份计划未同步，请先同步或退出当前账号后再更换服务。");
+                return;
+              }
+              acc.signOutLocal().then(function () {
+                cloudRuntime.sync.bindOwner(null, 0);
+                switchWorkspace("guest");
+                renderStep("setup");
+              });
+            }
+            else if (act === "legacy_link") renderStep("legacy_link");
+            else if (act === "logout") renderStep("logout");
+          });
+        });
+        return;
+      }
+
+      /* ---------- STEP: SESSIONS (S08: Active Login Sessions with hasMore & neutral labels) ---------- */
+      if (stepName === "sessions") {
+        openModal("登录会话管理",
+          '<div class="account-panel" data-step="sessions">' +
+            '<p class="account-lead">查看当前账号仍持有有效登录凭证的会话（不代表对方此刻在线），可随时下线其他会话。</p>' +
+            '<div id="account-sessions-box" class="account-sessions-list"><div class="muted" style="font-size:12.5px;">正在读取登录会话…</div></div>' +
+          '</div>',
+          [
+            { label: "返回账号中心", cls: "btn-secondary", keepOpen: true, onClick: function () { renderStep("manage"); } },
+            { label: "退出其他设备", cls: "btn-primary", keepOpen: true, onClick: function (btn) {
+              btn.disabled = true;
+              acc.signOutOtherDevices().then(function (r) {
+                btn.disabled = false;
+                if (!r.ok) { setModalError(r.message); return; }
+                showToast("已下线其他全部登录会话", { tone: "ok" });
+                renderStep("sessions");
+              });
+            }}
+          ]
+        );
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        attachViewportFit();
+        acc.listSessions().then(function (res) {
+          var box = $("account-sessions-box");
+          if (!box) return;
+          if (!res.ok) {
+            box.innerHTML = '<div class="muted" style="font-size:12.5px;">' + esc(res.unsupported ? "当前同步服务不支持登录会话列表。" : (res.message || "暂无法读取登录会话。")) + '</div>';
+            return;
+          }
+          var list = res.sessions || [];
+          if (list.length === 0) {
+            box.innerHTML = '<div class="muted" style="font-size:12.5px;">暂无其他有效登录会话。</div>';
+            return;
+          }
+          var moreNote = res.hasMore
+            ? '<div class="muted" style="font-size:11.5px;margin-bottom:6px;">当前仅显示本机及最近 50 条有效登录会话；如需一次性清理更早会话，可点击「退出其他设备」。</div>'
+            : '';
+          box.innerHTML = moreNote + list.map(function (s) {
+            return '<div class="account-session-row">' +
+              '<div><div><strong>' + (s.current ? '当前登录会话' : '登录会话') + '</strong>' + (s.current ? ' <span class="badge">本机</span>' : '') + '</div>' +
+              '<div class="muted mono" style="font-size:11.5px;">登录于 ' + esc(formatLocalDateTime(s.created_at)) + '</div></div>' +
+              (s.current ? '' : '<button type="button" class="btn btn-secondary btn-xs" data-revoke-sid="' + esc(s.id) + '">下线</button>') +
+            '</div>';
+          }).join("");
+          box.querySelectorAll("[data-revoke-sid]").forEach(function (rb) {
+            rb.addEventListener("click", function () {
+              var sid = rb.getAttribute("data-revoke-sid");
+              rb.disabled = true;
+              acc.revokeSession(sid).then(function (rr) {
+                if (!rr.ok) { rb.disabled = false; setModalError(rr.message); return; }
+                showToast("已下线该登录会话", { tone: "ok" });
+                renderStep("sessions");
+              });
+            });
+          });
+        });
+        return;
+      }
+
+      /* ---------- STEP: FIRST-SYNC REVIEW (Section 3.2) ---------- */
+      if (stepName === "review") {
+        var rm = flow.reviewModel;
+        if (!rm) { renderStep("manage"); return; }
+        var gList = rm.guestPlans || [];
+        var rList = rm.remotePlans || [];
+
+        var guestCardsHtml = gList.length > 0
+          ? gList.map(function (g, idx) {
+              var sameRemote = rList.find(function (r) {
+                return CS.stableStringify(r.payload) === CS.stableStringify(g.payload);
+              });
+              return (
+                '<div class="sync-plan-card">' +
+                  '<label>' +
+                    '<input type="checkbox" class="rev-guest-chk" data-g-idx="' + idx + '">' +
+                    '<span><strong>' + esc(g.summary.title) + '</strong>' + (g.isLegacy ? ' <span class="badge">本机原版</span>' : '') + '</span>' +
+                  '</label>' +
+                  '<div class="sync-plan-meta">' +
+                    esc(g.summary.start + " 至 " + g.summary.end) + '<br>' +
+                    '打卡 ' + g.summary.logsCount + ' 条（' + esc(g.summary.timeText) + '）· 任务 ' + g.summary.doneTasks + '/' + g.summary.totalTasks + ' · 错题 ' + g.summary.mistakesCount + '<br>' +
+                    '本机修改：' + esc(formatLocalDateTime(g.updatedAt)) +
+                    (sameRemote ? '<br><strong style="color:var(--success-text);">内容与云端一份完全相同，可只用云端这份</strong>' : '') +
+                  '</div>' +
+                '</div>'
+              );
+            }).join("")
+          : '<div class="muted" style="font-size:12.5px;">这台设备目前没有未加入的游客计划。</div>';
+
+        var remoteCardsHtml = rList.length > 0
+          ? rList.map(function (r) {
+              return (
+                '<div class="sync-plan-card">' +
+                  '<div><strong>' + esc(r.summary.title) + '</strong> <span class="badge">原有云端</span></div>' +
+                  '<div class="sync-plan-meta">' +
+                    esc(r.summary.start + " 至 " + r.summary.end) + '<br>' +
+                    '打卡 ' + r.summary.logsCount + ' 条（' + esc(r.summary.timeText) + '）· 任务 ' + r.summary.doneTasks + '/' + r.summary.totalTasks + ' · 错题 ' + r.summary.mistakesCount + '<br>' +
+                    '云端更新：' + esc(formatLocalDateTime(r.updatedAt)) + '（版本 ' + r.revision + '）' +
+                  '</div>' +
+                '</div>'
+              );
+            }).join("")
+          : '<div class="muted" style="font-size:12.5px;">云端账号目前还是空的。</div>';
+
+        var replacePairHtml = (gList.length > 0 && rList.length > 0)
+          ? ('<div id="rev-replace-box" class="settings-box" hidden>' +
+               '<div class="settings-box-title">选择要替换的一对计划（需同类型）</div>' +
+               '<div class="grid-2" style="gap:8px;margin-top:6px;">' +
+                 '<label class="field-group"><span class="field-label">本机计划</span><select id="rev-pair-guest" class="select select-sm">' +
+                   gList.map(function (g, i) { return '<option value="' + i + '">' + esc(g.summary.title + "（" + g.summary.logsCount + " 条）") + '</option>'; }).join("") +
+                 '</select></label>' +
+                 '<label class="field-group"><span class="field-label">被替换的云端计划</span><select id="rev-pair-remote" class="select select-sm">' +
+                   rList.map(function (r, i) { return '<option value="' + i + '">' + esc(r.summary.title + "（" + r.summary.logsCount + " 条）") + '</option>'; }).join("") +
+                 '</select></label>' +
+               '</div>' +
+             '</div>')
+          : '';
+
+        var htmlRev =
+          '<div class="account-panel" data-step="review">' +
+            '<p class="account-lead">你这台设备有 ' + gList.length + ' 份计划，账号里有 ' + rList.length + ' 份。先选要带走的内容，原文件会保留。</p>' +
+            '<div class="banner banner-info" style="padding:8px 10px;font-size:12.5px;">会同步计划、打卡、笔记、成绩和错题。飞书连接、题库文件和背景留在本机。服务管理者有数据库管理权限。</div>' +
+            '<div class="sync-compare">' +
+              '<div class="sync-col"><div class="sync-col-title">这台设备（勾选要复制到账号的计划）</div>' + guestCardsHtml + '</div>' +
+              '<div class="sync-col"><div class="sync-col-title">账号云端</div>' + remoteCardsHtml + '</div>' +
+            '</div>' +
+            '<div class="sync-choice-group" role="radiogroup" aria-label="同步方式">' +
+              '<label class="sync-choice-item"><input type="radio" name="rev-mode" value="keep_both" checked><span><strong>两边都保留（推荐）</strong>：把上面勾选的本机计划复制为账号新计划，同时保留所有云端计划与本机原文件。</span></label>' +
+              (rList.length > 0 ? '<label class="sync-choice-item"><input type="radio" name="rev-mode" value="use_cloud"><span><strong>仅使用云端计划</strong>：打开云端计划，本机原文件继续留在“仅本机计划”。</span></label>' : '') +
+              (gList.length > 0 && rList.length > 0 ? '<label class="sync-choice-item"><input type="radio" name="rev-mode" value="replace_cloud"><span><strong>用本机替换指定云端计划</strong>：先保存云端旧记录到恢复中心，再二次确认替换。</span></label>' : '') +
+            '</div>' +
+            replacePairHtml +
+          '</div>';
+
+        openModal("核对两边的计划", htmlRev, [
+          { label: "稍后决定", cls: "btn-secondary", onClick: function () {
+            cloudRuntime.sync.decideFirstSync({ action: "defer" });
+          }},
+          { label: "按选择继续", cls: "btn-primary", defaultFocus: true, keepOpen: true, onClick: function (btn) {
+            if (flow.busy) return;
+            setModalError("");
+            var modeEl = $("modal-body").querySelector('input[name="rev-mode"]:checked');
+            var mode = modeEl ? modeEl.value : "keep_both";
+            var checkedGuests = [];
+            $("modal-body").querySelectorAll(".rev-guest-chk:checked").forEach(function (c) {
+              var g = gList[Number(c.getAttribute("data-g-idx"))];
+              if (g) checkedGuests.push(g);
+            });
+            var allRemoteIds = rList.map(function (r) { return r.planId; });
+
+            if (mode === "replace_cloud") {
+              var gi = Number($("rev-pair-guest").value);
+              var ri = Number($("rev-pair-remote").value);
+              var gItem = gList[gi], rItem = rList[ri];
+              if (!gItem || !rItem) { setModalError("请选择要替换的一对计划。"); return; }
+              if (gItem.payload.plan.mode !== rItem.payload.plan.mode) {
+                setModalError("只能用同类型计划替换（通用计划与内置示范不能互相替换）。");
+                return;
+              }
+              flow.replaceSpec = {
+                kind: "first_sync_replace",
+                title: rItem.summary.title,
+                directionText: "将用本机《" + gItem.summary.title + "》（" + gItem.summary.logsCount + " 条打卡、" + gItem.summary.mistakesCount + " 条错题）替换云端《" + rItem.summary.title + "》（" + rItem.summary.logsCount + " 条打卡、" + rItem.summary.mistakesCount + " 条错题）。原来的云端记录会先保存在这台设备，可从「查看替换前的记录」找回。",
+                confirmLabel: "确认替换云端",
+                execute: function () {
+                  return cloudRuntime.sync.decideFirstSync({
+                    action: "replace_cloud",
+                    selectedGuests: [],
+                    replacePairs: [{ guest: gItem, targetRemotePlanId: rItem.planId, expectedRemoteRev: rItem.revision }],
+                    remoteIdsToPull: allRemoteIds.filter(function (id) { return id !== rItem.planId; })
+                  });
+                }
+              };
+              renderStep("replace");
+              return;
+            }
+
+            if (mode === "keep_both" && gList.length > 0 && rList.length === 0 && checkedGuests.length === 0) {
+              setModalError("请先勾选至少一份要复制到账号的本机计划，或点击「稍后决定」。");
+              return;
+            }
+
+            flow.busy = true;
+            btn.disabled = true; btn.textContent = "正在处理…";
+            cloudRuntime.sync.decideFirstSync({
+              action: mode,
+              selectedGuests: mode === "keep_both" ? checkedGuests : [],
+              remoteIdsToPull: allRemoteIds
+            }).then(function (res) {
+              flow.busy = false;
+              if (!res || !res.ok) {
+                btn.disabled = false; btn.textContent = "按选择继续";
+                setModalError((res && res.message) || "处理失败，请重试。");
+                return;
+              }
+              closeModal();
+              switchWorkspace("account", res.openedPlanId || "");
+              showToast("已完成核对并进入账号工作区（原文件仍保留在本机）", { tone: "ok" });
+              announceCloudStatus("已完成计划核对并开启云同步");
+            }).catch(function (err) {
+              flow.busy = false;
+              btn.disabled = false; btn.textContent = "按选择继续";
+              setModalError((err && err.message) || "处理失败，请重试。");
+            });
+          }}
+        ]);
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(true);
+        attachViewportFit();
+
+        $("modal-body").querySelectorAll('input[name="rev-mode"]').forEach(function (radio) {
+          radio.addEventListener("change", function () {
+            var box = $("rev-replace-box");
+            if (box) box.hidden = radio.value !== "replace_cloud";
+          });
+        });
+        return;
+      }
+
+      /* ---------- STEP: CONFLICT DIFF & PER-ITEM RESOLVER (Section 3.4 & 4.2) ---------- */
+      if (stepName === "conflict") {
+        var pidC = flow.conflictPlanId;
+        var pSt = syncSum && syncSum.plans ? syncSum.plans[pidC] : null;
+        var model = pSt && pSt.conflictModel;
+        if (!model) {
+          openModal("当前没有待核对的差异", "<p>这份计划已恢复一致或已被处理。</p>", [{ label: "关闭", cls: "btn-primary", defaultFocus: true }]);
+          cloudRuntime.modalDisposeHook = disposeModalSession;
+          return;
+        }
+
+        var diffs = model.conflicts || [];
+        var allowPerItem = isConflictModelPerItemEligible(model);
+        if (!allowPerItem) flow.perItemMode = false;
+        var diffCardsHtml = diffs.map(function (c, i) {
+          var isNote = c.kind === "dailyNote";
+          var perItemControls = (flow.perItemMode && allowPerItem)
+            ? ('<div class="field-row" style="margin-top:6px;">' +
+                 '<label style="cursor:pointer;font-size:12.5px;"><input type="radio" name="ci-' + i + '" value="local" checked> 用本机</label>' +
+                 '<label style="cursor:pointer;font-size:12.5px;"><input type="radio" name="ci-' + i + '" value="remote"> 用云端</label>' +
+                 (isNote ? '<label style="cursor:pointer;font-size:12.5px;"><input type="radio" name="ci-' + i + '" value="manual"> 手动整理（≤1000字）</label>' : '') +
+               '</div>' +
+               (isNote ? '<textarea id="ci-note-' + i + '" class="textarea" maxlength="1000" style="margin-top:6px;" hidden>' + esc((c.localValue || "") + "\n---\n" + (c.remoteValue || "")) + '</textarea>' : ''))
+            : '';
+          return (
+            '<div class="sync-diff-card">' +
+              '<div class="sync-diff-head">' + esc(c.label) + '</div>' +
+              '<div class="sync-compare">' +
+                '<div class="sync-col"><div class="sync-col-title">这台设备</div><div class="sync-diff-val">' + esc(c.localSummary) + '</div></div>' +
+                '<div class="sync-col"><div class="sync-col-title">另一台设备（云端）</div><div class="sync-diff-val">' + esc(c.remoteSummary) + '</div></div>' +
+              '</div>' +
+              perItemControls +
+            '</div>'
+          );
+        }).join("");
+
+        var htmlConf =
+          '<div class="account-panel" data-step="conflict">' +
+            '<p class="account-lead">《' + esc(model.title) + '》共有 ' + diffs.length + ' 处不同（本机 ' + model.localSummary.logsCount + ' 条打卡 / ' + esc(model.localSummary.timeText) + '，云端 ' + model.remoteSummary.logsCount + ' 条打卡 / ' + esc(model.remoteSummary.timeText) + '）。同一条记录不会自动相加。' + (!allowPerItem ? '当前含整组或版本阻断项，请使用下方整份处理选项。' : '') + '</p>' +
+            '<div class="sync-diff-list">' + diffCardsHtml + '</div>' +
+            '<div class="account-links">' +
+              (allowPerItem ? '<button type="button" class="btn btn-secondary btn-xs" data-cf-act="toggle_per_item">' + (flow.perItemMode ? '收起逐条选择' : '逐条核对') + '</button>' : '') +
+              '<button type="button" class="btn btn-secondary btn-xs" data-cf-act="keep_local">用这台设备的记录…</button>' +
+              '<button type="button" class="btn btn-secondary btn-xs" data-cf-act="use_remote">采用云端记录…</button>' +
+            '</div>' +
+          '</div>';
+
+        var cfButtons = [{ label: "稍后处理", cls: "btn-secondary" }];
+        if (flow.perItemMode && allowPerItem && model.candidateMerged) {
+          cfButtons.push({
+            label: "保存逐条核对结果",
+            cls: "btn-primary",
+            defaultFocus: true,
+            keepOpen: true,
+            onClick: function (btn) {
+              if (flow.busy) return;
+              var built = JSON.parse(JSON.stringify(model.candidateMerged));
+              var notePresence = Object.create(null);
+              for (var i = 0; i < diffs.length; i++) {
+                var c = diffs[i];
+                var pickEl = $("modal-body").querySelector('input[name="ci-' + i + '"]:checked');
+                var pick = pickEl ? pickEl.value : "local";
+                var resPick = applySingleConflictPick(built, c, pick, $("ci-note-" + i) ? $("ci-note-" + i).value : "", notePresence);
+                if (!resPick || !resPick.ok) {
+                  setModalError((resPick && resPick.error) || "该冲突项不支持逐条提交，请改用整份保留或替换。");
+                  return;
+                }
+              }
+              finalizeDailyNotePresence(built, notePresence);
+              flow.busy = true; btn.disabled = true; btn.textContent = "正在保存…";
+              cloudRuntime.sync.resolveConflict(pidC, { choice: "custom_merged", payload: built }).then(function (r) {
+                flow.busy = false;
+                if (!r || !r.ok) { btn.disabled = false; btn.textContent = "保存逐条核对结果"; setModalError((r && r.message) || "提交失败"); return; }
+                closeModal();
+                showToast("已保存逐条核对结果并同步", { tone: "ok" });
+                announceCloudStatus("冲突已解决并同步");
+              });
+            }
+          });
+        } else {
+          cfButtons.push({
+            label: "两份都保留（推荐）",
+            cls: "btn-primary",
+            defaultFocus: true,
+            keepOpen: true,
+            onClick: function (btn) {
+              if (flow.busy) return;
+              flow.busy = true; btn.disabled = true; btn.textContent = "正在保存…";
+              cloudRuntime.sync.resolveConflict(pidC, { choice: "keep_both" }).then(function (r) {
+                flow.busy = false;
+                if (!r || !r.ok) { btn.disabled = false; btn.textContent = "两份都保留（推荐）"; setModalError((r && r.message) || "处理失败"); return; }
+                closeModal();
+                refreshPlanListMeta().then(function () { if (appState.overlayMode === "picker") render(); });
+                showToast("已将本机版本另存为独立副本，原计划已跟随云端", { tone: "ok" });
+                announceCloudStatus("两份记录均已保留");
+              });
+            }
+          });
+        }
+
+        openModal("两台设备都改了这份计划", htmlConf, cfButtons);
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(true);
+        attachViewportFit();
+
+        if (flow.perItemMode) {
+          diffs.forEach(function (c, i) {
+            if (c.kind === "dailyNote") {
+              $("modal-body").querySelectorAll('input[name="ci-' + i + '"]').forEach(function (rad) {
+                rad.addEventListener("change", function () {
+                  var ta = $("ci-note-" + i);
+                  if (ta) ta.hidden = rad.value !== "manual";
+                });
+              });
+            }
+          });
+        }
+
+        $("modal-body").querySelectorAll("[data-cf-act]").forEach(function (b) {
+          b.addEventListener("click", function () {
+            var a = b.getAttribute("data-cf-act");
+            if (a === "toggle_per_item") { flow.perItemMode = !flow.perItemMode; renderStep("conflict"); }
+            else if (a === "keep_local") {
+              flow.replaceSpec = {
+                kind: "conflict_keep_local",
+                title: model.title,
+                directionText: "将用本机 " + model.localSummary.logsCount + " 条打卡替换云端 " + model.remoteSummary.logsCount + " 条打卡。原来的云端记录会保存在这台设备，可从「查看替换前的记录」找回。",
+                confirmLabel: "确认替换云端",
+                execute: function () { return cloudRuntime.sync.resolveConflict(pidC, { choice: "keep_local" }); }
+              };
+              renderStep("replace");
+            } else if (a === "use_remote") {
+              flow.replaceSpec = {
+                kind: "conflict_use_remote",
+                title: model.title,
+                directionText: "将用云端 " + model.remoteSummary.logsCount + " 条打卡替换这台设备的 " + model.localSummary.logsCount + " 条打卡。原来的本机记录会保存在这台设备，可从「查看替换前的记录」找回。",
+                confirmLabel: "确认替换本机",
+                execute: function () { return cloudRuntime.sync.resolveConflict(pidC, { choice: "use_remote" }); }
+              };
+              renderStep("replace");
+            }
+          });
+        });
+        return;
+      }
+
+      /* ---------- STEP: REPLACE DOUBLE-CONFIRM (Section 4.2, default focus BACK!) ---------- */
+      if (stepName === "replace" && flow.replaceSpec) {
+        var sp = flow.replaceSpec;
+        openModal("确认替换《" + sp.title + "》吗？",
+          '<div class="account-panel" data-step="replace">' +
+            '<p class="account-lead">' + esc(sp.directionText) + '</p>' +
+            '<div class="banner banner-warn" style="padding:8px 10px;font-size:12.5px;">系统会先写入恢复快照并回读校验，校验失败将中止替换。</div>' +
+          '</div>',
+          [
+            { label: "返回核对", cls: "btn-secondary", defaultFocus: true, keepOpen: true, onClick: function () {
+              renderStep(sp.kind === "first_sync_replace" ? "review" : "conflict");
+            }},
+            { label: sp.confirmLabel, cls: "btn-danger", keepOpen: true, onClick: function (btn) {
+              if (flow.busy) return;
+              flow.busy = true; btn.disabled = true; btn.textContent = "正在备份并替换…";
+              sp.execute().then(function (r) {
+                flow.busy = false;
+                if (!r || !r.ok) {
+                  btn.disabled = false; btn.textContent = sp.confirmLabel;
+                  setModalError((r && r.message) || "替换未完成，原数据已保护。");
+                  return;
+                }
+                closeModal();
+                if (sp.kind === "first_sync_replace") {
+                  switchWorkspace("account", r.openedPlanId || "");
+                } else {
+                  refreshPlanListMeta().then(function () { if (appState.overlayMode === "picker") render(); });
+                }
+                showToast("已完成替换，旧记录已保存在恢复中心", { tone: "ok" });
+              }).catch(function (err) {
+                flow.busy = false; btn.disabled = false; btn.textContent = sp.confirmLabel;
+                setModalError((err && err.message) || "替换失败，已保留原记录。");
+              });
+            }}
+          ]
+        );
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        return;
+      }
+
+      /* ---------- STEP: RECOVERY CENTER ---------- */
+      if (stepName === "recovery") {
+        cloudRuntime.sync.listRecoverySnapshots().then(function (snaps) {
+          var listHtml = snaps.length > 0
+            ? snaps.map(function (s, idx) {
+                return (
+                  '<div class="sync-plan-card">' +
+                    '<div><strong>' + esc(s.title) + '</strong> <span class="badge">' + esc(s.source === "remote_before_replace" ? "替换前云端" : (s.source === "before_reset" ? "清空前" : "替换前本机")) + '</span></div>' +
+                    '<div class="sync-plan-meta">' + esc(formatLocalDateTime(s.createdAt)) + ' · 打卡 ' + (s.summary ? s.summary.logsCount : 0) + ' 条（' + esc(s.summary ? s.summary.timeText : "") + '）</div>' +
+                    '<div class="field-row" style="margin-top:6px;">' +
+                      '<button type="button" class="btn btn-primary btn-xs" data-rec-restore="' + idx + '">恢复为新计划</button>' +
+                      '<button type="button" class="btn btn-secondary btn-xs" data-rec-export="' + idx + '">导出备份</button>' +
+                      '<button type="button" class="btn btn-ghost btn-xs" data-rec-del="' + idx + '">清理</button>' +
+                    '</div>' +
+                  '</div>'
+                );
+              }).join("")
+            : '<div class="muted" style="font-size:13px;">还没有替换或清空前的恢复记录。</div>';
+
+          openModal("替换前的记录（恢复中心）",
+            '<div class="account-panel" data-step="recovery">' +
+              '<p class="account-lead">恢复总是创建一份独立的新计划，不会覆盖其他设备正在修改的记录。</p>' +
+              listHtml +
+            '</div>',
+            [{ label: "返回", cls: "btn-secondary", defaultFocus: true, keepOpen: true, onClick: function () { renderStep("manage"); } }]
+          );
+          cloudRuntime.modalDisposeHook = disposeModalSession;
+          setDialogSize(true);
+          $("modal-body").querySelectorAll("[data-rec-restore]").forEach(function (b) {
+            b.addEventListener("click", function () {
+              var s = snaps[Number(b.getAttribute("data-rec-restore"))];
+              if (!s) return;
+              b.disabled = true; b.textContent = "恢复中…";
+              cloudRuntime.sync.restoreRecoverySnapshot(s.planId, s.snapshotId).then(function (r) {
+                closeModal();
+                switchWorkspace("account", r.newPlanId);
+                showToast("已恢复为独立新计划，原记录仍保留", { tone: "ok" });
+              }).catch(function (err) { b.disabled = false; b.textContent = "恢复为新计划"; setModalError((err && err.message) || "恢复失败"); });
+            });
+          });
+          $("modal-body").querySelectorAll("[data-rec-export]").forEach(function (b) {
+            b.addEventListener("click", function () {
+              var s = snaps[Number(b.getAttribute("data-rec-export"))];
+              if (!s) return;
+              var out = JSON.stringify({ kind: "study-backup", backupVersion: 1, exportedAt: new Date().toISOString(), plan: s.payload.plan, progress: s.payload.progress }, null, 2);
+              triggerDownloadFile("recovery-" + S.todayIso().replace(/-/g, "") + ".study-backup.json", out);
+              showToast("已导出恢复备份", { tone: "ok" });
+            });
+          });
+          $("modal-body").querySelectorAll("[data-rec-del]").forEach(function (b) {
+            b.addEventListener("click", function () {
+              var s = snaps[Number(b.getAttribute("data-rec-del"))];
+              if (!s) return;
+              cloudRuntime.sync.deleteRecoverySnapshot(s.planId, s.snapshotId).then(function () { renderStep("recovery"); });
+            });
+          });
+        });
+        return;
+      }
+
+      /* ---------- STEP: CONFIRM CROSS-DEVICE RESET (Account Plan) ---------- */
+      if (stepName === "confirm_reset_all" && flow.resetSpec) {
+        var rs = flow.resetSpec;
+        openModal("确认清空所有设备的进度吗？",
+          '<div class="account-panel" data-step="confirm_reset_all">' +
+            '<p class="account-lead">即将清空《' + esc(rs.planTitle) + '》在所有同步设备上的 ' + rs.logsCount + ' 条学习记录、任务状态和笔记。</p>' +
+            '<div class="banner banner-warn" style="padding:8px 10px;font-size:12.5px;">清空前会先保存可回读的恢复副本；如果期间其他设备有新改动，本次确认将自动失效。</div>' +
+          '</div>',
+          [
+            { label: "返回", cls: "btn-secondary", defaultFocus: true },
+            { label: "确认清空所有设备进度", cls: "btn-danger", keepOpen: true, onClick: function (btn) {
+              if (flow.busy) return;
+              flow.busy = true; btn.disabled = true; btn.textContent = "正在备份并清空…";
+              cloudRuntime.sync.resetAccountPlanEverywhere(rs.planId, rs.localRev, rs.remoteRev).then(function (r) {
+                flow.busy = false;
+                if (!r || !r.ok) { btn.disabled = false; btn.textContent = "确认清空所有设备进度"; setModalError((r && r.message) || "清空失败，原数据已保留。"); return; }
+                closeModal();
+                showToast("已清空该计划进度，旧记录已保存在恢复中心", { tone: "info" });
+              }).catch(function (err) {
+                flow.busy = false; btn.disabled = false; btn.textContent = "确认清空所有设备进度";
+                setModalError((err && err.message) || "清空失败，原数据已保留。");
+              });
+            }}
+          ]
+        );
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        return;
+      }
+
+      /* ---------- STEP: VOLUNTARY WINDOWS LEGACY LINK (P2-01, Section 3.3) ---------- */
+      if (stepName === "legacy_link") {
+        var isLinked = !!(cloudRuntime.legacyLink && cloudRuntime.legacyLink.owner === snap.owner && cloudRuntime.legacyLink.planId);
+        openModal(isLinked ? "解除本机原版同步关联" : "让这台电脑的原版也跟着同步",
+          '<div class="account-panel" data-step="legacy_link">' +
+            (isLinked
+              ? '<p class="account-lead">解除关联前，系统会先把当前学习内容保存成一份独立的账号计划副本，再解除本机原版绑定。本机原版与云端原件都会完整保留。</p>'
+              : ('<p class="account-lead">这份原版退出后仍可在本机打开，其他设备同步来的学习内容也会留在这里。飞书连接、个人 6 表和本地题库只留这台电脑。</p>' +
+                 '<label class="account-remember-label"><input id="chk-legacy-link-ack" type="checkbox"><span>我已确认这是个人电脑，自愿将本机原版学习记录接入当前账号同步。</span></label>')) +
+          '</div>',
+          [
+            { label: "返回", cls: "btn-secondary", defaultFocus: true, keepOpen: true, onClick: function () { renderStep("manage"); } },
+            { label: isLinked ? "安全解除关联" : "确认开启原版同步", cls: "btn-primary", keepOpen: true, onClick: function (btn) {
+              if (!isLinked && (!$("chk-legacy-link-ack") || !$("chk-legacy-link-ack").checked)) {
+                setModalError("请先勾选确认这是个人电脑并了解同步边界。");
+                return;
+              }
+              btn.disabled = true; btn.textContent = "处理中…";
+              toggleLegacyVoluntaryLink(!isLinked).then(function (r) {
+                if (!r.ok) { btn.disabled = false; btn.textContent = isLinked ? "安全解除关联" : "确认开启原版同步"; setModalError(r.message); return; }
+                showToast(isLinked ? "已安全解除本机原版关联，副本与原版均已保留" : "已开启本机原版关联同步", { tone: "ok" });
+                renderStep("manage");
+              });
+            }}
+          ]
+        );
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        return;
+      }
+
+      /* ---------- STEP: LOGOUT (Section 3.6 & 4.2) ---------- */
+      if (stepName === "logout") {
+        var pend = syncSum ? syncSum.pendingCount : 0;
+        var confC = syncSum ? syncSum.conflictCount : 0;
+        var isOff = typeof navigator !== "undefined" && navigator.onLine === false;
+        var legNote = (cloudRuntime.legacyLink && cloudRuntime.legacyLink.owner === snap.owner)
+          ? '<p class="account-lead" style="color:var(--warn-text);">本机原版退出期间将暂停同步，下次重新登录此账号时会提示核对改动。</p>'
+          : '';
+        var htmlOut =
+          '<div class="account-panel" data-step="logout">' +
+            '<p class="account-lead">' +
+              (pend > 0 ? ('还有 ' + pend + ' 份计划没同步。') : '当前账号计划已同步。') +
+              (confC > 0 ? ('另有 ' + confC + ' 份计划待核对。') : '') +
+              '退出后仍保存在这台设备，再登录这个账号可以继续。' +
+            '</p>' +
+            (isOff ? '<p class="account-lead" style="color:var(--warn-text);">目前只能退出本机，联网后请留意账号安全。</p>' : '') +
+            legNote +
+          '</div>';
+
+        var outBtns = [{ label: "取消", cls: "btn-secondary", defaultFocus: true, keepOpen: true, onClick: function () { renderStep("manage"); } }];
+        if (pend > 0 && !isOff) {
+          outBtns.push({
+            label: "先同步",
+            cls: "btn-secondary",
+            keepOpen: true,
+            onClick: function (btn) {
+              btn.disabled = true; btn.textContent = "正在同步…";
+              cloudRuntime.sync.reconcile({ manual: true }).then(function () { renderStep("logout"); });
+            }
+          });
+        }
+        outBtns.push({
+          label: "保留在本机并退出",
+          cls: "btn-danger",
+          keepOpen: true,
+          onClick: function (btn) {
+            if (flow.busy) return;
+            flow.busy = true; btn.disabled = true; btn.textContent = "正在保存并退出…";
+            var flushP = store ? S.flushAndConfirm(store) : Promise.resolve({ ok: true });
+            flushP.then(function (fl) {
+              if (!fl.ok) {
+                flow.busy = false; btn.disabled = false; btn.textContent = "保留在本机并退出";
+                setModalError("当前还有未保存的本机修改，请先重试保存或导出备份再退出。");
+                return;
+              }
+              cloudRuntime.sync.bindOwner(null, 0);
+              return acc.signOutLocal().then(function (res) {
+                closeModal();
+                switchWorkspace("guest");
+                var msg = (res && res.warning)
+                  ? res.warning
+                  : (res && !res.remoteRevoked ? "已退出这台设备（联网后请留意账号安全），本机副本已保留" : "已退出这台设备，本机副本已保留");
+                showToast(msg, { tone: (res && res.warning) ? "warn" : "ok", persist: !!(res && res.warning) });
+                announceCloudStatus("已退出账号");
+              });
+            });
+          }
+        });
+
+        openModal("退出这台设备？", htmlOut, outBtns);
+        cloudRuntime.modalDisposeHook = disposeModalSession;
+        setDialogSize(false);
+        return;
+      }
+    }
+
+    ensureCloudReadyForInteractive(false).then(function () {
+      if (savedTrigger) modalTrigger = savedTrigger;
+      renderStep(initialStep);
+    }).catch(function (err) {
+      if (err && err.code === "MISSING_LIBRARY_ID") {
+        openModal("需要重新核对本机账号库",
+          "<p>检测到电脑上已有账号计划文件，但缺少库标识（library-id.json）。确认重新建立标识后，系统会先对比本机与云端内容，绝不自动覆盖。</p>",
+          [
+            { label: "取消", cls: "btn-secondary", defaultFocus: true },
+            { label: "确认并重新核对", cls: "btn-primary", keepOpen: true, onClick: function () {
+              ensureCloudReadyForInteractive(true).then(function () { renderStep(initialStep); })
+                .catch(function (e2) { setModalError((e2 && e2.message) || "初始化失败"); });
+            }}
+          ]
+        );
+        return;
+      }
+      openModal("暂时无法打开同步设置", "<p>" + esc((err && err.message) || "本地存储不可用，请先导出备份。") + "</p>", [
+        { label: "知道了", cls: "btn-primary", defaultFocus: true }
+      ]);
+    });
+  }
+
+  function isConflictModelPerItemEligible(model) {
+    return CS ? CS.isConflictModelPerItemEligible(model) : false;
+  }
+
+  function finalizeDailyNotePresence(targetPayload, notePresence) {
+    if (CS) CS.finalizeDailyNotePresence(targetPayload, notePresence);
+  }
+
+  function applySingleConflictPick(targetPayload, conflict, pick, manualText, notePresence) {
+    if (!CS) return { ok: false, error: "云同步模块不可用。" };
+    return CS.applySingleConflictPick(targetPayload, conflict, pick, manualText, notePresence);
+  }
+
+  function toggleLegacyVoluntaryLink(enable) {
+    var snap = cloudRuntime.account ? cloudRuntime.account.inspect() : null;
+    if (!snap || !snap.signedIn || !snap.owner) return Promise.resolve({ ok: false, message: "请先登录账号。" });
+    var flushP = (store && store.isLegacy) ? S.flushAndConfirm(store) : Promise.resolve({ ok: true });
+    return flushP.then(function (fRes) {
+      if (!fRes || !fRes.ok) throw { message: "本机原版仍有未保存修改，请先重试保存后再操作。" };
+      return S.readDiskLegacyLink();
+    }).then(function (curRes) {
+      if (!curRes || !curRes.ok) throw { message: (curRes && curRes.error) || "无法读取原版关联状态，已中止。" };
+      var curLink = curRes.link || { version: 1, owner: null, planId: null, linkGeneration: 0 };
+      if (enable) {
+        if (curLink.owner && curLink.owner !== snap.owner) {
+          throw { message: "本机原版已关联其他账号，不能直接覆盖。" };
+        }
+        if (curLink.owner === snap.owner && curLink.planId) {
+          cloudRuntime.legacyLink = curLink;
+          if (cloudRuntime.sync) cloudRuntime.sync.setLinkedLegacyPlanId(curLink.planId);
+          return { ok: true, idempotent: true, link: curLink };
+        }
+        var newPlanId = S.generateId("p_");
+        return S.writeDiskLegacyLink({
+          expectedGeneration: curLink.linkGeneration,
+          owner: snap.owner,
+          planId: newPlanId
+        }).then(function (wRes) {
+          cloudRuntime.legacyLink = wRes.link;
+          if (cloudRuntime.sync) cloudRuntime.sync.setLinkedLegacyPlanId(newPlanId);
+          if (store && store.isLegacy) {
+            store.linkedCloudOwner = snap.owner;
+            store.linkedCloudPlanId = newPlanId;
+            if (appState.ctx) bindGrowthContext(appState.ctx);
+          }
+          if (cloudRuntime.sync) cloudRuntime.sync.syncPlan(newPlanId, null).catch(function () {});
+          return { ok: true, link: wRes.link };
+        });
+      }
+      // F03 Unlink safely: check owner & pending outbox, encode WITH persistent aliases, verify digest conflict, log decision, read-back verify BEFORE clearing link!
+      var linkedPid = curLink.planId;
+      if (!curLink.owner || !linkedPid) {
+        return { ok: true, idempotent: true, link: curLink };
+      }
+      if (curLink.owner !== snap.owner) {
+        throw { message: "只能由原关联账号解除本机原版关联。" };
+      }
+      var pendingCheckP = (cloudRuntime.sync && typeof cloudRuntime.sync.hasPendingOutbox === "function")
+        ? cloudRuntime.sync.hasPendingOutbox(snap.owner, linkedPid)
+        : Promise.resolve(false);
+      return pendingCheckP.then(function (hasOutbox) {
+        if (hasOutbox) {
+          throw { message: "该原版计划仍有待确认的云端写入，请先完成同步核对后再解除关联。" };
+        }
+        return S.readFreshLegacy(appState.probe);
+      }).then(function (fresh) {
+        if (!fresh || !fresh.ok || !fresh.exists) throw { message: "无法读取本机原版存档，已中止解绑。" };
+        var norm = S.normalizeRouteB(fresh.rawObj, P.getBuiltinRouteB());
+        var encP = (cloudRuntime.sync && typeof cloudRuntime.sync.encodeLegacyWithAliases === "function")
+          ? cloudRuntime.sync.encodeLegacyWithAliases(snap.owner, linkedPid, norm)
+          : Promise.resolve(CS.encodeLearning({ isLegacy: true, state: norm })).then(function (e) {
+              if (!e.ok) return e;
+              return CS.computePayloadDigest(e.payload).then(function (dig) { return { ok: true, payload: e.payload, digest: dig }; });
+            });
+        return encP.then(function (enc) {
+          if (!enc || !enc.ok) throw { message: (enc && enc.message) || "原版学习内容校验失败，已中止解绑。" };
+          var combined = CS.combineLocalOnly(enc.payload, null, { isLegacyTarget: false });
+          if (!combined.ok) throw { message: combined.error || "生成独立副本失败" };
+          var accRepo = S.openScopedRepo({ workspace: "account", owner: snap.owner, libraryId: cloudRuntime.libraryId }, appState.probe, cloudRuntime.db);
+          var nowIso = new Date().toISOString();
+          var decisionId = "unlink_" + linkedPid + "_" + curLink.linkGeneration;
+          var saveDecision = function (phase) {
+            if (!cloudRuntime.ledger || typeof cloudRuntime.ledger.putDecision !== "function") return Promise.resolve();
+            return cloudRuntime.ledger.putDecision({
+              owner: snap.owner,
+              decisionId: decisionId,
+              kind: "legacy_unlink",
+              planId: linkedPid,
+              linkGeneration: curLink.linkGeneration,
+              expectedDigest: enc.digest,
+              phase: phase,
+              updatedAt: new Date().toISOString()
+            });
+          };
+          var instObj = { instanceVersion: 1, id: linkedPid, revision: 1, createdAt: nowIso, updatedAt: nowIso, plan: combined.plan, progress: combined.progress };
+          return saveDecision("prepared").then(function () {
+            return accRepo.read(linkedPid).then(function (existingInst) {
+              // F03: Never blindly overwrite an existing independent account instance with differing content!
+              var existingEnc = CS.encodeLearning({ isLegacy: false, plan: existingInst.plan, progress: existingInst.progress });
+              if (!existingEnc.ok) {
+                throw { message: "账号目录中已有同编号副本且无法校验，已保留分支并中止覆盖。" };
+              }
+              return CS.computePayloadDigest(existingEnc.payload).then(function (existDig) {
+                if (existDig !== enc.digest) {
+                  throw { message: "账号目录中已有同编号独立副本且内容与原版不同，已中止覆盖以防数据丢失。" };
+                }
+                return existingInst;
+              });
+            }, function (readErr) {
+              if (readErr && readErr.code === "NOT_FOUND") {
+                return accRepo.create(instObj, { origin: "fork", suppressCommitEvent: true });
+              }
+              throw readErr;
+            });
+          }).then(function () {
+            // Read back and verify identical canonical learning digest BEFORE clearing disk legacy link
+            return accRepo.read(linkedPid).then(function (rbInst) {
+              var rbEnc = CS.encodeLearning({ isLegacy: false, plan: rbInst.plan, progress: rbInst.progress });
+              if (!rbEnc.ok) throw { message: "独立副本回读校验失败，已保留原版关联。" };
+              return CS.computePayloadDigest(rbEnc.payload).then(function (rbDig) {
+                if (rbDig !== enc.digest) throw { message: "独立副本回读摘要不一致，已保留原版关联。" };
+                return saveDecision("localReady");
+              });
+            });
+          }).then(function () {
+            return S.writeDiskLegacyLink({
+              expectedGeneration: curLink.linkGeneration,
+              owner: null,
+              planId: null,
+              actorOwner: snap.owner
+            });
+          }).then(function (wRes) {
+            cloudRuntime.legacyLink = wRes.link;
+            if (cloudRuntime.sync) cloudRuntime.sync.setLinkedLegacyPlanId(null);
+            if (store && store.isLegacy) {
+              store.linkedCloudOwner = null;
+              store.linkedCloudPlanId = null;
+              if (appState.ctx) bindGrowthContext(appState.ctx);
+            }
+            return saveDecision("done").then(function () { return { ok: true, link: wRes.link }; });
+          });
+        });
+      });
+    }).catch(function (err) {
+      return { ok: false, message: (err && err.message) || "操作失败" };
+    });
+  }
+
+  function initCloudRuntimeAsync(probe) {
+    if (!A || !CS) {
+      cloudRuntime.unavailableReason = "请更新工作台后再同步";
+      renderAccountChip();
+      return Promise.resolve();
+    }
+    var env = A.checkCloudEnvironment();
+    if (!env.supported) {
+      cloudRuntime.ready = false;
+      renderAccountChip();
+      return Promise.resolve();
+    }
+
+    // Windows disk mode: check libraryId binding passively (NEVER creates folders on guest boot!)
+    var host = probe && probe.host;
+    var libPromise;
+    if (host && host.diskAvailable) {
+      if (host.accountPlansApi < 1) {
+        cloudRuntime.unavailableReason = "请重启更新后的电脑端服务再使用账号同步";
+        renderAccountChip();
+        return Promise.resolve();
+      }
+      if (host.port && host.preferredPort && host.port !== host.preferredPort) {
+        var portMsg = "当前本机服务运行在回退端口 127.0.0.1:" + host.port + "（默认端口为 " + host.preferredPort + "）。浏览器本地登录态、头像和奖励账本按端口隔离；如需找回原端口状态请从原入口重新打开。";
+        cloudRuntime.portNotice = portMsg;
+        if (!cloudRuntime.libraryWarning) showToast(portMsg, { tone: "warn", persist: true });
+      }
+      if (host.libraryIdCorrupt || host.libraryIdMissingWithFiles) {
+        cloudRuntime.libraryWarning = "本机账号库标识异常或缺失，请重新登录核对后再同步。";
+        renderAccountChip();
+        return Promise.resolve();
+      }
+      if (!host.libraryId) {
+        // Guest user on Windows who has never enabled cloud sync -> zero directory creation, zero IDB open, zero network!
+        cloudRuntime.ready = true;
+        renderAccountChip();
+        return Promise.resolve();
+      }
+      cloudRuntime.libraryId = host.libraryId;
+      libPromise = S.readCloudBootRecord("libraryBinding").then(function (prev) {
+        if (prev && prev.libraryId && prev.libraryId !== host.libraryId) {
+          cloudRuntime.libraryWarning = "本次打开的位置变了。原计划仍在电脑上，请用原入口打开，或重新登录核对。";
+        }
+        return host.libraryId;
+      }).catch(function () { return host.libraryId; });
+    } else {
+      libPromise = Promise.resolve("");
+    }
+
+    return libPromise.then(function (libId) {
+      return attachCloudDbAndEngines(libId, probe, true);
+    }).catch(function () {
+      renderAccountChip();
+    });
+  }
+
+  function attachCloudDbAndEngines(libId, probe, allowAutoResume) {
+    var normLib = libId || "";
+    if (cloudRuntime.attachPromise && cloudRuntime.libraryId === normLib) {
+      return cloudRuntime.attachPromise;
+    }
+    if (cloudRuntime.account && cloudRuntime.db && cloudRuntime.libraryId === normLib) {
+      return Promise.resolve(true);
+    }
+    if (cloudRuntime.sync) { try { cloudRuntime.sync.dispose(); } catch (e) {} }
+    if (cloudRuntime.db) { try { cloudRuntime.db.close(); } catch (e) {} }
+
+    cloudRuntime.libraryId = normLib;
+    var p = S.openCloudDb(normLib).then(function (db) {
+      cloudRuntime.db = db;
+      cloudRuntime.vault = A.createIdbVault(db);
+      cloudRuntime.ledger = CS.createCloudLedger(db);
+      cloudRuntime.account = A.createAccountClient({ vault: cloudRuntime.vault });
+      cloudRuntime.sync = CS.createCloudSync({
+        account: cloudRuntime.account,
+        ledger: cloudRuntime.ledger,
+        getScopeRepo: function (owner) {
+          return S.openScopedRepo({ workspace: "account", owner: owner, libraryId: cloudRuntime.libraryId }, appState.probe || probe, cloudRuntime.db);
+        },
+        getActiveStore: function () { return store; },
+        readLegacyState: function () { return S.readFreshLegacy(appState.probe || probe); },
+        applyLegacyState: function (nextState, expectedDiskRev, opts) {
+          if (store && store.isLegacy) return store.applyFromCloud(nextState, expectedDiskRev, opts);
+          var rawDef = P.getBuiltinRouteB();
+          var tmp = new S.LegacyStore({
+            definition: rawDef,
+            initialState: nextState,
+            diskAvailable: !!(appState.probe && appState.probe.host.diskAvailable),
+            diskExists: !!expectedDiskRev,
+            diskRevision: expectedDiskRev || ""
+          });
+          return tmp.applyFromCloud(nextState, expectedDiskRev, opts).then(function (r) { tmp.dispose(); return r; }, function (e) { tmp.dispose(); throw e; });
+        },
+        isEditingBlocked: function (planId) {
+          if (!appState.ctx) return false;
+          var activeId = appState.ctx.id === "legacy" ? (cloudRuntime.legacyLink && cloudRuntime.legacyLink.planId) : appState.ctx.id;
+          if (activeId !== planId) return false;
+          return isUserCurrentlyEditing();
+        },
+        onPlanListChanged: function () {
+          if (isAccountWorkspace()) {
+            refreshPlanListMeta().then(function () {
+              if (appState.overlayMode === "picker") render();
+            });
+          }
+        }
+      });
+
+      cloudRuntime.account.onSessionChange(function (snap) {
+        cloudRuntime.accountPhase = snap.phase;
+        cloudRuntime.sessionEpoch = snap.sessionEpoch;
+        if (!snap.signedIn) {
+          stopGrowthFeedbackAndAudio();
+          if (growthRuntime.ledgerClient) growthRuntime.ledgerClient.close();
+          if (appState.ctx && appState.ctx.workspace === "account") {
+            invalidateGrowthBinding();
+          }
+        }
+        renderAccountChip();
+        reloadProfileForCurrentScope({ syncIfAccount: !!(snap && snap.signedIn && snap.phase === "ready") });
+      });
+      cloudRuntime.sync.subscribeSummary(function () {
+        renderAccountChip();
+        if (typeof patchCloudIndicators === "function") patchCloudIndicators($("view-root"));
+      });
+      cloudRuntime.ready = true;
+      renderAccountChip();
+
+      function tryAutoConfigurePublicCloud() {
+        if (!A || typeof global.fetch !== "function" || !global.location) return Promise.resolve(false);
+        var proto = global.location.protocol;
+        var hname = global.location.hostname;
+        var isLocalLoopback = proto === "http:" && (hname === "127.0.0.1" || hname === "localhost");
+        var canProbeOrigin = (proto === "https:" && hname !== "appassets.androidplatform.net") || isLocalLoopback;
+        if (!canProbeOrigin) return Promise.resolve(false);
+        return cloudRuntime.account.loadStoredConfig().then(function (existing) {
+          return global.fetch("./api/public-config", {
+            method: "GET",
+            cache: "no-store",
+            credentials: "omit",
+            redirect: "error",
+            headers: { "Accept": "application/json" }
+          }).then(function (resp) {
+            if (!resp || !resp.ok) return null;
+            return resp.text().catch(function () { return null; });
+          }).then(function (rawText) {
+            if (typeof rawText !== "string" || !rawText.trim()) return false;
+            // S03: Enforce 4 KiB cap + duplicate-key JSON safety BEFORE parsing; never discard unknown fields!
+            if (P.utf8ByteLength(rawText) > 4096) return false;
+            var safe = P.scanJsonSafety(rawText, 8);
+            if (!safe.ok) return false;
+            var rawObj;
+            try { rawObj = JSON.parse(rawText); } catch (e) { return false; }
+            if (!rawObj || typeof rawObj !== "object" || Array.isArray(rawObj)) return false;
+            if (Object.prototype.hasOwnProperty.call(rawObj, "ok")) {
+              if (!isLocalLoopback || rawObj.ok !== true) return false;
+              delete rawObj.ok;
+            }
+            var checked = A.parsePublicConfigFile(JSON.stringify(rawObj));
+            if (!checked.ok) return false;
+            // Never silently switch existing projectUrl or provider; only auto-apply when unconfigured or refreshing inviteRequired on exact same project+provider
+            var canApply = !existing || (
+              existing.projectUrl === checked.config.projectUrl &&
+              existing.publicKey === checked.config.publicKey &&
+              existing.provider === checked.config.provider &&
+              existing.inviteRequired !== checked.config.inviteRequired
+            );
+            if (canApply) {
+              return cloudRuntime.account.configurePublicProject({
+                projectUrl: checked.config.projectUrl,
+                publishableKey: checked.config.publicKey,
+                provider: checked.config.provider,
+                inviteRequired: checked.config.inviteRequired
+              }).then(function (r) { return !!(r && r.ok); });
+            }
+            return false;
+          }).catch(function () { return false; });
+        });
+      }
+
+      return tryAutoConfigurePublicCloud().then(function () {
+        if (!allowAutoResume || cloudRuntime.libraryWarning) {
+          return cloudRuntime.account.loadStoredConfig().then(function () { return true; });
+        }
+        return cloudRuntime.account.resume().then(function (res) {
+          if (res && res.ok && (res.action === "ready" || res.action === "offline")) {
+            var sessEpoch = cloudRuntime.account.inspect().sessionEpoch;
+            // F03: Load & verify disk legacy link BEFORE binding owner & starting cold reconcile!
+            return loadDiskLegacyLinkSafe(res.owner).then(function (linkRes) {
+              cloudRuntime.owner = res.owner;
+              if (!linkRes || !linkRes.ok) {
+                cloudRuntime.libraryWarning = (linkRes && linkRes.error) || "无法核对本机原版关联状态，已暂停账号同步。";
+                renderAccountChip();
+                return true;
+              }
+              cloudRuntime.sync.bindOwner(res.owner, sessEpoch, { linkedLegacyPlanId: linkRes.linkedPlanId || null });
+              if (res.action === "ready") {
+                cloudRuntime.sync.reconcile({ manual: false }).catch(function () {});
+              }
+              renderAccountChip();
+              return true;
+            });
+          }
+          renderAccountChip();
+          return true;
+        });
+      });
+    }).catch(function (err) {
+      if (cloudRuntime.attachPromise === p) cloudRuntime.attachPromise = null;
+      throw err;
+    });
+    cloudRuntime.attachPromise = p;
+    return p;
+  }
+
+  /* =========================================================================
+   * Phase 4 P0: Gamification Runtime Binding, Commit Acceptance & Isolation
+   * ========================================================================= */
+
+  function stopGrowthFeedbackAndAudio() {
+    if (growthRuntime.soundEngine) {
+      try { growthRuntime.soundEngine.stopNow(); } catch (e) {}
+    }
+    if (growthRuntime.activeFloatTimer) {
+      clearTimeout(growthRuntime.activeFloatTimer);
+      growthRuntime.activeFloatTimer = null;
+    }
+    var b = growthRuntime.binding;
+    if (b && b.mergeTimer) {
+      clearTimeout(b.mergeTimer);
+      b.mergeTimer = null;
+      b.mergeBaselineView = null;
+      b.mergeIntent = null;
+    }
+  }
+
+  function invalidateGrowthBinding() {
+    stopGrowthFeedbackAndAudio();
+    if (growthRuntime.resizeObserver) {
+      try { growthRuntime.resizeObserver.disconnect(); } catch (e) {}
+      growthRuntime.resizeObserver = null;
+    }
+    if (growthRuntime.rafResizeId) {
+      try { cancelAnimationFrame(growthRuntime.rafResizeId); } catch (e) {}
+      growthRuntime.rafResizeId = 0;
+    }
+    growthRuntime.binding = null;
+  }
+
+  function resolveGrowthLedgerScope(binding) {
+    var b = binding || growthRuntime.binding;
+    if (!G || !b || !appState.probe || !appState.probe.host) {
+      return { ok: false, reason: "UNAVAILABLE", K: null };
+    }
+    var host = appState.probe.host;
+    if (host.isFile) {
+      return { ok: false, reason: "FILE_UNSUPPORTED", K: null };
+    }
+    if (host.storageUnavailable) {
+      return { ok: false, reason: "STORAGE_UNAVAILABLE", K: null };
+    }
+    var meta = S.readGrowthCommitMeta(b.store);
+    if (!meta.available || !meta.writable) {
+      return { ok: false, reason: "READ_ONLY", K: null };
+    }
+
+    var libraryScope = "";
+    if (b.workspace === "account") {
+      if (host.diskAvailable) {
+        if (!cloudRuntime.libraryId || !S.LIBRARY_ID_RE.test(cloudRuntime.libraryId) || cloudRuntime.libraryWarning) {
+          return { ok: false, reason: "MISSING_LIBRARY_ID", K: null };
+        }
+        libraryScope = "disk-account/" + cloudRuntime.libraryId;
+      } else {
+        libraryScope = host.isAndroid ? "android/v1" : "web/v1";
+      }
+      if (!b.owner || b.owner !== cloudRuntime.owner) {
+        return { ok: false, reason: "OWNER_MISMATCH", K: null };
+      }
+      if (meta.isLegacy) {
+        var ll = cloudRuntime.legacyLink;
+        if (!ll || ll.owner !== b.owner || !ll.planId || ll.planId !== meta.linkedCloudPlanId) {
+          return { ok: false, reason: "LEGACY_UNLINKED", K: null };
+        }
+        return { ok: true, reason: "", K: [libraryScope, "account", b.owner, ll.planId] };
+      }
+      return { ok: true, reason: "", K: [libraryScope, "account", b.owner, b.planId] };
+    }
+
+    // Guest workspace (NEVER reads account ledger even if legacy is linked!)
+    if (host.diskAvailable) {
+      if (!host.growthRootTag || !/^[0-9a-f]{32}$/.test(host.growthRootTag)) {
+        return { ok: false, reason: "MISSING_ROOT_TAG", K: null };
+      }
+      libraryScope = "disk-guest/" + host.growthRootTag;
+    } else {
+      libraryScope = host.isAndroid ? "android/v1" : "web/v1";
+    }
+    return { ok: true, reason: "", K: [libraryScope, "guest", "guest", meta.isLegacy ? "legacy" : b.planId] };
+  }
+
+  function getGrowthLedgerClientLazy() {
+    if (!G) return null;
+    if (!growthRuntime.ledgerClient) {
+      growthRuntime.ledgerClient = G.createRewardsLedgerClient();
+    }
+    return growthRuntime.ledgerClient;
+  }
+
+  function safeComputeGrowthView(compiledPlan, savedState, asOf) {
+    if (!G) return null;
+    try {
+      var facts = G.project(compiledPlan, savedState, asOf, S, P);
+      return G.derive(facts, G.RULE_VERSION);
+    } catch (e) {
+      return {
+        version: G.RULE_VERSION,
+        asOf: asOf || "",
+        quality: "unavailable",
+        reasonCodes: ["DERIVE_ERROR"],
+        unavailableMessage: "进阶模块暂时不可用，原有学习功能不受影响",
+        preview: false,
+        score: { T: 0, U0: 0, U: 0, M0: 0, M: 0, X: 0 },
+        level: null,
+        trackRows: [],
+        unassignedRow: null,
+        currentPeriod: null,
+        historyPeriods: [],
+        rhythm: { run: 0, best: 0 },
+        stampIds: [],
+        stamps: [],
+        nextRef: null,
+        breakdown: { days: [], pairedGroups: [], unpairedTasks: [], unpairedEvents: [], masteredMistakesCount: 0 }
+      };
+    }
+  }
+
+  function registerGrowthIntent(kind, anchor, opts) {
+    if (!G || growthRuntime.prefs.pure) return;
+    var b = growthRuntime.binding;
+    if (!b || !b.store || b.store !== store || !appState.ctx || appState.ctx.epoch !== b.epoch) return;
+    var o = opts || {};
+    var nextSeq = (b.store.changeSeq || 0) + 1;
+    b.pendingIntents.push({
+      epoch: b.epoch,
+      expectedSeq: nextSeq,
+      kind: kind || "edit",
+      anchor: anchor || null,
+      eligible: o.eligible !== false,
+      at: Date.now()
+    });
+    if (b.pendingIntents.length > 32) {
+      b.pendingIntents = b.pendingIntents.slice(-16);
+    }
+  }
+
+  function patchGrowthUiSafe() {
+    if (!growthRuntime.uiEnabled) return;
+    try {
+      patchGrowthStrip();
+      patchGrowthViewAugments();
+    } catch (e) {
+      // Fail closed: hide growth strip on UI error without disturbing workbench
+      if ($("growth-strip")) $("growth-strip").hidden = true;
+      if ($("btn-growth-restore")) $("btn-growth-restore").hidden = true;
+    }
+  }
+
+  function isReducedMotionPreferred() {
+    return !!(global.matchMedia && global.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+
+  function announceGrowthStatus(text) {
+    var el = $("growth-announcer");
+    if (!el || !text || growthRuntime.prefs.pure) return;
+    el.textContent = "";
+    setTimeout(function () {
+      if ($("growth-announcer") && !growthRuntime.prefs.pure) {
+        $("growth-announcer").textContent = String(text);
+      }
+    }, 30);
+  }
+
+  function patchGrowthStrip() {
+    var strip = $("growth-strip");
+    var restoreBtn = $("btn-growth-restore");
+    var annEl = $("growth-announcer");
+    if (!strip || !restoreBtn) return;
+
+    var hasPlan = hasActivePlan() && !appState.overlayMode && !!growthRuntime.binding;
+    if (!G || !growthRuntime.uiEnabled || !hasPlan) {
+      strip.hidden = true;
+      restoreBtn.hidden = true;
+      if (annEl) annEl.textContent = "";
+      return;
+    }
+
+    if (growthRuntime.prefs.pure) {
+      strip.hidden = true;
+      restoreBtn.hidden = false;
+      restoreBtn.setAttribute("aria-pressed", "true");
+      if (annEl) annEl.textContent = "";
+      return;
+    }
+
+    restoreBtn.hidden = true;
+    var b = growthRuntime.binding;
+    var view = b.lastView;
+    if (!view || view.quality === "unavailable") {
+      strip.hidden = true;
+      return;
+    }
+
+    strip.hidden = false;
+    var mainBtn = $("btn-growth");
+    var lvlEl = $("growth-strip-level");
+    var tierEl = $("growth-strip-tier");
+    var leftEl = $("growth-strip-left");
+    var fillEl = $("growth-strip-fill");
+    var pureBtn = $("btn-growth-toggle");
+    if (pureBtn) pureBtn.setAttribute("aria-pressed", "false");
+
+    var stripWidth = strip ? strip.clientWidth : 240;
+    if (stripWidth > 0 && stripWidth < 178) {
+      strip.setAttribute("data-compact", "tight");
+    } else if (stripWidth > 0 && stripWidth < 220) {
+      strip.setAttribute("data-compact", "mid");
+    } else {
+      strip.removeAttribute("data-compact");
+    }
+
+    if (view.preview) {
+      if (lvlEl) lvlEl.textContent = "进阶预览";
+      if (tierEl) { tierEl.textContent = "未开始"; tierEl.hidden = false; }
+      if (leftEl) leftEl.textContent = "开始后计分";
+      if (fillEl) fillEl.style.width = "0%";
+      if (mainBtn) mainBtn.setAttribute("aria-label", "学习进阶，计划尚未开始，点击查看说明");
+      return;
+    }
+
+    if (b.pendingSave && !view.level) {
+      if (lvlEl) lvlEl.textContent = "—";
+      if (tierEl) tierEl.hidden = true;
+      if (leftEl) leftEl.textContent = G.COPY.pendingSave;
+      if (fillEl) fillEl.style.width = "0%";
+      if (mainBtn) mainBtn.setAttribute("aria-label", "学习进阶，等待本机保存完成");
+      return;
+    }
+
+    var lv = view.level;
+    if (lvlEl) lvlEl.textContent = "第 " + lv.level + " 级";
+    if (tierEl) {
+      tierEl.textContent = view.quality === "review" ? "待核对" : lv.title;
+      tierEl.hidden = false;
+    }
+    var compactMid = strip.getAttribute("data-compact") === "mid";
+    var leftText = b.pendingSave
+      ? G.COPY.pendingSave
+      : (view.quality === "review"
+          ? "数据待核对"
+          : (compactMid ? (lv.left + " XP") : ("还差 " + lv.left + " XP")));
+    if (leftEl) leftEl.textContent = leftText;
+    if (fillEl) {
+      var prevLvl = Number(fillEl.dataset.prevLevel || 0);
+      var crossLevel = prevLvl > 0 && prevLvl !== lv.level;
+      fillEl.classList.toggle("no-anim", crossLevel || isReducedMotionPreferred());
+      fillEl.style.width = lv.bar + "%";
+      fillEl.dataset.prevLevel = String(lv.level);
+    }
+    if (mainBtn) {
+      mainBtn.setAttribute(
+        "aria-label",
+        "学习进阶，第 " + lv.level + " 级 " + lv.title + "，累计 " + view.score.X + " XP，距下一级还差 " + lv.left + " XP，点击展开详情"
+      );
+    }
+  }
+
+  function removeGrowthViewAugments(root) {
+    if (!root) return;
+    root.querySelectorAll(".growth-eyebrow-trial, .growth-task-hint, #btn-growth-phone").forEach(function (n) { n.remove(); });
+  }
+
+  function patchGrowthViewAugments() {
+    var root = $("view-root");
+    if (!root) return;
+    removeGrowthViewAugments(root);
+
+    if (!G || !growthRuntime.uiEnabled || growthRuntime.prefs.pure || appState.overlayMode || !hasActivePlan()) return;
+    var b = growthRuntime.binding;
+    if (!b || !b.lastView || b.lastView.quality === "unavailable") return;
+    var view = b.lastView;
+    var ctx = appState.ctx;
+    var state = store && store.state;
+    if (!ctx || !state) return;
+
+    var rootW = root.clientWidth || 0;
+    var isDesktopWide = !phoneScreen.matches && (global.innerWidth || 0) >= 961 && rootW >= 880;
+    var isTodayView = state.activeView === "today";
+    var isRealToday = !state.selectedDate || state.selectedDate === S.todayIso();
+
+    // 1. Desktop wide eyebrow trial suffix (real today only, active/complete trial, zero line-wrap!)
+    if (isDesktopWide && isTodayView && isRealToday && !view.preview && view.quality === "ok" && view.currentPeriod && (view.currentPeriod.state === "active" || view.currentPeriod.state === "complete")) {
+      var eyebrow = root.querySelector(".view-header .desk-title-copy .eyebrow");
+      if (eyebrow) {
+        var baseH = eyebrow.getBoundingClientRect().height;
+        var span = document.createElement("span");
+        span.className = "growth-eyebrow-trial";
+        span.textContent = " · " + view.currentPeriod.kindLabel + " " + view.currentPeriod.progress + "%";
+        eyebrow.appendChild(span);
+        if (eyebrow.getBoundingClientRect().height > baseH + 4) {
+          span.remove();
+        }
+      }
+    }
+
+    // 2. Desktop wide non-interactive task row hint (only when zero extra line wrap)
+    if (isDesktopWide && ctx.plan.mode === "builtin" && !view.preview) {
+      var hinted = root.querySelectorAll(".check-title[data-growth-task-hint]");
+      for (var i = 0; i < hinted.length; i++) {
+        var titleEl = hinted[i];
+        var kind = titleEl.getAttribute("data-growth-task-hint");
+        var prevH = titleEl.getBoundingClientRect().height;
+        var hSpan = document.createElement("span");
+        hSpan.className = "growth-task-hint";
+        hSpan.textContent = kind === "confirm" ? "待确认" : "可独立复做";
+        titleEl.appendChild(hSpan);
+        if (titleEl.getBoundingClientRect().height > prevH + 4) {
+          hSpan.remove();
+        }
+      }
+    }
+
+    // 3. Phone Today compact level entry inside .phone-guide (only if zero extra line wrap!)
+    if (phoneScreen.matches && isTodayView) {
+      var guide = root.querySelector(".phone-guide");
+      var guideText = guide && guide.querySelector(".phone-guide-text");
+      if (guide && guideText) {
+        var beforeTextH = guideText.getBoundingClientRect().height;
+        var btn = document.createElement("button");
+        btn.id = "btn-growth-phone";
+        btn.type = "button";
+        btn.className = "growth-phone-pill";
+        btn.setAttribute("aria-haspopup", "dialog");
+        btn.setAttribute("aria-controls", "modal-root");
+        var lblTxt = view.preview ? "预览 ›" : (view.quality === "review" ? "核对 ›" : (view.level.level + " 级 ›"));
+        var pctBar = (!view.preview && view.level) ? view.level.bar : 0;
+        btn.innerHTML = '<span>' + esc(lblTxt) + '</span><span class="growth-phone-pill-bar" aria-hidden="true"><span class="growth-phone-pill-fill" style="width:' + pctBar + '%"></span></span>';
+        btn.setAttribute("aria-label", view.preview ? "学习进阶预览" : ("学习进阶，第 " + (view.level ? view.level.level : 1) + " 级，点击查看详情"));
+        btn.addEventListener("click", function () { openGrowthModal(btn); });
+        guide.appendChild(btn);
+        var afterTextH = guideText.getBoundingClientRect().height;
+        if (afterTextH > beforeTextH + 4 || guide.scrollWidth > guide.clientWidth + 1) {
+          btn.remove();
+        }
+      }
+    }
+  }
+
+  function dispatchGrowthCelebration(decision, intentRef) {
+    if (!decision || decision.action !== "celebrate" || growthRuntime.prefs.pure) return;
+
+    // 1. Single polite screen-reader announcement
+    if (decision.announceText) {
+      announceGrowthStatus(decision.announceText);
+    }
+
+    // 2. Optional sound (P2 enables unlocking; strictly silent unless unlocked + visible + not pure)
+    if (growthRuntime.prefs.sound && growthRuntime.soundUnlocked && growthRuntime.soundEngine && !document.hidden) {
+      growthRuntime.soundEngine.play(decision.soundKind || "normal");
+    }
+
+    // 3. Visual float or fallback highlight (never cover modals, toasts, keyboard, or buttons!)
+    var modalOpen = $("modal-root") && !$("modal-root").hidden;
+    var toastActive = $("toast-container") && $("toast-container").children.length > 0;
+    var reduced = isReducedMotionPreferred();
+
+    function flashLevelFallback() {
+      var target = $("growth-strip-level") || $("btn-growth-phone");
+      if (!target) return;
+      target.classList.add("is-flash");
+      setTimeout(function () { if (target) target.classList.remove("is-flash"); }, 700);
+    }
+
+    if (reduced || modalOpen || toastActive) {
+      flashLevelFallback();
+      return;
+    }
+
+    var layer = $("growth-float-layer");
+    if (!layer) {
+      flashLevelFallback();
+      return;
+    }
+
+    // Resolve safe anchor coordinates
+    var anchorEl = null;
+    if (phoneScreen.matches) {
+      anchorEl = $("btn-growth-phone");
+    } else if (intentRef && intentRef.anchor && intentRef.anchor.isConnected) {
+      anchorEl = intentRef.anchor;
+    } else {
+      anchorEl = $("btn-growth");
+    }
+    if (!anchorEl || !anchorEl.isConnected) {
+      flashLevelFallback();
+      return;
+    }
+
+    var rect = anchorEl.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      flashLevelFallback();
+      return;
+    }
+
+    layer.replaceChildren();
+    var chip = document.createElement("div");
+    chip.className = "growth-float-chip";
+    chip.textContent = decision.label;
+    if (decision.leveledUp && growthRuntime.binding && growthRuntime.binding.lastView && growthRuntime.binding.lastView.level) {
+      var seal = document.createElement("span");
+      seal.className = "growth-float-seal";
+      seal.textContent = growthRuntime.binding.lastView.level.title;
+      chip.appendChild(seal);
+    }
+    layer.appendChild(chip);
+
+    var chipRect = chip.getBoundingClientRect();
+    var vw = global.innerWidth || 390;
+    var vh = global.innerHeight || 800;
+    var safeTop = phoneScreen.matches ? 64 : 16;
+    var safeBottom = phoneScreen.matches ? (vh - 82) : (vh - 20);
+    var left = Math.max(12, Math.min(vw - chipRect.width - 12, rect.left + (rect.width - chipRect.width) / 2));
+    var top = phoneScreen.matches ? (rect.bottom + 8) : (rect.top - chipRect.height - 8);
+    if (top < safeTop || top + chipRect.height > safeBottom) {
+      layer.replaceChildren();
+      flashLevelFallback();
+      return;
+    }
+    chip.style.left = Math.round(left) + "px";
+    chip.style.top = Math.round(top) + "px";
+
+    if (growthRuntime.activeFloatTimer) clearTimeout(growthRuntime.activeFloatTimer);
+    growthRuntime.activeFloatTimer = setTimeout(function () {
+      growthRuntime.activeFloatTimer = null;
+      if ($("growth-float-layer")) $("growth-float-layer").replaceChildren();
+    }, 1050);
+  }
+
+  function focusElementTitleNonMutating(containerEl) {
+    if (!containerEl) return;
+    containerEl.scrollIntoView({ block: "center" });
+    var titleEl = containerEl.querySelector(".check-title, .exam-title strong, h2, h3, strong") || containerEl;
+    if (!titleEl.hasAttribute("tabindex")) titleEl.setAttribute("tabindex", "-1");
+    try { titleEl.focus({ preventScroll: true }); } catch (e) {}
+  }
+
+  function revealParentDetails(el) {
+    var cur = el ? el.parentElement : null;
+    while (cur) {
+      if (cur.tagName === "DETAILS") cur.open = true;
+      cur = cur.parentElement;
+    }
+  }
+
+  // F06: Accurate Growth Next-Ref navigation (valid tab IDs, filter reset, targeted expand, non-mutating title focus)
+  function navigateToGrowthNextRef(nextRef) {
+    if (!nextRef || !nextRef.kind || nextRef.kind === "done" || !appState.ctx || !store) return;
+    var ctx = appState.ctx;
+    var isGen = ctx.plan.mode === "generic";
+    closeModal();
+
+    if (nextRef.kind === "exam") {
+      if (store.state.activeView !== "exams") switchView("exams");
+      if (!isGen) {
+        ui.deskExamPane = "papers";
+        ui.phonePanel.exams = "papers";
+        if (nextRef.id) ui.expandedExamId = nextRef.id;
+        render();
+        var exCard = nextRef.id ? document.querySelector('.exam-card[data-exam-id="' + CSS.escape(nextRef.id) + '"]') : document.querySelector(".exam-card");
+        if (exCard) { revealParentDetails(exCard); focusElementTitleNonMutating(exCard); }
+      } else {
+        var isMs = !!(nextRef.id && ctx.plan.milestones && ctx.plan.milestones.some(function (ms) { return ms.id === nextRef.id; }));
+        ui.gEventsTab = isMs ? "milestones" : "exams";
+        if (nextRef.id) ui.gExpandedEventId = nextRef.id;
+        render();
+        var gEx = document.querySelector(".exam-card.is-expanded, .exam-card, .v2-item");
+        if (gEx) { revealParentDetails(gEx); focusElementTitleNonMutating(gEx); }
+      }
+      return;
+    }
+
+    if (nextRef.kind === "mistake") {
+      if (store.state.activeView !== "exams") switchView("exams");
+      if (isGen) {
+        ui.gEventsTab = "notebook";
+        ui.gMistakeFilter = "all";
+        ui.gMistakeOnlyUnmastered = false;
+        render();
+      } else {
+        ui.deskExamPane = "mistakes";
+        ui.phonePanel.exams = "mistakes";
+        ui.mistakeFilter = "all";
+        ui.mistakeOnlyUnmastered = false;
+        render();
+      }
+      var mkRow = nextRef.id
+        ? document.querySelector('[data-mistake-id="' + CSS.escape(nextRef.id) + '"]')
+        : document.querySelector("[data-mistake-id]");
+      if (mkRow) { revealParentDetails(mkRow); focusElementTitleNonMutating(mkRow); }
+      return;
+    }
+
+    if (nextRef.kind === "task") {
+      if (store.state.activeView !== "today") switchView("today");
+      var taskRow = nextRef.id ? document.querySelector('[data-task-id="' + CSS.escape(nextRef.id) + '"]') : null;
+      if (!taskRow) {
+        switchView("schedule");
+        ui.scheduleFilter = "all";
+        if (isGen) {
+          ui.folds["g-all-periods"] = true;
+        } else if (nextRef.id && DATA && Array.isArray(DATA.weeks)) {
+          DATA.weeks.forEach(function (w) {
+            if (w.tasks && w.tasks.some(function (tk) { return tk.id === nextRef.id; })) {
+              ui.folds["week-" + w.id] = true;
+              ui.folds["desk-week-" + w.id] = true;
+            }
+          });
+        }
+        render();
+        taskRow = nextRef.id ? document.querySelector('[data-task-id="' + CSS.escape(nextRef.id) + '"]') : null;
+      }
+      if (taskRow) {
+        revealParentDetails(taskRow);
+        focusElementTitleNonMutating(taskRow);
+      }
+    }
+  }
+
+  function openGrowthModal(triggerEl) {
+    if (!G || !hasActivePlan() || !growthRuntime.binding) return;
+    refreshGrowthOnDateRollover();
+
+    var modalState = {
+      showAllTracks: false,
+      historyLimit: 4,
+      daysLimit: 5,
+      rewardReceiptsLimit: 5,
+      ledgerData: null,
+      ledgerLoading: false,
+      ledgerError: "",
+      pendingSpendItem: null,
+      pendingSpendOpId: "",
+      editingItemId: "",
+      editingCostDraft: ""
+    };
+
+    var ctx = appState.ctx;
+    var planShort = (ctx.plan.title || "当前计划").slice(0, 20);
+
+    function formatTrackFactsHtml(r, isBuiltin) {
+      var parts = [];
+      if (isBuiltin) {
+        var loggedH = Math.round((r.loggedCentiHours || 0)) / 100;
+        if (r.targetHours !== null && r.targetHours > 0) parts.push("投入 " + loggedH + " / " + r.targetHours + " h");
+        else if (loggedH > 0) parts.push("投入 " + loggedH + " h");
+        if (r.tasksTotal > 0) {
+          var tStr = "独立 " + r.tasksQualified + "/" + r.tasksTotal;
+          if (r.tasksPrompted > 0) tStr += " · 提示 " + r.tasksPrompted;
+          if (r.tasksToolOnly > 0) tStr += " · 工具 " + r.tasksToolOnly;
+          if (r.tasksNeedsConfirm > 0) tStr += " · 待确认 " + r.tasksNeedsConfirm;
+          parts.push(tStr);
+        }
+        if (r.examsTotal > 0) parts.push("验收有记录 " + r.examsRecorded + "/" + r.examsTotal);
+      } else {
+        if (r.targetMinutes !== null && r.targetMinutes > 0) parts.push("已练 " + r.loggedMinutes + " / " + r.targetMinutes + " 分钟");
+        else if (r.loggedMinutes > 0) parts.push("已练 " + r.loggedMinutes + " 分钟");
+        if (r.tasksTotal > 0) parts.push("任务完成 " + r.tasksQualified + "/" + r.tasksTotal);
+        if (r.examsTotal > 0) parts.push("验收有记录 " + r.examsRecorded + "/" + r.examsTotal);
+        if (r.milestonesTotal > 0) parts.push("节点 " + r.milestonesDone + "/" + r.milestonesTotal);
+        if (r.mistakesTotal > 0) parts.push("已标掌握 " + r.mistakesMastered + "/" + r.mistakesTotal);
+      }
+      return parts.length > 0 ? parts.join(" · ") : "暂无记录";
+    }
+
+    function resolveNextTargetTitle(nextRef) {
+      if (!nextRef || !nextRef.id) return "";
+      if (nextRef.kind === "task") {
+        var t = ctx.plan.tasksById && ctx.plan.tasksById[nextRef.id];
+        return t ? t.title : "";
+      }
+      if (nextRef.kind === "exam") {
+        var ex = ctx.plan.mode === "builtin"
+          ? (ctx.plan.examsById && ctx.plan.examsById[nextRef.id])
+          : (ctx.plan.eventsById && ctx.plan.eventsById[nextRef.id]);
+        return ex ? (ex.name || ex.title || "") : "";
+      }
+      if (nextRef.kind === "mistake") {
+        var mk = (store.state.mistakes || []).find(function (m) { return m.id === nextRef.id; });
+        return mk ? mk.title : "";
+      }
+      return "";
+    }
+
+    function buildGrowthModalHtml() {
+      var b = growthRuntime.binding;
+      var view = b && b.lastView;
+      if (!view || view.quality === "unavailable") {
+        return '<div class="growth-panel"><div class="growth-section"><p class="growth-note-muted">' +
+          esc((view && view.unavailableMessage) || G.COPY.unsupportedTemplate) + '</p></div></div>';
+      }
+
+      var isBuiltin = ctx.plan.mode === "builtin";
+      var html = '<div class="growth-panel">';
+
+      // 1. Hero section: Optional mini-avatar + displayName above Level & cumulative XP
+      html += '<section class="growth-section">';
+      var pCur = getActiveProfileSnapshot();
+      if (pCur && pCur.displayName) {
+        var gMiniAv = pCur.avatarDataUrl
+          ? '<img class="profile-mini-avatar" src="' + esc(pCur.avatarDataUrl) + '" alt="" width="28" height="28">'
+          : '<span class="profile-mini-seal" aria-hidden="true">' + esc(firstGrapheme(pCur.displayName)) + '</span>';
+        html += '<div class="profile-growth-head">' + gMiniAv + '<span class="profile-growth-name">' + esc(pCur.displayName) + '</span></div>';
+      }
+      if (view.preview) {
+        html += '<div class="growth-hero-title"><span>' + esc(G.COPY.previewText) + '</span></div>' +
+          '<p class="growth-note-muted">计划开始日期：' + esc(ctx.plan.start) + '。开始后的真实练习记录将自动累计进阶经验。</p>';
+      } else {
+        var lv = view.level;
+        html += '<div class="growth-hero-row">' +
+            '<div class="growth-hero-title">' +
+              '<span>第 ' + lv.level + ' 级</span>' +
+              '<span class="song-seal song-seal-xs">' + esc(lv.title) + '</span>' +
+              (view.quality === "review" ? '<span class="badge badge-warn">待核对</span>' : '') +
+              (b.pendingSave ? '<span class="badge">' + esc(G.COPY.pendingSave) + '</span>' : '') +
+            '</div>' +
+            '<span class="growth-hero-xp">累计 ' + view.score.X + ' XP</span>' +
+          '</div>' +
+          '<div class="growth-bar-lg" aria-hidden="true"><div class="growth-bar-fill" style="width:' + lv.bar + '%"></div></div>' +
+          '<div class="growth-hero-meta">' +
+            '<span>本级进度 ' + lv.into + '/' + lv.span + ' XP（' + lv.bar + '%）</span>' +
+            '<span>距下一级还差 ' + lv.left + ' XP</span>' +
+          '</div>';
+        if (b.lastActionNote) {
+          html += '<p class="growth-note-muted">' + esc(b.lastActionNote) + '</p>';
+        }
+        if (view.quality === "review") {
+          html += '<p class="growth-note-muted" style="color:var(--warn-text);">' + esc(G.COPY.reviewText) + '：存在异常或超限记录，已跳过对应条目并暂停本机奖励兑换。</p>';
+        }
+      }
+      html += '</section>';
+
+      // 2. Current Period Trial
+      var pv = view.currentPeriod;
+      if (pv && pv.state !== "preview") {
+        html += '<section class="growth-section">' +
+          '<div class="growth-sec-head">' +
+            '<h4 class="growth-sec-title">' + esc(pv.kindLabel + (pv.name ? (" · " + pv.name) : "")) + '</h4>' +
+            (pv.state === "rest"
+              ? '<span class="growth-sec-sub">' + esc(G.COPY.restPeriodText) + '</span>'
+              : (pv.state === "empty"
+                  ? '<span class="growth-sec-sub">无试炼分母</span>'
+                  : ('<span class="growth-sec-sub">' + pv.progress + '%' + (pv.stampEarned ? ' · <span class="song-seal song-seal-xs">本段完成</span>' : (pv.state === "review" ? ' · 待核对' : '')) + '</span>'))) +
+          '</div>';
+        if (pv.state === "active" || pv.state === "complete" || pv.state === "review") {
+          html += '<div class="growth-bar-lg" aria-hidden="true"><div class="growth-bar-fill" style="width:' + pv.progress + '%"></div></div>';
+          if (pv.gaps && pv.gaps.length > 0) {
+            html += '<p class="growth-note-muted">' + esc(pv.gaps.join(" · ")) + '</p>';
+          } else if (pv.stampEarned) {
+            html += '<p class="growth-note-muted">本阶段所有存在项已全部达成。</p>';
+          }
+          if (pv.ratios) {
+            html += '<details class="growth-trial-details"><summary>查看本段三项实际数</summary><div class="growth-kv-list">';
+            if (pv.ratios.q) {
+              html += '<div class="growth-kv-row"><span>' + esc(pv.ratios.q.label) + '</span><span>' + pv.ratios.q.done + ' / ' + pv.ratios.q.total + (pv.ratios.q.prompted > 0 ? ('（提示 ' + pv.ratios.q.prompted + '）') : '') + '</span></div>';
+            }
+            if (pv.ratios.v) {
+              html += '<div class="growth-kv-row"><span>考试与节点验收</span><span>' + esc(pv.ratios.v.summaryText) + '（' + pv.ratios.v.done + '/' + pv.ratios.v.total + '）</span></div>';
+            }
+            if (pv.ratios.h) {
+              var hTxt = isBuiltin
+                ? ((pv.ratios.h.loggedCentiHours / 100) + ' / ' + (pv.ratios.h.targetCentiHours / 100) + ' 小时')
+                : (pv.ratios.h.loggedMinutes + ' / ' + pv.ratios.h.targetMinutes + ' 分钟' + (pv.ratios.h.prorated ? '（按总目标折算）' : ''));
+              html += '<div class="growth-kv-row"><span>有效投入</span><span>' + esc(hTxt) + '</span></div>';
+            }
+            html += '</div></details>';
+          }
+        } else if (pv.gaps && pv.gaps.length > 0) {
+          html += '<p class="growth-note-muted">' + esc(pv.gaps[0]) + '</p>';
+        }
+        html += '</section>';
+      }
+
+      // 3. Single Actionable Next Suggestion (suppressed if timer running)
+      var timerRunning = !!(store && store.state && store.state.timer && store.state.timer.running);
+      if (!timerRunning && view.nextRef) {
+        if (view.nextRef.kind === "done") {
+          html += '<div class="growth-next-card"><div class="growth-next-copy"><span class="growth-next-label">' + esc(view.nextRef.label) + '</span></div></div>';
+        } else {
+          var targetName = resolveNextTargetTitle(view.nextRef);
+          html += '<div class="growth-next-card">' +
+            '<div class="growth-next-copy">' +
+              '<span class="growth-next-label">' + esc(view.nextRef.label) + '</span>' +
+              (targetName ? '<span class="growth-next-target">' + esc(targetName) + '</span>' : '') +
+            '</div>' +
+            '<button id="btn-growth-next-go" class="btn btn-primary btn-sm" type="button">' + (view.nextRef.kind === "exam" ? "去查看" : "去练习") + '</button>' +
+          '</div>';
+        }
+      }
+
+      // 4. Practice Rhythm (hidden if no effective study minutes)
+      if (!view.preview && view.breakdown.days.length > 0) {
+        html += '<section class="growth-section">' +
+          '<div class="growth-sec-head">' +
+            '<h4 class="growth-sec-title">练习节奏</h4>' +
+            '<span class="growth-sec-sub">这段练了 ' + view.rhythm.run + ' 天 · 最长 ' + view.rhythm.best + ' 天</span>' +
+          '</div>' +
+          '<p class="growth-note-muted">按应学日满 15 分钟计，跳过排定休息日，近 7 个应学日允许 1 个空白日。不影响 XP。</p>' +
+        '</section>';
+      }
+
+      // 5. Direction Progress (top 3 + expand all N)
+      if (!view.preview && (view.trackRows.length > 0 || view.unassignedRow)) {
+        var visibleRows = modalState.showAllTracks ? view.trackRows : view.trackRows.slice(0, 3);
+        html += '<section class="growth-section">' +
+          '<div class="growth-sec-head"><h4 class="growth-sec-title">方向进度</h4><span class="growth-sec-sub">共 ' + view.trackRows.length + ' 个方向</span></div>' +
+          '<div class="growth-track-list">';
+        visibleRows.forEach(function (r) {
+          var dotStyle = /^#[0-9a-fA-F]{3,8}$/.test(r.color || "") ? ('background:' + r.color + ';') : 'background:var(--gold-accent);';
+          html += '<div class="growth-track-item">' +
+            '<div class="growth-track-head">' +
+              '<span class="growth-track-name"><span class="growth-track-dot" style="' + dotStyle + '" aria-hidden="true"></span>' + esc(r.name) + '</span>' +
+              '<span class="growth-track-scale">' + (r.hasBar ? (esc(r.scaleLabel) + ' ' + r.pct + '%') : esc(r.statusNote)) + '</span>' +
+            '</div>' +
+            (r.hasBar ? '<div class="growth-bar-md" aria-hidden="true"><div class="growth-bar-fill" style="width:' + r.pct + '%"></div></div>' : '') +
+            '<div class="growth-track-facts">' + esc(formatTrackFactsHtml(r, isBuiltin)) + '</div>' +
+          '</div>';
+        });
+        if (view.unassignedRow) {
+          var u = view.unassignedRow;
+          var uParts = [];
+          if (u.examsTotal > 0) uParts.push("验收有记录 " + u.examsRecorded + "/" + u.examsTotal);
+          if (u.milestonesTotal > 0) uParts.push("节点 " + u.milestonesDone + "/" + u.milestonesTotal);
+          if (u.mistakesTotal > 0) uParts.push("已标掌握 " + u.mistakesMastered + "/" + u.mistakesTotal);
+          html += '<div class="growth-track-item">' +
+            '<div class="growth-track-head"><span class="growth-track-name">' + esc(u.name) + '</span></div>' +
+            '<div class="growth-track-facts">' + esc(uParts.join(" · ")) + '</div>' +
+          '</div>';
+        }
+        html += '</div>';
+        if (view.trackRows.length > 3) {
+          html += '<button id="btn-growth-toggle-tracks" class="btn btn-ghost btn-sm" type="button">' +
+            (modalState.showAllTracks ? '收起方向' : ('展开全部 ' + view.trackRows.length + ' 个方向')) + '</button>';
+        }
+        html += '</section>';
+      }
+
+      // 6. Six Stamps
+      if (!view.preview && view.stamps.length > 0) {
+        html += '<section class="growth-section">' +
+          '<div class="growth-sec-head"><h4 class="growth-sec-title">印记</h4><span class="growth-sec-sub">已满足 ' + view.stampIds.length + ' / ' + view.stamps.length + '</span></div>' +
+          '<div class="growth-stamps-grid">';
+        view.stamps.forEach(function (st) {
+          html += '<div class="growth-stamp-card' + (st.earned ? ' is-earned' : '') + '">' +
+            '<div class="growth-stamp-head"><span class="growth-stamp-seal">' + esc(st.title) + '</span><span style="font-size:12px;">' + (st.earned ? '已达成' : '未达成') + '</span></div>' +
+            '<div class="growth-stamp-desc">' + esc(st.detail) + '</div>' +
+          '</div>';
+        });
+        html += '</div></section>';
+      }
+
+      // 7. Historical Trials (latest 4, +8 per click)
+      var histAll = view.historyPeriods || [];
+      if (!view.preview && histAll.length > 0) {
+        var histSlice = histAll.slice(-modalState.historyLimit);
+        html += '<section class="growth-section">' +
+          '<div class="growth-sec-head"><h4 class="growth-sec-title">历史试炼</h4><span class="growth-sec-sub">按当前记录回看</span></div>' +
+          '<div class="growth-history-list">';
+        histSlice.forEach(function (hp) {
+          var statusTxt = hp.stampEarned ? "已完成" : (hp.state === "review" ? "待核对" : ("记录到 " + hp.progress + "%"));
+          html += '<div class="growth-history-row"><span>' + esc(hp.name) + '（' + esc(hp.start) + '～' + esc(hp.end) + '）</span><span class="mono">' + esc(statusTxt) + '</span></div>';
+        });
+        html += '</div>';
+        if (histAll.length > modalState.historyLimit) {
+          html += '<button id="btn-growth-more-history" class="btn btn-ghost btn-sm" type="button">向前再看 8 段</button>';
+        }
+        html += '</section>';
+      }
+
+      // 8. Score Breakdown ("为什么是这个分")
+      if (!view.preview) {
+        var sc = view.score;
+        var daysDesc = view.breakdown.days.slice().reverse();
+        var shownDays = daysDesc.slice(0, modalState.daysLimit);
+        html += '<section class="growth-section">' +
+          '<details class="growth-trial-details" style="border-top:0;padding-top:0;"><summary>为什么是这个分（计分明细）</summary>' +
+            '<div class="growth-kv-list">' +
+              '<div class="growth-kv-row"><span>学习时长（T）</span><span>' + sc.T + ' XP</span></div>' +
+              '<div class="growth-kv-row"><span>任务与验收（U0=' + sc.U0 + '，额度基数 ' + sc.taskCapBase + '）</span><span>' + sc.U + ' XP</span></div>' +
+              '<div class="growth-kv-row"><span>错题掌握（M0=' + sc.M0 + '，' + view.breakdown.masteredMistakesCount + ' 题，基数 ' + sc.mistakeCapBase + '）</span><span>' + sc.M + ' XP</span></div>' +
+              '<div class="growth-kv-row"><strong>本计划累计（X = T + U + M）</strong><strong>' + sc.X + ' XP</strong></div>' +
+            '</div>';
+        if (shownDays.length > 0) {
+          html += '<div class="growth-kv-list" style="margin-top:8px;border-top:1px solid var(--hairline);padding-top:6px;">' +
+            '<div class="growth-sec-sub">每日有效分钟 → 当日时间经验（同日合并，满 150 分钟封顶 40 XP）</div>';
+          shownDays.forEach(function (d) {
+            html += '<div class="growth-kv-row"><span>' + esc(d.date) + ' · ' + d.minutes + ' 分钟</span><span>+' + d.xp + ' XP</span></div>';
+          });
+          if (daysDesc.length > modalState.daysLimit) {
+            html += '<button id="btn-growth-more-days" class="btn btn-ghost btn-xs" type="button">再看 20 天</button>';
+          }
+          html += '</div>';
+        }
+        if (view.breakdown.pairedGroups.length > 0) {
+          html += '<div class="growth-kv-list" style="margin-top:8px;border-top:1px solid var(--hairline);padding-top:6px;">' +
+            '<div class="growth-sec-sub">周任务与考试配对取大（避免同一成果重复计分）</div>';
+          view.breakdown.pairedGroups.forEach(function (pg) {
+            html += '<div class="growth-kv-row"><span>' + esc(pg.id) + '（任务 ' + pg.taskXp + ' / 考试 ' + pg.examXp + '）</span><span>取 ' + pg.xp + ' XP</span></div>';
+          });
+          html += '</div>';
+        }
+        html += '</details></section>';
+      }
+
+      // 9. Local Reality Rewards section (wired in P2 when growthRuntime.rewardsUiEnabled === true)
+      if (growthRuntime.rewardsUiEnabled && typeof buildGrowthRewardsSectionHtml === "function") {
+        html += buildGrowthRewardsSectionHtml(view, modalState);
+      }
+
+      // 10. Sound (P2) & Pure Mode Controls
+      html += '<section class="growth-section">' +
+        '<div class="growth-sec-head"><h4 class="growth-sec-title">反馈控制</h4></div>' +
+        '<div class="growth-controls-row">';
+      if (growthRuntime.rewardsUiEnabled) {
+        html += '<button id="btn-growth-sound-toggle" class="btn btn-secondary btn-sm" type="button" aria-pressed="' + String(!!(growthRuntime.prefs.sound && growthRuntime.soundUnlocked)) + '">' +
+          ((growthRuntime.prefs.sound && growthRuntime.soundUnlocked) ? '关闭轻提示音' : '开启轻提示音（默认静音）') + '</button>';
+      }
+      html += '<button id="btn-growth-modal-pure" class="btn btn-ghost btn-sm" type="button">进入纯粹模式（隐藏进阶）</button>' +
+        '</div>' +
+        '<p class="growth-note-muted">关掉进阶后所有学习、计时、保存和备份均照常运行；随时可从侧栏底部或「背景」弹窗恢复。</p>' +
+      '</section>';
+
+      html += '</div>';
+      return html;
+    }
+
+    function renderModalContent() {
+      var body = $("modal-body");
+      if (!body) return;
+      body.innerHTML = buildGrowthModalHtml();
+
+      var nextBtn = $("btn-growth-next-go");
+      if (nextBtn && growthRuntime.binding && growthRuntime.binding.lastView && growthRuntime.binding.lastView.nextRef) {
+        nextBtn.addEventListener("click", function () {
+          navigateToGrowthNextRef(growthRuntime.binding.lastView.nextRef);
+        });
+      }
+      var tracksBtn = $("btn-growth-toggle-tracks");
+      if (tracksBtn) {
+        tracksBtn.addEventListener("click", function () {
+          modalState.showAllTracks = !modalState.showAllTracks;
+          renderModalContent();
+        });
+      }
+      var moreHist = $("btn-growth-more-history");
+      if (moreHist) {
+        moreHist.addEventListener("click", function () {
+          modalState.historyLimit += 8;
+          renderModalContent();
+        });
+      }
+      var moreDays = $("btn-growth-more-days");
+      if (moreDays) {
+        moreDays.addEventListener("click", function () {
+          modalState.daysLimit += 20;
+          renderModalContent();
+        });
+      }
+      var pureModalBtn = $("btn-growth-modal-pure");
+      if (pureModalBtn) {
+        pureModalBtn.addEventListener("click", function () {
+          toggleGrowthPureMode(true);
+        });
+      }
+      if (growthRuntime.rewardsUiEnabled && typeof wireGrowthModalP2Controls === "function") {
+        wireGrowthModalP2Controls(modalState, renderModalContent);
+      }
+    }
+
+    var footerBtns = [];
+    if (store && store.state && store.state.activeView !== "today") {
+      footerBtns.push({ label: "回到任务", cls: "btn-secondary", onClick: function () { switchView("today"); } });
+    }
+    footerBtns.push({ label: "关闭", cls: "btn-primary", defaultFocus: true });
+
+    openModal(planShort + " · " + G.COPY.panelTitle, "", footerBtns);
+    if (triggerEl && triggerEl.isConnected) modalTrigger = triggerEl;
+    var panel = $("modal-root") && $("modal-root").querySelector(".modal-panel");
+    if (panel) panel.setAttribute("data-dialog-kind", "growth");
+    growthRuntime.activeModalRefresh = function () {
+      if (growthRuntime.prefs.pure || $("modal-root").hidden) return;
+      modalState.pendingSpendItem = null;
+      modalState.pendingSpendOpId = "";
+      modalState.editingItemId = "";
+      modalState.editingCostDraft = "";
+      if (growthRuntime.rewardsUiEnabled && typeof loadGrowthLedgerForModal === "function") {
+        loadGrowthLedgerForModal(modalState, renderModalContent);
+      }
+    };
+    growthRuntime.modalDisposeHook = function () {
+      stopGrowthFeedbackAndAudio();
+      growthRuntime.activeModalRefresh = null;
+      modalState.pendingSpendItem = null;
+      modalState.pendingSpendOpId = "";
+      modalState.editingItemId = "";
+      modalState.editingCostDraft = "";
+    };
+    renderModalContent();
+
+    if (growthRuntime.rewardsUiEnabled && typeof loadGrowthLedgerForModal === "function") {
+      loadGrowthLedgerForModal(modalState, renderModalContent);
+    }
+  }
+
+  // F09(P1): Listen to cross-tab ledger_updated & window focus to refresh open rewards modal and drop stale quotes
+  if (growthRuntime.ledgerChannel && typeof growthRuntime.ledgerChannel.addEventListener === "function") {
+    growthRuntime.ledgerChannel.addEventListener("message", function (ev) {
+      if (ev && ev.data && ev.data.kind === "ledger_updated" && typeof growthRuntime.activeModalRefresh === "function") {
+        growthRuntime.activeModalRefresh();
+      }
+    });
+  }
+  try {
+    global.addEventListener("focus", function () {
+      if (typeof growthRuntime.activeModalRefresh === "function") {
+        growthRuntime.activeModalRefresh();
+      }
+    });
+    document.addEventListener("visibilitychange", function () {
+      syncTimerDocumentTitle();
+    });
+  } catch (e) {}
+
+  /* =========================================================================
+   * Phase 4 P2: Custom Reality Rewards Ledger UI, Atomic Spend & Audio Toggle
+   * ========================================================================= */
+
+  function broadcastGrowthLedgerChange() {
+    if (growthRuntime.ledgerChannel) {
+      try { growthRuntime.ledgerChannel.postMessage({ kind: "ledger_updated" }); } catch (e) {}
+    }
+  }
+
+  function loadGrowthLedgerForModal(modalState, onUpdated) {
+    var b = growthRuntime.binding;
+    var scope = resolveGrowthLedgerScope(b);
+    if (!scope.ok) {
+      modalState.ledgerData = { ok: false, unavailable: true, reason: scope.reason, message: G.COPY.ledgerUnavailable };
+      onUpdated();
+      return;
+    }
+    var client = getGrowthLedgerClientLazy();
+    if (!client || !client.isAvailable()) {
+      modalState.ledgerData = { ok: false, unavailable: true, reason: "NO_IDB", message: G.COPY.ledgerUnavailable };
+      onUpdated();
+      return;
+    }
+    modalState.ledgerLoading = true;
+    modalState.ledgerError = "";
+    onUpdated();
+    var capEpoch = b.epoch;
+    var capWsGen = cloudRuntime.workspaceGeneration;
+    client.getBook(scope.K).then(function (res) {
+      if (!growthRuntime.binding || growthRuntime.binding.epoch !== capEpoch || cloudRuntime.workspaceGeneration !== capWsGen) return;
+      modalState.ledgerLoading = false;
+      modalState.ledgerData = Object.assign({ scopeK: scope.K }, res);
+      onUpdated();
+    }).catch(function (err) {
+      if (!growthRuntime.binding || growthRuntime.binding.epoch !== capEpoch) return;
+      modalState.ledgerLoading = false;
+      modalState.ledgerData = { ok: false, unavailable: true, message: (err && err.message) || G.COPY.ledgerUnavailable };
+      onUpdated();
+    });
+  }
+
+  function buildGrowthRewardsSectionHtml(view, modalState) {
+    var b = growthRuntime.binding;
+    var html = '<section class="growth-section">' +
+      '<div class="growth-sec-head"><h4 class="growth-sec-title">自选现实奖励（本机记账）</h4>' +
+      '<span class="growth-sec-sub">每净增 25 XP 得 1 分 · 不降级</span></div>';
+
+    if (view.preview) {
+      html += '<p class="growth-note-muted">计划开始后可选择启用本机奖励。</p></section>';
+      return html;
+    }
+    if (view.quality !== "ok") {
+      html += '<p class="growth-note-muted" style="color:var(--warn-text);">当前存在待核对记录，已暂停本机奖励兑换。</p></section>';
+      return html;
+    }
+    if (b && b.pendingSave) {
+      html += '<p class="growth-note-muted">' + esc(G.COPY.pendingSave) + '后再启用或兑换奖励。</p></section>';
+      return html;
+    }
+    if (modalState.ledgerLoading) {
+      html += '<p class="growth-note-muted">正在读取本机奖励账本…</p></section>';
+      return html;
+    }
+    var ld = modalState.ledgerData;
+    if (!ld || ld.unavailable || !ld.ok) {
+      html += '<p class="growth-note-muted">' + esc((ld && ld.message) || G.COPY.ledgerUnavailable) + '（所有学习进度、等级与印记不受影响）。</p></section>';
+      return html;
+    }
+
+    if (!ld.exists || !ld.book) {
+      html += '<p style="margin:0;font-size:13px;font-weight:600;color:var(--ink);">' + esc(G.COPY.rewardPromptTitle) + '</p>' +
+        '<p class="growth-note-muted">' + esc(G.COPY.rewardPromptDesc) + '。随时可以自由休息，永远不需要花积分才能放松。</p>' +
+        (modalState.ledgerError ? '<p class="growth-note-muted" style="color:var(--danger-text);">' + esc(modalState.ledgerError) + '</p>' : '') +
+        '<div class="growth-controls-row">' +
+          '<button id="btn-growth-enable-rewards" class="btn btn-primary btn-sm" type="button">' + esc(G.COPY.rewardEnableBtn) + '</button>' +
+          '<button id="btn-growth-enable-sample" class="btn btn-secondary btn-sm" type="button">启用并加入示例（' + esc(G.COPY.rewardSampleLabel) + ' · ' + G.COPY.rewardSampleCost + ' 分）</button>' +
+        '</div>' +
+      '</section>';
+      return html;
+    }
+
+    var book = ld.book;
+    var receipts = ld.receipts || [];
+    var q = G.quote(view, { baseX: book.baseX, receipts: receipts });
+    if (q.corrupt) {
+      html += '<p class="growth-note-muted" style="color:var(--warn-text);">本机回执校验异常，已暂停兑换并保留原始记录。</p></section>';
+      return html;
+    }
+
+    html += '<div class="growth-kv-list">' +
+      '<div class="growth-kv-row"><span>当前可用</span><strong class="mono">' + q.available + ' 分</strong></div>' +
+      '<div class="growth-kv-row"><span>启用后累计获得 / 已兑换</span><span class="mono">' + q.earned + ' / ' + q.spent + ' 分（起算基数 ' + book.baseX + ' XP）</span></div>' +
+      '<div class="growth-kv-row"><span>距离下次可用 +1 分</span><span class="mono">还差 ' + q.untilNext + ' XP</span></div>' +
+    '</div>';
+
+    if (q.gap > 0) {
+      html += '<p class="growth-note-muted">已按现有记录重新计算，下次可用 1 分还差 ' + q.untilNext + ' XP。</p>';
+    }
+    if (modalState.ledgerError) {
+      html += '<p class="growth-note-muted" style="color:var(--danger-text);">' + esc(modalState.ledgerError) + '</p>';
+    }
+
+    // Two-step confirmation card (bound snapshot + single-flight confirm)
+    if (modalState.pendingSpendItem) {
+      var sp = modalState.pendingSpendItem;
+      var afterBal = Math.max(0, q.available - sp.cost);
+      html += '<div class="growth-next-card" style="flex-direction:column;align-items:stretch;">' +
+        '<div class="growth-next-label">确认兑换「' + esc(sp.label) + '」吗？</div>' +
+        '<div class="growth-note-muted">单价 ' + sp.cost + ' 分 · 当前可用 ' + q.available + ' 分 · 兑换后剩余 ' + afterBal + ' 分。仅记录在本机账本，不可撤销或跨端转移。</div>' +
+        '<div class="growth-controls-row" style="margin-top:6px;">' +
+          '<button id="btn-growth-spend-confirm" class="btn btn-primary btn-sm" type="button"' + (q.available < sp.cost ? ' disabled' : '') + '>确认兑换（-' + sp.cost + ' 分）</button>' +
+          '<button id="btn-growth-spend-cancel" class="btn btn-secondary btn-sm" type="button">取消</button>' +
+        '</div>' +
+      '</div>';
+    }
+
+    // Active reward items
+    var activeItems = (book.items || []).filter(function (it) { return it.active; });
+    if (activeItems.length === 0) {
+      html += '<p class="growth-note-muted">还没有奖励项，可在下方自定义，或一键加入示例。</p>' +
+        '<div class="growth-controls-row"><button id="btn-growth-add-sample-item" class="btn btn-secondary btn-sm" type="button">加入示例：' + esc(G.COPY.rewardSampleLabel) + '（' + G.COPY.rewardSampleCost + ' 分）</button></div>';
+    } else {
+      html += '<div class="growth-reward-list">';
+      activeItems.forEach(function (it) {
+        var canAfford = q.available >= it.cost;
+        var isEditingThis = modalState.editingItemId === it.id;
+        html += '<div class="growth-reward-item">' +
+          '<div style="min-width:0;flex:1 1 160px;">' +
+            '<div class="growth-reward-name">' + esc(it.label) + '</div>' +
+            (isEditingThis
+              ? '<div class="field-row" style="margin-top:4px;gap:6px;">' +
+                  '<input id="growth-edit-cost-input" class="input input-sm mono" type="number" min="1" max="999" step="1" value="' + esc(modalState.editingCostDraft || String(it.cost)) + '" style="width:84px;" aria-label="新所需积分（1-999）">' +
+                  '<button type="button" class="btn btn-primary btn-xs" id="btn-growth-edit-save" data-growth-edit-save="' + esc(it.id) + '">保存</button>' +
+                  '<button type="button" class="btn btn-ghost btn-xs" id="btn-growth-edit-cancel">取消</button>' +
+                '</div>'
+              : '<div class="growth-sec-sub">' + it.cost + ' 分</div>') +
+          '</div>' +
+          '<div class="growth-controls-row">' +
+            '<button type="button" class="btn btn-primary btn-xs" data-growth-spend="' + esc(it.id) + '"' + (!canAfford || isEditingThis ? ' disabled' : '') + '>兑换</button>' +
+            (!isEditingThis ? '<button type="button" class="btn btn-ghost btn-xs" data-growth-edit-item="' + esc(it.id) + '">改价</button>' : '') +
+            '<button type="button" class="btn btn-ghost btn-xs" data-growth-disable-item="' + esc(it.id) + '">停用</button>' +
+          '</div>' +
+        '</div>';
+      });
+      html += '</div>';
+    }
+
+    // Add custom reward form (max 12 active)
+    if (activeItems.length < G.CONSTANTS.REWARD_MAX_ACTIVE_ITEMS) {
+      html += '<div class="growth-reward-form">' +
+        '<input id="growth-rw-name" class="input input-sm" type="text" maxlength="32" placeholder="奖励名称（如：看一集番）" aria-label="奖励名称">' +
+        '<input id="growth-rw-cost" class="input input-sm mono" type="number" min="1" max="999" step="1" value="4" aria-label="所需积分">' +
+        '<button id="btn-growth-add-item" class="btn btn-secondary btn-sm" type="button">添加</button>' +
+      '</div>';
+    } else {
+      html += '<p class="growth-note-muted">已达 12 个在用奖励上限，停用旧项后可继续添加。</p>';
+    }
+
+    // Immutable redemption receipts (top 5, +20 expand)
+    if (receipts.length > 0) {
+      var shownRecs = receipts.slice(0, modalState.rewardReceiptsLimit);
+      html += '<div class="growth-kv-list" style="margin-top:6px;border-top:1px solid var(--hairline);padding-top:8px;">' +
+        '<div class="growth-sec-sub">兑换记录（共 ' + receipts.length + ' 笔，仅存本机）</div>';
+      shownRecs.forEach(function (r) {
+        html += '<div class="growth-kv-row"><span>' + esc(r.labelAtSpend) + '</span><span class="mono">-' + r.costAtSpend + ' 分 · ' + esc((r.createdAt || "").slice(0, 10)) + '</span></div>';
+      });
+      if (receipts.length > modalState.rewardReceiptsLimit) {
+        html += '<button id="btn-growth-more-receipts" class="btn btn-ghost btn-xs" type="button">展开更多 20 笔</button>';
+      }
+      html += '</div>';
+    }
+
+    html += '<p class="growth-note-muted">说明：本机账本不随云同步或备份迁移；清理站点数据、换浏览器或换目录可能看不到旧记录。</p></section>';
+    return html;
+  }
+
+  function wireGrowthModalP2Controls(modalState, renderModalContent) {
+    var body = $("modal-body");
+    if (!body) return;
+
+    // 1. Web Audio Soft Chime toggle (explicit gesture only!)
+    var soundBtn = $("btn-growth-sound-toggle");
+    if (soundBtn) {
+      soundBtn.addEventListener("click", function () {
+        var currentlyOn = !!(growthRuntime.prefs.sound && growthRuntime.soundUnlocked);
+        if (currentlyOn) {
+          stopGrowthFeedbackAndAudio();
+          growthRuntime.soundUnlocked = false;
+          var wrOff = growthRuntime.prefsAdapter
+            ? growthRuntime.prefsAdapter.write({ pure: growthRuntime.prefs.pure, sound: false })
+            : { prefs: { v: 1, pure: growthRuntime.prefs.pure, sound: false } };
+          growthRuntime.prefs = wrOff.prefs;
+          renderModalContent();
+          return;
+        }
+        if (!growthRuntime.soundEngine || !growthRuntime.soundEngine.isSupported()) {
+          showToast(G.COPY.audioUnsupported, { tone: "warn" });
+          return;
+        }
+        growthRuntime.soundEngine.unlockFromGesture().then(function (uRes) {
+          if (!uRes || !uRes.ok) {
+            growthRuntime.soundUnlocked = false;
+            showToast((uRes && uRes.message) || G.COPY.audioUnsupported, { tone: "warn" });
+            return;
+          }
+          growthRuntime.soundUnlocked = true;
+          var wrOn = growthRuntime.prefsAdapter
+            ? growthRuntime.prefsAdapter.write({ pure: growthRuntime.prefs.pure, sound: true })
+            : { prefs: { v: 1, pure: growthRuntime.prefs.pure, sound: true } };
+          growthRuntime.prefs = wrOn.prefs;
+          growthRuntime.soundEngine.play("normal");
+          renderModalContent();
+        });
+      });
+    }
+
+    var client = getGrowthLedgerClientLazy();
+    var ld = modalState.ledgerData;
+    if (!client || !ld || !ld.ok || !ld.scopeK) return;
+
+    function doEnable(withSample) {
+      var b = growthRuntime.binding;
+      var meta = b ? S.readGrowthCommitMeta(b.store) : null;
+      if (!b || !b.lastView || b.lastView.quality !== "ok" || !meta || meta.dirty || meta.saveError || meta.hasConflict) {
+        modalState.ledgerError = "请先等当前学习记录保存完成再启用。";
+        renderModalContent();
+        return;
+      }
+      var initItems = withSample ? [{ label: G.COPY.rewardSampleLabel, cost: G.COPY.rewardSampleCost }] : [];
+      client.enableBook(ld.scopeK, b.lastView.score.X, initItems).then(function () {
+        broadcastGrowthLedgerChange();
+        loadGrowthLedgerForModal(modalState, renderModalContent);
+      }).catch(function (err) {
+        modalState.ledgerError = (err && err.message) || G.COPY.ledgerUnavailable;
+        renderModalContent();
+      });
+    }
+
+    var enBtn = $("btn-growth-enable-rewards");
+    if (enBtn) enBtn.addEventListener("click", function () { doEnable(false); });
+    var enSample = $("btn-growth-enable-sample");
+    if (enSample) enSample.addEventListener("click", function () { doEnable(true); });
+
+    if (!ld.exists || !ld.book) return;
+
+    var addSampleItem = $("btn-growth-add-sample-item");
+    if (addSampleItem) {
+      addSampleItem.addEventListener("click", function () {
+        client.updateItems(ld.scopeK, ld.book.rev, function (items, genId) {
+          var id = genId();
+          if (!id) return { ok: false, error: G.COPY.ledgerUnavailable };
+          items.push({ id: "rw_" + id, label: G.COPY.rewardSampleLabel, cost: G.COPY.rewardSampleCost, active: true });
+          return { ok: true, items: items };
+        }).then(function (r) {
+          modalState.ledgerError = r.ok ? "" : (r.message || "添加失败");
+          broadcastGrowthLedgerChange();
+          loadGrowthLedgerForModal(modalState, renderModalContent);
+        });
+      });
+    }
+
+    var addBtn = $("btn-growth-add-item");
+    if (addBtn) {
+      addBtn.addEventListener("click", function () {
+        var nv = G.validateRewardName(($("growth-rw-name") && $("growth-rw-name").value) || "");
+        var cv = G.validateRewardCost(($("growth-rw-cost") && $("growth-rw-cost").value) || "");
+        if (!nv.ok) { modalState.ledgerError = nv.error; renderModalContent(); return; }
+        if (!cv.ok) { modalState.ledgerError = cv.error; renderModalContent(); return; }
+        client.updateItems(ld.scopeK, ld.book.rev, function (items, genId) {
+          var activeN = items.filter(function (x) { return x.active; }).length;
+          if (activeN >= G.CONSTANTS.REWARD_MAX_ACTIVE_ITEMS) return { ok: false, error: "最多允许 12 个在用奖励" };
+          var id = genId();
+          if (!id) return { ok: false, error: G.COPY.ledgerUnavailable };
+          items.push({ id: "rw_" + id, label: nv.value, cost: cv.value, active: true });
+          return { ok: true, items: items };
+        }).then(function (r) {
+          modalState.ledgerError = r.ok ? "" : (r.message || "添加失败");
+          broadcastGrowthLedgerChange();
+          loadGrowthLedgerForModal(modalState, renderModalContent);
+        });
+      });
+    }
+
+    body.querySelectorAll("[data-growth-disable-item]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var itemId = btn.getAttribute("data-growth-disable-item");
+        client.updateItems(ld.scopeK, ld.book.rev, function (items) {
+          items.forEach(function (it) { if (it.id === itemId) it.active = false; });
+          return { ok: true, items: items };
+        }).then(function (r) {
+          modalState.pendingSpendItem = null;
+          modalState.ledgerError = r.ok ? "" : (r.message || "停用失败");
+          broadcastGrowthLedgerChange();
+          loadGrowthLedgerForModal(modalState, renderModalContent);
+        });
+      });
+    });
+
+    // F12: Inline reward price editor without browser prompt dialog (strict 1..999 decimal int + CAS rev)
+    body.querySelectorAll("[data-growth-edit-item]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var itemId = btn.getAttribute("data-growth-edit-item");
+        var curIt = (ld.book.items || []).find(function (x) { return x.id === itemId; });
+        if (!curIt) return;
+        modalState.editingItemId = curIt.id;
+        modalState.editingCostDraft = String(curIt.cost);
+        modalState.pendingSpendItem = null;
+        modalState.ledgerError = "";
+        renderModalContent();
+        var inp = $("growth-edit-cost-input");
+        if (inp) { inp.focus(); try { inp.select(); } catch (e) {} }
+      });
+    });
+
+    var editCancelBtn = $("btn-growth-edit-cancel");
+    if (editCancelBtn) {
+      editCancelBtn.addEventListener("click", function () {
+        modalState.editingItemId = "";
+        modalState.editingCostDraft = "";
+        modalState.ledgerError = "";
+        renderModalContent();
+      });
+    }
+
+    var editSaveBtn = $("btn-growth-edit-save");
+    if (editSaveBtn) {
+      editSaveBtn.addEventListener("click", function () {
+        var itemId = editSaveBtn.getAttribute("data-growth-edit-save");
+        var rawVal = ($("growth-edit-cost-input") && $("growth-edit-cost-input").value || "").trim();
+        modalState.editingCostDraft = rawVal;
+        if (!/^[1-9]\d{0,2}$/.test(rawVal)) {
+          modalState.ledgerError = "请输入 1–999 之间的十进制整数积分。";
+          renderModalContent();
+          return;
+        }
+        var cv = G.validateRewardCost(rawVal);
+        if (!cv.ok) { modalState.ledgerError = cv.error; renderModalContent(); return; }
+        client.updateItems(ld.scopeK, ld.book.rev, function (items) {
+          items.forEach(function (it) { if (it.id === itemId) it.cost = cv.value; });
+          return { ok: true, items: items };
+        }).then(function (r) {
+          modalState.pendingSpendItem = null;
+          if (r && r.ok) {
+            modalState.editingItemId = "";
+            modalState.editingCostDraft = "";
+            modalState.ledgerError = "";
+          } else {
+            modalState.ledgerError = (r && r.message) || "改价失败（账本可能已在其他标签更新，已为你刷新）";
+          }
+          broadcastGrowthLedgerChange();
+          loadGrowthLedgerForModal(modalState, renderModalContent);
+        });
+      });
+    }
+
+    body.querySelectorAll("[data-growth-spend]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var itemId = btn.getAttribute("data-growth-spend");
+        var it = (ld.book.items || []).find(function (x) { return x.id === itemId && x.active; });
+        var b = growthRuntime.binding;
+        var meta = b ? S.readGrowthCommitMeta(b.store) : null;
+        if (!it || !b || !b.lastView || !meta) return;
+        var opId = client.generateId();
+        if (!opId) { modalState.ledgerError = G.COPY.ledgerUnavailable; renderModalContent(); return; }
+        modalState.pendingSpendItem = {
+          id: it.id,
+          label: it.label,
+          cost: it.cost,
+          expectedBookRev: ld.book.rev,
+          boundEpoch: b.epoch,
+          boundWsGen: cloudRuntime.workspaceGeneration,
+          boundAsOf: b.lastView.asOf,
+          boundLocalRev: meta.localRev,
+          boundConfirmedX: b.lastView.score.X,
+          boundScopeK: ld.scopeK
+        };
+        modalState.pendingSpendOpId = "op_" + opId;
+        modalState.ledgerError = "";
+        renderModalContent();
+      });
+    });
+
+    var cancelSpend = $("btn-growth-spend-cancel");
+    if (cancelSpend) {
+      cancelSpend.addEventListener("click", function () {
+        modalState.pendingSpendItem = null;
+        modalState.pendingSpendOpId = "";
+        renderModalContent();
+      });
+    }
+
+    var confirmSpend = $("btn-growth-spend-confirm");
+    if (confirmSpend && modalState.pendingSpendItem) {
+      confirmSpend.addEventListener("click", function () {
+        confirmSpend.disabled = true;
+        var sp = modalState.pendingSpendItem;
+        var opId = modalState.pendingSpendOpId;
+        var b = growthRuntime.binding;
+        var meta = b ? S.readGrowthCommitMeta(b.store) : null;
+        var curScope = resolveGrowthLedgerScope(b);
+        if (!b || !b.lastView || !meta || !curScope.ok ||
+            b.epoch !== sp.boundEpoch ||
+            cloudRuntime.workspaceGeneration !== sp.boundWsGen ||
+            b.lastView.asOf !== sp.boundAsOf ||
+            b.lastView.quality !== "ok" ||
+            meta.dirty || meta.saveError || meta.hasConflict ||
+            meta.localRev !== sp.boundLocalRev ||
+            JSON.stringify(curScope.K) !== JSON.stringify(sp.boundScopeK)) {
+          modalState.pendingSpendItem = null;
+          modalState.pendingSpendOpId = "";
+          modalState.ledgerError = "学习记录、日期或作用域已变化，请重新核对后再确认兑换。";
+          loadGrowthLedgerForModal(modalState, renderModalContent);
+          return;
+        }
+        client.spend({
+          K: sp.boundScopeK,
+          confirmedX: sp.boundConfirmedX,
+          expectedRev: sp.expectedBookRev,
+          itemId: sp.id,
+          expectedCost: sp.cost,
+          operationId: opId
+        }).then(function (r) {
+          modalState.pendingSpendItem = null;
+          modalState.pendingSpendOpId = "";
+          if (!r || !r.ok) {
+            modalState.ledgerError = (r && r.message) || "兑换未完成，请刷新确认";
+          } else {
+            modalState.ledgerError = "";
+            broadcastGrowthLedgerChange();
+            showToast("已记录兑换：" + sp.label + "（-" + sp.cost + " 分）", { tone: "ok" });
+          }
+          loadGrowthLedgerForModal(modalState, renderModalContent);
+        }).catch(function (err) {
+          modalState.pendingSpendItem = null;
+          modalState.pendingSpendOpId = "";
+          modalState.ledgerError = (err && err.message) || G.COPY.ledgerUnavailable;
+          loadGrowthLedgerForModal(modalState, renderModalContent);
+        });
+      });
+    }
+
+    var moreRecs = $("btn-growth-more-receipts");
+    if (moreRecs) {
+      moreRecs.addEventListener("click", function () {
+        modalState.rewardReceiptsLimit += 20;
+        renderModalContent();
+      });
+    }
+  }
+
+  function toggleGrowthPureMode(nextPure, opts) {
+    var o = opts || {};
+    var targetPure = typeof nextPure === "boolean" ? nextPure : !growthRuntime.prefs.pure;
+    if (targetPure) {
+      ui.gShareAttachGrowth = false;
+      ui.gShareDrySnapshot = null;
+      stopGrowthFeedbackAndAudio();
+      growthRuntime.soundUnlocked = false;
+      if ($("modal-root") && !$("modal-root").hidden) {
+        var panel = $("modal-root").querySelector(".modal-panel");
+        if (panel && panel.getAttribute("data-dialog-kind") === "growth") {
+          closeModal();
+        }
+      }
+      if (growthRuntime.binding) {
+        growthRuntime.binding.pendingIntents = [];
+        growthRuntime.binding.needsSilentRebuild = true;
+      }
+    }
+    var nextSound = false; // Spec 3.4: pure mode turns sound off; restoring from pure mode keeps sound OFF until explicitly re-enabled
+    var res = growthRuntime.prefsAdapter
+      ? growthRuntime.prefsAdapter.write({ pure: targetPure, sound: nextSound })
+      : { ok: false, sessionOnly: true, prefs: { v: 1, pure: targetPure, sound: nextSound }, message: "本次打开有效" };
+    growthRuntime.prefs = res.prefs;
+    if (!targetPure && growthRuntime.binding) {
+      rebuildGrowthSilentBaseline(growthRuntime.binding);
+    }
+    patchGrowthUiSafe();
+    if (!o.silentToast && res.sessionOnly && res.message) {
+      showToast(res.message, { tone: "info" });
+    }
+    return res;
+  }
+
+  function handleExternalGrowthPrefsSync() {
+    if (!growthRuntime.prefsAdapter) return;
+    var latest = growthRuntime.prefsAdapter.read();
+    if (latest.pure) {
+      stopGrowthFeedbackAndAudio();
+      growthRuntime.soundUnlocked = false;
+      if ($("modal-root") && !$("modal-root").hidden) {
+        var panel = $("modal-root").querySelector(".modal-panel");
+        if (panel && panel.getAttribute("data-dialog-kind") === "growth") closeModal();
+      }
+    }
+    if (!latest.sound) {
+      stopGrowthFeedbackAndAudio();
+      growthRuntime.soundUnlocked = false;
+    }
+    // Never auto-enable sound across tabs even if another tab turned sound on
+    growthRuntime.prefs = { v: 1, pure: !!latest.pure, sound: false, degraded: !!latest.degraded };
+    if (!latest.pure && growthRuntime.binding) {
+      rebuildGrowthSilentBaseline(growthRuntime.binding);
+    }
+    patchGrowthUiSafe();
+  }
+
+  function rebuildGrowthSilentBaseline(b) {
+    if (!G || !b || b !== growthRuntime.binding || growthRuntime.prefs.pure) return;
+    var meta = S.readGrowthCommitMeta(b.store);
+    if (!meta.available || meta.dirty || meta.saveError || meta.hasConflict || meta.ackedSeq < meta.changeSeq) {
+      b.pendingSave = true;
+      return;
+    }
+    var planToUse = b.store.isLegacy ? b.ctx.plan : (b.store.compiled || b.ctx.plan);
+    var view = safeComputeGrowthView(planToUse, b.store.state, S.todayIso());
+    b.lastView = view;
+    b.lastAcceptedSeq = meta.changeSeq;
+    b.lastAcceptedRev = meta.localRev;
+    b.lastHandledKey = meta.storeEpoch + ":" + meta.changeSeq + ":" + meta.localRev;
+    b.sessionPeakX = (view && view.score) ? view.score.X : 0;
+    b.pendingSave = false;
+    b.needsSilentRebuild = false;
+    b.pendingIntents = [];
+    b.batchSilent = false;
+  }
+
+  function refreshGrowthOnDateRollover() {
+    var b = growthRuntime.binding;
+    if (!G || !b || growthRuntime.prefs.pure || !b.lastView) return;
+    var today = S.todayIso();
+    if (b.lastView.asOf === today) return;
+    var meta = S.readGrowthCommitMeta(b.store);
+    if (!meta.available || meta.dirty || meta.saveError || meta.hasConflict || meta.ackedSeq < meta.changeSeq) return;
+    rebuildGrowthSilentBaseline(b);
+    patchGrowthUiSafe();
+  }
+
+  function acceptGrowthCommit(evt, binding) {
+    if (!G || !evt || !binding || binding !== growthRuntime.binding) return;
+    if (!appState.ctx || appState.ctx !== binding.ctx || appState.epoch !== binding.epoch) return;
+    if (!store || store !== binding.store || evt.storeEpoch !== binding.storeEpoch) return;
+    if (cloudRuntime.workspace !== binding.workspace ||
+        cloudRuntime.owner !== binding.owner ||
+        cloudRuntime.workspaceGeneration !== binding.workspaceGeneration ||
+        cloudRuntime.sessionEpoch !== binding.sessionEpoch) {
+      return;
+    }
+    var curLinkGen = (cloudRuntime.legacyLink && cloudRuntime.legacyLink.linkGeneration) || 0;
+    if (binding.legacyLinkGen !== curLinkGen) return;
+
+    var meta = S.readGrowthCommitMeta(binding.store);
+    var expectedOwner = meta.isLegacy
+      ? (meta.linkedCloudOwner || "guest")
+      : (binding.workspace === "account" ? binding.owner : "guest");
+    var expectedId = meta.isLegacy
+      ? (meta.linkedCloudPlanId || "legacy")
+      : binding.planId;
+    if (evt.ownerOrGuest !== expectedOwner || evt.id !== expectedId) return;
+
+    // External/non-edit origins ALWAYS silence this batch and invalidate share preflight, even if seq is superseded!
+    if (evt.origin !== "edit") {
+      binding.batchSilent = true;
+      binding.pendingIntents = [];
+      ui.gShareDrySnapshot = null;
+      if (binding.mergeTimer) {
+        clearTimeout(binding.mergeTimer);
+        binding.mergeTimer = null;
+        binding.mergeBaselineView = null;
+        binding.mergeIntent = null;
+      }
+    }
+
+    // Never project newer in-flight memory on an older commit receipt
+    if (evt.seq !== meta.changeSeq || evt.seq !== meta.ackedSeq) {
+      binding.pendingSave = true;
+      patchGrowthUiSafe();
+      return;
+    }
+
+    if (meta.dirty || meta.saveError || meta.hasConflict || meta.localRev !== evt.localRev) {
+      binding.pendingSave = true;
+      patchGrowthUiSafe();
+      return;
+    }
+
+    var dedupKey = evt.storeEpoch + ":" + evt.seq + ":" + evt.localRev;
+    if (binding.lastHandledKey === dedupKey) return;
+    binding.lastHandledKey = dedupKey;
+
+    var prevSeq = binding.lastAcceptedSeq;
+    binding.lastAcceptedSeq = evt.seq;
+    binding.lastAcceptedRev = evt.localRev;
+    binding.pendingSave = false;
+
+    if (growthRuntime.prefs.pure) {
+      binding.pendingIntents = [];
+      binding.batchSilent = false;
+      binding.needsSilentRebuild = true;
+      return;
+    }
+
+    // Consume intents in (prevSeq, evt.seq]
+    var consumed = [];
+    var remaining = [];
+    for (var i = 0; i < binding.pendingIntents.length; i++) {
+      var it = binding.pendingIntents[i];
+      if (it.expectedSeq <= evt.seq) {
+        if (it.expectedSeq > prevSeq) consumed.push(it);
+      } else {
+        remaining.push(it);
+      }
+    }
+    binding.pendingIntents = remaining;
+
+    var isExternalBatch = binding.batchSilent || evt.origin !== "edit";
+    binding.batchSilent = false;
+
+    var planToUse = binding.store.isLegacy ? binding.ctx.plan : (binding.store.compiled || binding.ctx.plan);
+    var prevView = binding.lastView;
+    var nextView = safeComputeGrowthView(planToUse, binding.store.state, S.todayIso());
+    binding.lastView = nextView;
+
+    // Pick best eligible local intent if batch is purely local edits
+    var eligibleIntent = null;
+    if (!isExternalBatch && consumed.length > 0) {
+      for (var ci = consumed.length - 1; ci >= 0; ci--) {
+        if (consumed[ci].eligible) { eligibleIntent = consumed[ci]; break; }
+      }
+    }
+
+    var deltaX = (prevView && prevView.score && nextView && nextView.score) ? (nextView.score.X - prevView.score.X) : 0;
+
+    if (isExternalBatch || !eligibleIntent || deltaX <= 0) {
+      // External write or non-positive delta cancels pending celebration and updates statically
+      if (binding.mergeTimer) {
+        clearTimeout(binding.mergeTimer);
+        binding.mergeTimer = null;
+        binding.mergeBaselineView = null;
+        binding.mergeIntent = null;
+      }
+      var decSilent = G.planFeedback(prevView, nextView, eligibleIntent, {
+        pure: growthRuntime.prefs.pure,
+        sessionPeakX: binding.sessionPeakX,
+        lastCelebrateAt: binding.lastCelebrateAt,
+        externalResetPeak: isExternalBatch,
+        now: Date.now()
+      });
+      binding.sessionPeakX = decSilent.nextPeakX;
+      binding.lastActionNote = decSilent.label || "";
+      patchGrowthUiSafe();
+      return;
+    }
+
+    // Positive eligible local change: start/extend 250ms merge window (first old -> last new)
+    if (!binding.mergeBaselineView) {
+      binding.mergeBaselineView = prevView;
+      binding.mergeIntent = eligibleIntent;
+    } else {
+      binding.mergeIntent = eligibleIntent;
+    }
+    binding.lastActionNote = "";
+    patchGrowthUiSafe();
+
+    if (binding.mergeTimer) clearTimeout(binding.mergeTimer);
+    binding.mergeTimer = setTimeout(function () {
+      binding.mergeTimer = null;
+      if (binding !== growthRuntime.binding || growthRuntime.prefs.pure) return;
+      var baseV = binding.mergeBaselineView;
+      var intentRef = binding.mergeIntent;
+      binding.mergeBaselineView = null;
+      binding.mergeIntent = null;
+      var curV = binding.lastView;
+      var nowMs = Date.now();
+      var decision = G.planFeedback(baseV, curV, intentRef, {
+        pure: growthRuntime.prefs.pure,
+        sessionPeakX: binding.sessionPeakX,
+        lastCelebrateAt: binding.lastCelebrateAt,
+        now: nowMs
+      });
+      binding.sessionPeakX = decision.nextPeakX;
+      if (decision.action === "celebrate") {
+        binding.lastCelebrateAt = nowMs;
+        if (growthRuntime.uiEnabled && typeof dispatchGrowthCelebration === "function") {
+          dispatchGrowthCelebration(decision, intentRef);
+        }
+      }
+    }, G.CONSTANTS.FEEDBACK_MERGE_MS);
+  }
+
+  function bindGrowthContext(ctx) {
+    invalidateGrowthBinding();
+    if (!G || !ctx || !ctx.store) return;
+    var meta = S.readGrowthCommitMeta(ctx.store);
+    var binding = {
+      ctx: ctx,
+      epoch: ctx.epoch,
+      store: ctx.store,
+      storeEpoch: meta.storeEpoch,
+      workspace: ctx.workspace,
+      owner: ctx.owner || null,
+      planId: ctx.id,
+      libraryId: cloudRuntime.libraryId || "",
+      workspaceGeneration: cloudRuntime.workspaceGeneration,
+      sessionEpoch: cloudRuntime.sessionEpoch,
+      legacyLinkGen: (cloudRuntime.legacyLink && cloudRuntime.legacyLink.linkGeneration) || 0,
+      lastAcceptedSeq: meta.ackedSeq,
+      lastAcceptedRev: meta.localRev,
+      lastHandledKey: "",
+      lastView: null,
+      sessionPeakX: 0,
+      lastCelebrateAt: -999999,
+      pendingIntents: [],
+      batchSilent: false,
+      pendingSave: false,
+      needsSilentRebuild: false,
+      mergeTimer: null,
+      mergeBaselineView: null,
+      mergeIntent: null,
+      lastActionNote: ""
+    };
+    growthRuntime.binding = binding;
+
+    if (!growthRuntime.prefs.pure) {
+      rebuildGrowthSilentBaseline(binding);
+    } else {
+      binding.needsSilentRebuild = true;
+    }
+
+    var unsubCommit = S.onLocalCommit(function (evt) {
+      acceptGrowthCommit(evt, binding);
+    });
+    var unsubStatus = ctx.store.subscribeStatus(function () {
+      if (binding !== growthRuntime.binding) return;
+      var stMeta = S.readGrowthCommitMeta(binding.store);
+      if (stMeta.saveError || stMeta.hasConflict) {
+        binding.pendingSave = true;
+        binding.pendingIntents = [];
+        if (binding.mergeTimer) {
+          clearTimeout(binding.mergeTimer);
+          binding.mergeTimer = null;
+          binding.mergeBaselineView = null;
+          binding.mergeIntent = null;
+        }
+        patchGrowthUiSafe();
+      }
+    });
+    ctx.unsubs.push(unsubCommit);
+    ctx.unsubs.push(unsubStatus);
+  }
+
+  /* =========================================================================
+   * User Profile Module: Native Avatar Processor, Isolated Persistence & Sync
+   * ========================================================================= */
+
+  var profileRuntime = {
+    scopeKey: null,
+    scopeKeyStr: "",
+    previewOnly: false,
+    row: null, // { profile: { displayName, avatarDataUrl, updatedAt }, localRev, baseRev, dirty }
+    syncState: "idle", // idle | syncing | synced | offline | missing_table | conflict | error
+    syncMessage: "",
+    pendingConflict: null, // { scopeKeyStr, remoteRow }
+    inFlightSync: null,
+    inFlightKey: "",
+    resyncQueued: false,
+    loadSeq: 0,
+    avatarTaskSeq: 0,
+    modalOpen: false,
+    modalDisposeHook: null
+  };
+
+  function firstGrapheme(str) {
+    var s = String(str || "").trim();
+    if (!s) return "";
+    if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+      try {
+        var seg = new Intl.Segmenter("zh", { granularity: "grapheme" });
+        var it = seg.segment(s)[Symbol.iterator]().next();
+        if (it && !it.done && it.value && it.value.segment) return it.value.segment;
+      } catch (e) {}
+    }
+    return Array.from(s)[0] || "";
+  }
+
+  function getActiveProfileSnapshot() {
+    if (profileRuntime.row && profileRuntime.row.profile) {
+      return profileRuntime.row.profile;
+    }
+    return { displayName: "", avatarDataUrl: "", updatedAt: "" };
+  }
+
+  function resolveMemberSuggestion(currentInputVal, savedTeamName) {
+    if (String(currentInputVal || "").trim()) return "";
+    if (String(savedTeamName || "").trim()) return "";
+    var p = getActiveProfileSnapshot();
+    return (p && p.displayName) ? p.displayName : "";
+  }
+
+  function resolveProfileScope() {
+    var sc = getCurrentScope();
+    var host = appState.probe && appState.probe.host;
+    var ws = sc.workspace === "account" ? "account" : "guest";
+    var ownerKey = ws === "account" ? String(sc.owner || "") : "guest";
+    if (!host) {
+      return { ok: false, previewOnly: true, keyTuple: null, keyStr: "" };
+    }
+    if (host.isFile) {
+      var fk = ["file-local", "guest", "guest"];
+      return { ok: true, previewOnly: false, keyTuple: fk, keyStr: JSON.stringify(fk), workspace: "guest", ownerKey: "guest" };
+    }
+    if (host.diskAvailable) {
+      if (ws === "guest") {
+        if (!host.growthRootTag || !/^[0-9a-f]{32}$/.test(host.growthRootTag)) {
+          return { ok: false, previewOnly: true, keyTuple: null, keyStr: "" };
+        }
+        var gk = ["disk-guest:" + host.growthRootTag, "guest", "guest"];
+        return { ok: true, previewOnly: false, keyTuple: gk, keyStr: JSON.stringify(gk), workspace: "guest", ownerKey: "guest" };
+      }
+      var libId = cloudRuntime.libraryId || host.libraryId || "";
+      if (!libId || !/^[0-9a-f]{32}$/.test(libId) || cloudRuntime.libraryWarning || !ownerKey) {
+        return { ok: false, previewOnly: true, keyTuple: null, keyStr: "" };
+      }
+      var ak = ["disk-acct:" + libId, "account", ownerKey];
+      return { ok: true, previewOnly: false, keyTuple: ak, keyStr: JSON.stringify(ak), workspace: "account", ownerKey: ownerKey };
+    }
+    if (ws === "account" && !ownerKey) {
+      return { ok: false, previewOnly: true, keyTuple: null, keyStr: "" };
+    }
+    var originStr = global.location ? global.location.origin : "local";
+    var isAndroid = !!host.isAndroid;
+    var originTag = (isAndroid ? "android:" : "web:") + originStr;
+    var wk = [originTag, ws, ownerKey];
+    var compatTuple = isAndroid ? ["web:" + originStr, ws, ownerKey] : null;
+    return {
+      ok: true,
+      previewOnly: false,
+      keyTuple: wk,
+      keyStr: JSON.stringify(wk),
+      legacyCompatTuple: compatTuple,
+      workspace: ws,
+      ownerKey: ownerKey
+    };
+  }
+
+  function getDefaultBrandIconSrc() {
+    if (global.__INLINE_BG_MAP__ && $("profile-avatar-img")) {
+      var orig = $("profile-avatar-img").getAttribute("data-default-src");
+      if (orig) return orig;
+    }
+    var img = $("profile-avatar-img");
+    if (img) {
+      if (!img.getAttribute("data-default-src")) {
+        img.setAttribute("data-default-src", img.getAttribute("src") || "./src/icon-192.png");
+      }
+      return img.getAttribute("data-default-src");
+    }
+    return "./src/icon-192.png";
+  }
+
+  function patchProfileUI() {
+    var p = getActiveProfileSnapshot();
+    var img = $("profile-avatar-img");
+    var seal = $("profile-avatar-seal");
+    var nameBtn = $("btn-profile-name");
+    var avBtn = $("btn-profile-avatar");
+    var defaultSrc = getDefaultBrandIconSrc();
+
+    if (img && seal) {
+      if (p.avatarDataUrl) {
+        img.src = p.avatarDataUrl;
+        img.alt = p.displayName ? (p.displayName + "的头像") : "用户头像";
+        img.hidden = false;
+        seal.hidden = true;
+        seal.textContent = "";
+      } else if (p.displayName) {
+        img.hidden = true;
+        seal.textContent = firstGrapheme(p.displayName);
+        seal.hidden = false;
+      } else {
+        img.src = defaultSrc;
+        img.alt = "学习工作台";
+        img.hidden = false;
+        seal.hidden = true;
+        seal.textContent = "";
+      }
+    }
+    if (nameBtn) {
+      var label = p.displayName || "设置用户名";
+      nameBtn.textContent = label;
+      nameBtn.title = p.displayName ? (p.displayName + "（点击编辑个人资料）") : "设置用户名与头像";
+      nameBtn.classList.toggle("is-named", !!p.displayName);
+    }
+    if (avBtn) {
+      avBtn.title = p.displayName ? (p.displayName + " · 编辑头像与用户名") : "编辑头像与用户名";
+      avBtn.setAttribute("aria-label", avBtn.title);
+    }
+  }
+
+  function clearProfileMemoryAndDom() {
+    profileRuntime.avatarTaskSeq++;
+    profileRuntime.row = null;
+    profileRuntime.pendingConflict = null;
+    profileRuntime.syncState = "idle";
+    profileRuntime.syncMessage = "";
+    profileRuntime.inFlightSync = null;
+    profileRuntime.inFlightKey = "";
+    profileRuntime.resyncQueued = false;
+    if (profileRuntime.modalOpen) {
+      closeModal();
+    }
+    patchProfileUI();
+  }
+
+  function reloadProfileForCurrentScope(opts) {
+    var o = opts || {};
+    var resolved = resolveProfileScope();
+    var nextKeyStr = resolved.keyStr || "";
+    var scopeChanged = nextKeyStr !== profileRuntime.scopeKeyStr || resolved.previewOnly !== profileRuntime.previewOnly;
+
+    if (scopeChanged) {
+      clearProfileMemoryAndDom();
+      profileRuntime.scopeKey = resolved.keyTuple;
+      profileRuntime.scopeKeyStr = nextKeyStr;
+      profileRuntime.previewOnly = !!resolved.previewOnly;
+    }
+    if (!resolved.ok || !resolved.keyTuple) {
+      patchProfileUI();
+      return Promise.resolve(false);
+    }
+
+    var capSeq = ++profileRuntime.loadSeq;
+    var capKeyStr = nextKeyStr;
+    return S.readUserProfile(resolved.keyTuple).then(function (res) {
+      if (profileRuntime.loadSeq !== capSeq || profileRuntime.scopeKeyStr !== capKeyStr) return false;
+      if (!res || !res.ok) {
+        // F05: Read failure must NOT be treated as empty! Keep existing UI safe and surface read warning.
+        profileRuntime.syncState = "error";
+        profileRuntime.syncMessage = (res && res.error) || "读取本机资料失败，已暂停覆盖";
+        patchProfileUI();
+        return false;
+      }
+      if (res.exists && res.row) {
+        profileRuntime.row = res.row;
+        // F05: On Android, if legacy web:<origin> compat key also exists with different content, preserve legacy untouched & note mismatch
+        if (resolved.legacyCompatTuple) {
+          S.readUserProfile(resolved.legacyCompatTuple).then(function (oldRes) {
+            if (profileRuntime.loadSeq !== capSeq || profileRuntime.scopeKeyStr !== capKeyStr) return;
+            if (oldRes && oldRes.ok && oldRes.exists && oldRes.row && !profilesContentEqual(oldRes.row.profile, res.row.profile)) {
+              profileRuntime.legacyCompatNotice = "检测到安卓旧版键位中留有另一份本机资料，当前优先使用新版键位且已保留旧档。";
+            }
+          }).catch(function () {});
+        }
+        patchProfileUI();
+        if (o.syncIfAccount && resolved.workspace === "account") syncUserProfile("scope_load");
+        return true;
+      }
+      // Primary key authoritatively absent: on Android only, read-only fallback to legacy web:<origin> key (never auto-delete or mutate cloud!)
+      if (resolved.legacyCompatTuple) {
+        return S.readUserProfile(resolved.legacyCompatTuple).then(function (oldRes) {
+          if (profileRuntime.loadSeq !== capSeq || profileRuntime.scopeKeyStr !== capKeyStr) return false;
+          if (oldRes && oldRes.ok && oldRes.exists && oldRes.row) {
+            profileRuntime.row = {
+              profile: oldRes.row.profile,
+              localRev: 0,
+              baseRev: oldRes.row.baseRev || 0,
+              dirty: false,
+              fromLegacyCompatKey: true
+            };
+          } else {
+            profileRuntime.row = null;
+          }
+          patchProfileUI();
+          if (o.syncIfAccount && resolved.workspace === "account") syncUserProfile("scope_load");
+          return true;
+        });
+      }
+      profileRuntime.row = null;
+      patchProfileUI();
+      if (o.syncIfAccount && resolved.workspace === "account") {
+        syncUserProfile("scope_load");
+      }
+      return true;
+    }).catch(function () {
+      if (profileRuntime.loadSeq === capSeq && profileRuntime.scopeKeyStr === capKeyStr) {
+        patchProfileUI();
+      }
+      return false;
+    });
+  }
+
+  function profilesContentEqual(a, b) {
+    if (!a || !b) return false;
+    return String(a.displayName || "") === String(b.displayName || "") &&
+      String(a.avatarDataUrl || "") === String(b.avatarDataUrl || "");
+  }
+
+  function syncUserProfile(reason) {
+    var acc = cloudRuntime.account;
+    if (!acc || !S) return Promise.resolve({ ok: false, skipped: true });
+    var snap = acc.inspect();
+    if (!snap || !snap.signedIn || snap.phase !== "ready") {
+      if (profileRuntime.row && profileRuntime.row.dirty) {
+        profileRuntime.syncState = "offline";
+        profileRuntime.syncMessage = "已保存在本机，联网并登录后将自动同步";
+      }
+      return Promise.resolve({ ok: false, skipped: true });
+    }
+    var resolved = resolveProfileScope();
+    if (!resolved.ok || resolved.workspace !== "account" || !resolved.keyTuple) {
+      return Promise.resolve({ ok: false, skipped: true });
+    }
+    var capKeyStr = resolved.keyStr;
+    var capTuple = resolved.keyTuple;
+    var capEpoch = snap.sessionEpoch;
+
+    if (profileRuntime.inFlightSync && profileRuntime.inFlightKey === capKeyStr) {
+      profileRuntime.resyncQueued = true;
+      return profileRuntime.inFlightSync;
+    }
+
+    function isStillCurrent() {
+      var curSnap = cloudRuntime.account ? cloudRuntime.account.inspect() : null;
+      return profileRuntime.scopeKeyStr === capKeyStr &&
+        curSnap && curSnap.signedIn && curSnap.sessionEpoch === capEpoch;
+    }
+
+    function applyRemoteClean(remoteRow, expectedLocalRev) {
+      if (!isStillCurrent()) return Promise.resolve({ ok: false, stale: true });
+      if (profileRuntime.modalOpen) return Promise.resolve({ ok: true, deferredForDraft: true });
+      var curLocalRev = profileRuntime.row ? profileRuntime.row.localRev : 0;
+      if (curLocalRev !== expectedLocalRev) return Promise.resolve({ ok: false, stale: true });
+      var v = S.validateUserProfile(remoteRow.profile, { strictKeys: true, lenientAvatarFallback: true });
+      if (!v.ok) {
+        profileRuntime.syncState = "error";
+        profileRuntime.syncMessage = "云端资料格式异常，已保留本机显示";
+        return Promise.resolve({ ok: false, code: "REMOTE_PROFILE_INVALID" });
+      }
+      var nextRow = {
+        profile: v.profile,
+        localRev: expectedLocalRev,
+        baseRev: Number(remoteRow.rev) || 1,
+        dirty: false
+      };
+      return S.saveUserProfile(capTuple, nextRow, { expectedLocalRev: expectedLocalRev, expectedDirty: false }).then(function (sr) {
+        if (!isStillCurrent()) return { ok: false, stale: true };
+        if (sr && sr.ok) {
+          profileRuntime.row = sr.row;
+          profileRuntime.pendingConflict = null;
+          profileRuntime.syncState = "synced";
+          profileRuntime.syncMessage = "资料已与账号同步";
+          patchProfileUI();
+        } else {
+          profileRuntime.syncState = "error";
+          profileRuntime.syncMessage = (sr && sr.error) || "本机写入资料失败，未标为已同步";
+        }
+        return sr;
+      });
+    }
+
+    var runP = S.readUserProfile(capTuple).then(function (localRes) {
+      if (!isStillCurrent()) return { ok: false, stale: true };
+      if (!localRes || !localRes.ok) {
+        // F05: Local storage read failure MUST NOT be treated as empty!
+        profileRuntime.syncState = "error";
+        profileRuntime.syncMessage = (localRes && localRes.error) || "读取本机资料失败，已暂停资料同步";
+        return { ok: false, code: (localRes && localRes.code) || "LOCAL_READ_FAILED" };
+      }
+      var localRow = (localRes.exists && localRes.row) ? localRes.row : null;
+      if (localRow) profileRuntime.row = localRow;
+      var capLocalRev = localRow ? localRow.localRev : 0;
+      var isDirty = !!(localRow && localRow.dirty);
+
+      // Clean local: pull remote; if remote absent, do NOT create empty row!
+      if (!isDirty) {
+        profileRuntime.syncState = "syncing";
+        return acc.getProfileRow().then(function (gr) {
+          if (!isStillCurrent()) return { ok: false, stale: true };
+          if (!gr.ok) {
+            if (gr.missingTable) {
+              profileRuntime.syncState = "missing_table";
+              profileRuntime.syncMessage = "已保存在本机，资料尚未同步";
+            } else if (gr.blocked) {
+              profileRuntime.syncState = "error";
+              profileRuntime.syncMessage = "云端资料响应异常（已阻断覆盖，保留本机显示）";
+            } else {
+              profileRuntime.syncState = "offline";
+              profileRuntime.syncMessage = "暂未同步资料，本机显示不受影响";
+            }
+            return gr;
+          }
+          if (!gr.row) {
+            if (localRow && localRow.baseRev > 0) {
+              profileRuntime.syncState = "error";
+              profileRuntime.syncMessage = "云端未找到既有资料记录，已保留本机显示";
+              return { ok: false, blocked: true, code: "REMOTE_PROFILE_MISSING" };
+            }
+            profileRuntime.pendingConflict = null;
+            profileRuntime.syncState = "synced";
+            profileRuntime.syncMessage = "";
+            return { ok: true, empty: true };
+          }
+          var remoteRev = Number(gr.row.rev);
+          if (!Number.isSafeInteger(remoteRev) || remoteRev < 1) {
+            profileRuntime.syncState = "error";
+            profileRuntime.syncMessage = "云端资料版本异常，已阻断同步";
+            return { ok: false, blocked: true, code: "REMOTE_REV_INVALID" };
+          }
+          var localBase = localRow ? (localRow.baseRev || 0) : 0;
+          if (localRow && localBase > 0 && remoteRev < localBase) {
+            profileRuntime.syncState = "error";
+            profileRuntime.syncMessage = "云端资料版本回退，已阻断同步并保留本机资料";
+            return { ok: false, blocked: true, code: "REMOTE_REV_REGRESSION" };
+          }
+          if (localRow && localBase > 0 && remoteRev === localBase && !profilesContentEqual(gr.row.profile, localRow.profile)) {
+            profileRuntime.syncState = "error";
+            profileRuntime.syncMessage = "云端资料同版本内容不一致，已阻断同步并保留本机资料";
+            return { ok: false, blocked: true, code: "REMOTE_SAME_REV_DIFF" };
+          }
+          if (!localRow || remoteRev > localBase) {
+            return applyRemoteClean(gr.row, capLocalRev);
+          }
+          profileRuntime.syncState = "synced";
+          profileRuntime.syncMessage = "资料已同步";
+          return { ok: true, upToDate: true };
+        });
+      }
+
+      // Dirty local: insert when baseRev === 0, else conditional PATCH rev === baseRev
+      profileRuntime.syncState = "syncing";
+      var uploadP = (localRow.baseRev === 0)
+        ? acc.createProfileRow(localRow.profile)
+        : acc.patchProfileRow(localRow.baseRev, localRow.profile);
+
+      return uploadP.then(function (ur) {
+        if (!isStillCurrent()) return { ok: false, stale: true };
+        if (ur.ok && ur.row) {
+          var newBase = Number(ur.row.rev);
+          if (!Number.isSafeInteger(newBase) || newBase < 1) {
+            profileRuntime.syncState = "error";
+            profileRuntime.syncMessage = "云端回执版本异常，资料仍待同步";
+            return { ok: false, blocked: true, code: "INVALID_ACK_REV" };
+          }
+          var ackNext = {
+            profile: localRow.profile,
+            localRev: capLocalRev,
+            baseRev: newBase,
+            dirty: false
+          };
+          return S.saveUserProfile(capTuple, ackNext, {
+            remoteAckAdvanceOnly: { expectedLocalRev: capLocalRev, newBaseRev: newBase }
+          }).then(function (sr) {
+            if (!isStillCurrent()) return { ok: false, stale: true };
+            if (!sr || !sr.ok) {
+              profileRuntime.syncState = "error";
+              profileRuntime.syncMessage = (sr && sr.error) || "回写资料基线失败，仍保留待同步";
+              return sr || { ok: false, code: "ACK_PERSIST_FAILED" };
+            }
+            profileRuntime.row = sr.row;
+            profileRuntime.pendingConflict = null;
+            if (sr.advancedOnly || sr.row.dirty) {
+              profileRuntime.syncState = "syncing";
+              profileRuntime.syncMessage = "本机已有更新，正在继续同步最新资料";
+              profileRuntime.resyncQueued = true;
+              return { ok: true, rev: newBase, advancedOnly: true };
+            }
+            profileRuntime.syncState = "synced";
+            profileRuntime.syncMessage = "资料已与账号同步";
+            return { ok: true, rev: newBase };
+          });
+        }
+        if (ur.missingTable) {
+          profileRuntime.syncState = "missing_table";
+          profileRuntime.syncMessage = "已保存在本机，资料尚未同步";
+          if (reason === "save") showToast("已保存在本机，资料尚未同步", { tone: "info" });
+          return ur;
+        }
+        if (ur.blocked) {
+          profileRuntime.syncState = "error";
+          profileRuntime.syncMessage = "云端资料回执异常，已暂停同步并保留本机改动";
+          return ur;
+        }
+        if (ur.conflict) {
+          // Re-read remote row: if content equal, confirm cleanly via atomic remoteAckAdvanceOnly; else ask user to pick!
+          return acc.getProfileRow().then(function (gr2) {
+            if (!isStillCurrent()) return { ok: false, stale: true };
+            if (!gr2.ok || !gr2.row) {
+              profileRuntime.syncState = gr2 && gr2.blocked ? "error" : "offline";
+              profileRuntime.syncMessage = gr2 && gr2.blocked ? "云端资料异常，已保留本机改动" : "已保存在本机，资料稍后重试同步";
+              return gr2;
+            }
+            var remRev2 = Number(gr2.row.rev);
+            if (!Number.isSafeInteger(remRev2) || remRev2 < 1 || (localRow.baseRev > 0 && remRev2 < localRow.baseRev)) {
+              profileRuntime.syncState = "error";
+              profileRuntime.syncMessage = "云端资料版本异常，已阻断同步";
+              return { ok: false, blocked: true, code: "REMOTE_REV_INVALID" };
+            }
+            var rv = S.validateUserProfile(gr2.row.profile, { strictKeys: true, lenientAvatarFallback: true });
+            if (rv.ok && profilesContentEqual(rv.profile, localRow.profile)) {
+              var confirmed = {
+                profile: localRow.profile,
+                localRev: capLocalRev,
+                baseRev: remRev2,
+                dirty: false
+              };
+              return S.saveUserProfile(capTuple, confirmed, {
+                remoteAckAdvanceOnly: { expectedLocalRev: capLocalRev, newBaseRev: remRev2 }
+              }).then(function (sr) {
+                if (!isStillCurrent()) return { ok: false, stale: true };
+                if (!sr || !sr.ok) {
+                  profileRuntime.syncState = "error";
+                  profileRuntime.syncMessage = (sr && sr.error) || "回写资料状态失败，仍保留待同步";
+                  return sr || { ok: false, code: "ACK_PERSIST_FAILED" };
+                }
+                profileRuntime.row = sr.row;
+                profileRuntime.pendingConflict = null;
+                if (sr.advancedOnly || sr.row.dirty) {
+                  profileRuntime.syncState = "syncing";
+                  profileRuntime.syncMessage = "本机已有新修改，正在继续同步";
+                  profileRuntime.resyncQueued = true;
+                  return { ok: true, resolvedIdentical: true, advancedOnly: true };
+                }
+                profileRuntime.syncState = "synced";
+                profileRuntime.syncMessage = "资料已与账号同步";
+                return { ok: true, resolvedIdentical: true };
+              });
+            }
+            profileRuntime.pendingConflict = {
+              scopeKeyStr: capKeyStr,
+              remoteRow: {
+                owner_id: gr2.row.owner_id,
+                profile: rv.ok ? rv.profile : { displayName: "", avatarDataUrl: "", updatedAt: "" },
+                rev: remRev2
+              }
+            };
+            profileRuntime.syncState = "conflict";
+            profileRuntime.syncMessage = "两端的个人资料有不同修改，请打开「编辑个人资料」选择保留哪一份。";
+            showToast("个人资料存在冲突，请点击头像选择保留哪一份", { tone: "warn" });
+            return { ok: false, conflict: true };
+          });
+        }
+        profileRuntime.syncState = "offline";
+        profileRuntime.syncMessage = "已保存在本机，资料尚未同步";
+        return ur;
+      });
+    }).catch(function () {
+      if (isStillCurrent()) {
+        profileRuntime.syncState = "offline";
+        profileRuntime.syncMessage = "已保存在本机，资料尚未同步";
+      }
+      return { ok: false, code: "SYNC_ERROR" };
+    }).then(function (finalRes) {
+      if (profileRuntime.inFlightSync === runP) {
+        profileRuntime.inFlightSync = null;
+        profileRuntime.inFlightKey = "";
+        if (profileRuntime.resyncQueued && isStillCurrent()) {
+          profileRuntime.resyncQueued = false;
+          syncUserProfile("queued");
+        } else {
+          profileRuntime.resyncQueued = false;
+        }
+      }
+      return finalRes;
+    });
+
+    profileRuntime.inFlightSync = runP;
+    profileRuntime.inFlightKey = capKeyStr;
+    return runP;
+  }
+
+  function canvasToBlobAsync(canvas, mime, quality) {
+    return new Promise(function (resolve) {
+      try {
+        canvas.toBlob(function (blob) { resolve(blob || null); }, mime, quality);
+      } catch (e) {
+        resolve(null);
+      }
+    });
+  }
+
+  function blobToDataUrlAsync(blob) {
+    return new Promise(function (resolve, reject) {
+      var fr = new FileReader();
+      fr.onload = function () { resolve(String(fr.result || "")); };
+      fr.onerror = function () { reject(new Error("BLOB_READ_FAILED")); };
+      fr.readAsDataURL(blob);
+    });
+  }
+
+  function prepareAvatar(file, draftNameForBudget) {
+    var taskId = ++profileRuntime.avatarTaskSeq;
+    function stale() { return profileRuntime.avatarTaskSeq !== taskId; }
+
+    if (!file || typeof file.size !== "number" || file.size <= 0) {
+      return Promise.resolve({ ok: false, error: "读不到图片，请重选。" });
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      return Promise.resolve({ ok: false, error: "图片不能超过 10 MiB，请换一张小一点的图片。" });
+    }
+    var declType = String(file.type || "").trim().toLowerCase();
+    if (declType === "image/svg+xml") {
+      return Promise.resolve({ ok: false, error: "不支持 SVG 矢量图，请选择 JPG、PNG 或静态 WebP 图片。" });
+    }
+    if (declType === "image/gif") {
+      return Promise.resolve({ ok: false, error: "不支持 GIF 动图，请选择 JPG、PNG 或静态 WebP 图片。" });
+    }
+
+    var headSlice = file.slice(0, Math.min(file.size, 512 * 1024));
+    var readHeadP = typeof headSlice.arrayBuffer === "function"
+      ? headSlice.arrayBuffer()
+      : new Promise(function (resolve, reject) {
+          var fr = new FileReader();
+          fr.onload = function () { resolve(fr.result); };
+          fr.onerror = function () { reject(new Error("HEAD_READ_FAILED")); };
+          fr.readAsArrayBuffer(headSlice);
+        });
+
+    var bitmap = null;
+    var objectUrl = "";
+    var canvas = null;
+
+    function cleanup() {
+      if (bitmap && typeof bitmap.close === "function") {
+        try { bitmap.close(); } catch (e) {}
+      }
+      bitmap = null;
+      if (objectUrl && global.URL && typeof global.URL.revokeObjectURL === "function") {
+        try { global.URL.revokeObjectURL(objectUrl); } catch (e) {}
+      }
+      objectUrl = "";
+      if (canvas) {
+        try { canvas.width = 0; canvas.height = 0; } catch (e) {}
+      }
+      canvas = null;
+    }
+
+    return readHeadP.then(function (buf) {
+      if (stale()) return { ok: false, superseded: true };
+      var hdr = S.inspectImageBinaryHeader(new Uint8Array(buf), declType);
+      if (!hdr.ok) return { ok: false, error: hdr.error };
+      if (hdr.width > 8192 || hdr.height > 8192) {
+        return { ok: false, error: "图片单边尺寸超过 8192 px，请先缩图后再选。" };
+      }
+      var pixels = hdr.width * hdr.height;
+      if (pixels > 20000000) {
+        return { ok: false, error: "图片总像素超过 2000 万，请先缩图后再选。" };
+      }
+
+      var maxEdge = Math.max(hdr.width, hdr.height);
+      var decodeP;
+      if (typeof global.createImageBitmap === "function") {
+        var bmOpts = { imageOrientation: "from-image" };
+        if (maxEdge > 768) {
+          var scale = 768 / maxEdge;
+          bmOpts.resizeWidth = Math.max(1, Math.round(hdr.width * scale));
+          bmOpts.resizeHeight = Math.max(1, Math.round(hdr.height * scale));
+          bmOpts.resizeQuality = "high";
+        }
+        decodeP = global.createImageBitmap(file, bmOpts).catch(function () {
+          if (pixels > 8000000) {
+            return Promise.reject({ userMessage: "当前环境不支持大图缩小解码，请先将图片缩至 800 万像素以内再选。" });
+          }
+          return global.createImageBitmap(file);
+        }).then(function (bm) {
+          bitmap = bm;
+          return { img: bm, w: bm.width, h: bm.height };
+        });
+      } else {
+        if (pixels > 8000000) {
+          return { ok: false, error: "当前浏览器不支持大图缩小解码，请先将图片缩至 800 万像素以内再选。" };
+        }
+        decodeP = new Promise(function (resolve, reject) {
+          objectUrl = global.URL.createObjectURL(file);
+          var im = new Image();
+          im.onload = function () { resolve({ img: im, w: im.naturalWidth || im.width, h: im.naturalHeight || im.height }); };
+          im.onerror = function () { reject({ userMessage: "读不到图片，请重选。" }); };
+          im.src = objectUrl;
+        });
+      }
+
+      return decodeP.then(function (decoded) {
+        if (stale()) return { ok: false, superseded: true };
+        var w = decoded.w, h = decoded.h;
+        if (!w || !h) return { ok: false, error: "读不到图片，请重选。" };
+        var s = Math.min(w, h);
+        var sx = (w - s) / 2;
+        var sy = (h - s) / 2;
+        canvas = document.createElement("canvas");
+        var ctx2d = canvas.getContext("2d");
+        if (!ctx2d) return { ok: false, error: "当前浏览器画布不可用，无法裁剪头像。" };
+
+        var sizes = [192, 160];
+        var qualities = [0.84, 0.72, 0.60];
+        var attempts = [];
+        for (var si = 0; si < sizes.length; si++) {
+          for (var qi = 0; qi < qualities.length; qi++) {
+            attempts.push({ n: sizes[si], q: qualities[qi] });
+          }
+        }
+
+        var idx = 0;
+        var lastN = 0;
+        function tryNext() {
+          if (stale()) return Promise.resolve({ ok: false, superseded: true });
+          if (idx >= attempts.length) {
+            return Promise.resolve({ ok: false, error: "图片太复杂，请换一张。" });
+          }
+          var step = attempts[idx++];
+          if (step.n !== lastN) {
+            canvas.width = step.n;
+            canvas.height = step.n;
+            ctx2d.fillStyle = "#F4EFE3";
+            ctx2d.fillRect(0, 0, step.n, step.n);
+            ctx2d.drawImage(decoded.img, sx, sy, s, s, 0, 0, step.n, step.n);
+            lastN = step.n;
+          }
+          return canvasToBlobAsync(canvas, "image/webp", step.q).then(function (blob) {
+            if (!blob || blob.type !== "image/webp") {
+              return canvasToBlobAsync(canvas, "image/jpeg", step.q).then(function (jBlob) {
+                if (!jBlob || jBlob.type !== "image/jpeg") return null;
+                return jBlob;
+              });
+            }
+            return blob;
+          }).then(function (blob) {
+            if (stale()) return { ok: false, superseded: true };
+            if (blob && blob.size > 0 && blob.size <= S.PROFILE_MAX_AVATAR_BLOB_BYTES) {
+              return blobToDataUrlAsync(blob).then(function (dataUrl) {
+                if (stale()) return { ok: false, superseded: true };
+                var budgetChk = S.validateUserProfile({
+                  displayName: String(draftNameForBudget || "").normalize("NFC").trim().slice(0, 20),
+                  avatarDataUrl: dataUrl,
+                  updatedAt: new Date().toISOString()
+                });
+                if (budgetChk.ok) {
+                  return { ok: true, dataUrl: dataUrl, width: step.n, bytes: blob.size, mime: blob.type };
+                }
+                return tryNext();
+              });
+            }
+            return tryNext();
+          });
+        }
+        return tryNext();
+      });
+    }).catch(function (err) {
+      if (stale()) return { ok: false, superseded: true };
+      return { ok: false, error: (err && err.userMessage) || "读不到图片，请重选。" };
+    }).then(function (res) {
+      cleanup();
+      return res;
+    });
+  }
+
+  function openProfileModal(triggerEl) {
+    var savedTrigger = triggerEl || document.activeElement;
+    var resolved = resolveProfileScope();
+    var existing = getActiveProfileSnapshot();
+    var hadExistingName = !!existing.displayName;
+    var draft = {
+      displayName: existing.displayName || "",
+      avatarDataUrl: existing.avatarDataUrl || "",
+      processing: false
+    };
+    var fileInp = $("file-avatar");
+    if (fileInp) fileInp.value = "";
+
+    function setErr(msg) {
+      var el = $("modal-error");
+      if (!el) return;
+      if (!msg) { el.textContent = ""; el.hidden = true; return; }
+      el.textContent = msg;
+      el.hidden = false;
+    }
+
+    function updatePreviewAndCount() {
+      var prev = $("profile-preview-circle");
+      if (prev) {
+        if (draft.avatarDataUrl) {
+          prev.innerHTML = '<img src="' + esc(draft.avatarDataUrl) + '" alt="头像预览" width="88" height="88">';
+        } else if (draft.displayName.trim()) {
+          prev.innerHTML = '<span class="profile-preview-seal" aria-hidden="true">' + esc(firstGrapheme(draft.displayName.trim())) + '</span>';
+        } else {
+          prev.innerHTML = '<img src="' + esc(getDefaultBrandIconSrc()) + '" alt="默认头像" width="88" height="88">';
+        }
+      }
+      var cnt = $("profile-name-count");
+      if (cnt) {
+        var nfc = typeof draft.displayName.normalize === "function" ? draft.displayName.normalize("NFC") : draft.displayName;
+        cnt.textContent = Array.from(nfc.trim()).length + " / " + S.PROFILE_NAME_MAX_CP;
+      }
+      var saveBtn = $("modal-footer") && $("modal-footer").querySelector(".btn-primary");
+      if (saveBtn) {
+        saveBtn.disabled = draft.processing;
+        saveBtn.textContent = draft.processing ? "正在处理图片…" : "保存";
+      }
+      var rstBtn = $("btn-profile-reset-avatar");
+      if (rstBtn) rstBtn.disabled = draft.processing || !draft.avatarDataUrl;
+    }
+
+    function handlePickedFile(file) {
+      if (!file) return;
+      setErr("");
+      draft.processing = true;
+      updatePreviewAndCount();
+      prepareAvatar(file, draft.displayName).then(function (res) {
+        if (!profileRuntime.modalOpen) return;
+        if (res && res.superseded) return;
+        draft.processing = false;
+        if (fileInp) fileInp.value = "";
+        if (!res || !res.ok) {
+          setErr((res && res.error) || "读不到图片，请重选。");
+          updatePreviewAndCount();
+          return;
+        }
+        draft.avatarDataUrl = res.dataUrl;
+        updatePreviewAndCount();
+      });
+    }
+
+    var conflictHtml = "";
+    var conf = profileRuntime.pendingConflict && profileRuntime.pendingConflict.scopeKeyStr === profileRuntime.scopeKeyStr
+      ? profileRuntime.pendingConflict.remoteRow
+      : null;
+    if (conf && conf.profile) {
+      var rp = conf.profile;
+      conflictHtml =
+        '<div class="profile-conflict-box">' +
+          '<div><strong>检测到云端有另一份较新的个人资料</strong>（版本 ' + esc(String(conf.rev)) + '）：</div>' +
+          '<div class="profile-conflict-preview">' +
+            (rp.avatarDataUrl
+              ? '<img class="profile-mini-avatar" src="' + esc(rp.avatarDataUrl) + '" alt="" width="28" height="28">'
+              : (rp.displayName ? '<span class="profile-mini-seal">' + esc(firstGrapheme(rp.displayName)) + '</span>' : '')) +
+            '<span>云端用户名：<strong>' + esc(rp.displayName || "（未设置）") + '</strong></span>' +
+          '</div>' +
+          '<div class="field-row">' +
+            '<button id="btn-profile-pick-local" type="button" class="btn btn-secondary btn-xs">用本机资料</button>' +
+            '<button id="btn-profile-pick-remote" type="button" class="btn btn-primary btn-xs">用云端资料</button>' +
+          '</div>' +
+        '</div>';
+    }
+
+    var syncHint = "";
+    if (resolved.previewOnly) {
+      syncHint = '<p class="muted" style="font-size:12px;margin:0;">当前本机标识不可靠，仅在本次会话预览，不会写入磁盘。</p>';
+    } else if (resolved.workspace === "account") {
+      syncHint = '<p class="muted" style="font-size:12px;margin:0;">保存后会同步到当前登录账号（' + esc(profileRuntime.syncMessage || "跨设备一致，不改变学习进度或飞书昵称") + '）。</p>';
+    } else {
+      syncHint = '<p class="muted" style="font-size:12px;margin:0;">游客资料仅保存在本机，登录后不会自动带入账号。</p>';
+    }
+
+    var bodyHtml =
+      '<div class="profile-modal">' +
+        conflictHtml +
+        '<div id="profile-avatar-stage" class="profile-avatar-stage">' +
+          '<div id="profile-preview-circle" class="profile-preview-circle"></div>' +
+          '<div class="profile-avatar-actions">' +
+            '<button id="btn-profile-pick-avatar" type="button" class="btn btn-secondary btn-sm">选择图片</button>' +
+            '<button id="btn-profile-reset-avatar" type="button" class="btn btn-ghost btn-sm">恢复默认头像</button>' +
+          '</div>' +
+          '<div class="profile-drop-hint">支持 JPG、PNG、静态 WebP（≤10 MiB），自动居中裁为方图，也可直接拖入</div>' +
+        '</div>' +
+        '<div class="field-group">' +
+          '<div class="profile-name-head">' +
+            '<label class="field-label" for="profile-display-name">用户名（仅作显示名）</label>' +
+            '<span id="profile-name-count" class="profile-name-count mono">0 / 20</span>' +
+          '</div>' +
+          '<input id="profile-display-name" class="input" type="text" maxlength="40" autocomplete="nickname" placeholder="1–20 个字，未取名也可只改头像">' +
+        '</div>' +
+        syncHint +
+      '</div>';
+
+    var onFileChange = function (e) {
+      var f = e.target && e.target.files && e.target.files[0];
+      if (f) handlePickedFile(f);
+    };
+
+    profileRuntime.modalOpen = true;
+    profileRuntime.modalDisposeHook = function () {
+      profileRuntime.modalOpen = false;
+      profileRuntime.avatarTaskSeq++;
+      if (fileInp) {
+        fileInp.removeEventListener("change", onFileChange);
+        fileInp.value = "";
+      }
+    };
+
+    openModal("编辑个人资料", bodyHtml, [
+      { label: "取消", cls: "btn-secondary" },
+      {
+        label: "保存",
+        cls: "btn-primary",
+        defaultFocus: true,
+        keepOpen: true,
+        onClick: function () {
+          if (draft.processing) return;
+          setErr("");
+          var nextProfile = {
+            displayName: draft.displayName,
+            avatarDataUrl: draft.avatarDataUrl,
+            updatedAt: new Date().toISOString()
+          };
+          var vChk = S.validateUserProfile(nextProfile, { hadName: hadExistingName, strictKeys: true });
+          if (!vChk.ok) {
+            setErr(vChk.error);
+            if ($("profile-display-name")) $("profile-display-name").focus();
+            return;
+          }
+          if (resolved.previewOnly || !resolved.ok || !resolved.keyTuple) {
+            profileRuntime.row = { profile: vChk.profile, localRev: 1, baseRev: 0, dirty: false };
+            patchProfileUI();
+            closeModal();
+            showToast("仅本次会话生效（本机标识暂不可写）", { tone: "warn" });
+            return;
+          }
+          var prevRow = profileRuntime.row;
+          var expLocalRev = prevRow ? prevRow.localRev : 0;
+          var nextRow = {
+            profile: vChk.profile,
+            localRev: expLocalRev + 1,
+            baseRev: prevRow ? prevRow.baseRev : 0,
+            dirty: resolved.workspace === "account"
+          };
+          S.saveUserProfile(resolved.keyTuple, nextRow, { hadName: hadExistingName, expectedLocalRev: expLocalRev }).then(function (sr) {
+            if (!sr || !sr.ok) {
+              if (sr && sr.code === "REV_MISMATCH" && sr.currentRow) {
+                profileRuntime.row = sr.currentRow;
+                patchProfileUI();
+              }
+              setErr((sr && sr.error) || "本机保存失败，原资料已保留。");
+              return;
+            }
+            profileRuntime.row = sr.row;
+            profileRuntime.pendingConflict = null;
+            patchProfileUI();
+            closeModal();
+            showToast("资料已保存", { tone: "ok" });
+            if (resolved.workspace === "account") {
+              syncUserProfile("save");
+            }
+          });
+        }
+      }
+    ]);
+
+    var panel = $("modal-root") && $("modal-root").querySelector(".modal-panel");
+    if (panel) panel.setAttribute("data-dialog-kind", "profile");
+    if (savedTrigger) modalTrigger = savedTrigger;
+
+    var nameInp = $("profile-display-name");
+    if (nameInp) {
+      nameInp.value = draft.displayName;
+      nameInp.addEventListener("input", function () {
+        draft.displayName = nameInp.value;
+        setErr("");
+        updatePreviewAndCount();
+      });
+    }
+    if (fileInp) {
+      fileInp.addEventListener("change", onFileChange);
+    }
+    if ($("btn-profile-pick-avatar")) {
+      $("btn-profile-pick-avatar").addEventListener("click", function () {
+        if (draft.processing || !fileInp) return;
+        fileInp.value = "";
+        fileInp.click();
+      });
+    }
+    if ($("btn-profile-reset-avatar")) {
+      $("btn-profile-reset-avatar").addEventListener("click", function () {
+        if (draft.processing) return;
+        setErr("");
+        draft.avatarDataUrl = "";
+        updatePreviewAndCount();
+      });
+    }
+    var stage = $("profile-avatar-stage");
+    if (stage) {
+      stage.addEventListener("dragover", function (ev) {
+        ev.preventDefault();
+        stage.classList.add("is-dragover");
+      });
+      stage.addEventListener("dragleave", function () {
+        stage.classList.remove("is-dragover");
+      });
+      stage.addEventListener("drop", function (ev) {
+        ev.preventDefault();
+        stage.classList.remove("is-dragover");
+        var dt = ev.dataTransfer;
+        var f = dt && dt.files && dt.files[0];
+        if (!f) { setErr("请拖入本地图片文件（不支持网页链接）。"); return; }
+        handlePickedFile(f);
+      });
+    }
+    if ($("btn-profile-pick-local") && conf) {
+      $("btn-profile-pick-local").addEventListener("click", function () {
+        var curRow = profileRuntime.row;
+        if (!curRow || !resolved.keyTuple) return;
+        var expRev = curRow.localRev;
+        var forced = {
+          profile: curRow.profile,
+          localRev: expRev + 1,
+          baseRev: conf.rev,
+          dirty: true
+        };
+        S.saveUserProfile(resolved.keyTuple, forced, { expectedLocalRev: expRev }).then(function (sr) {
+          if (!sr || !sr.ok) { setErr((sr && sr.error) || "保存失败"); return; }
+          profileRuntime.row = sr.row;
+          profileRuntime.pendingConflict = null;
+          patchProfileUI();
+          closeModal();
+          showToast("已选择保留本机资料，正在同步到云端", { tone: "ok" });
+          syncUserProfile("resolve_local");
+        });
+      });
+    }
+    if ($("btn-profile-pick-remote") && conf) {
+      $("btn-profile-pick-remote").addEventListener("click", function () {
+        if (!resolved.keyTuple) return;
+        var expRev = profileRuntime.row ? profileRuntime.row.localRev : 0;
+        var adopted = {
+          profile: conf.profile,
+          localRev: expRev + 1,
+          baseRev: conf.rev,
+          dirty: false
+        };
+        S.saveUserProfile(resolved.keyTuple, adopted, { expectedLocalRev: expRev }).then(function (sr) {
+          if (!sr || !sr.ok) { setErr((sr && sr.error) || "保存失败"); return; }
+          profileRuntime.row = sr.row;
+          profileRuntime.pendingConflict = null;
+          patchProfileUI();
+          closeModal();
+          showToast("已采用云端资料", { tone: "ok" });
+        });
+      });
+    }
+
+    updatePreviewAndCount();
+  }
+
   /* ---------- Boot (strictly read-only probe before activating any Store!) ---------- */
 
   function bootWorkbench() {
     bindGlobalEvents();
+    renderAccountChip();
     if (typeof ResizeObserver === "function" && $("view-root")) {
       var lastWide = $("view-root").clientWidth >= 880;
       new ResizeObserver(function () {
@@ -9691,20 +16117,30 @@
           lastWide = nowWide;
           syncDeskWideSlots();
         }
+        if (growthRuntime.uiEnabled) {
+          if (growthRuntime.rafResizeId) cancelAnimationFrame(growthRuntime.rafResizeId);
+          growthRuntime.rafResizeId = requestAnimationFrame(function () {
+            growthRuntime.rafResizeId = 0;
+            patchGrowthStrip();
+            patchGrowthViewAugments();
+          });
+        }
       }).observe($("view-root"));
     }
 
     S.onExternalPlanChanged(function (msg) {
+      if (isAccountWorkspace()) return;
       if (!appState.ctx || appState.ctx.id !== msg.id || appState.ctx.store.isLegacy) return;
       if (msg.revision > appState.ctx.store.instance.revision) {
-        if (!appState.ctx.store.dirty) {
+        var busyExt = appState.ctx.store.dirty || isUserCurrentlyEditing() || hasActiveTimerRunning() || ($("modal-root") && !$("modal-root").hidden);
+        if (!busyExt) {
           loadAndActivateTarget(msg.id).then(function () {
             showToast("另一个窗口已更新此计划，已自动刷新", { tone: "info" });
           });
         } else {
           appState.ctx.store.lastConflict = { code: "CONFLICT", currentRevision: msg.revision };
           renderStorageStatus();
-          showToast("另一个窗口已保存更新，请点击左下角处理冲突", { tone: "warn", persist: true });
+          showToast("另一个窗口已保存更新，请完成当前操作后处理或刷新", { tone: "warn", persist: true });
         }
       }
     });
@@ -9716,34 +16152,39 @@
       appState.planItems = (probe.plans && probe.plans.items) || [];
 
       var decision = S.resolveActive(probe, urlIntent);
+      var firstFrameP;
       if (decision.action === "open") {
-        return loadAndActivateTarget(decision.id, urlIntent.view).catch(function () {
+        firstFrameP = loadAndActivateTarget(decision.id, urlIntent.view).catch(function () {
           appState.overlayMode = "picker";
           render();
         });
-      }
-      if (decision.action === "legacy_recovery") {
+      } else if (decision.action === "legacy_recovery") {
         appState.overlayMode = "legacy_recovery";
         render();
-        return;
-      }
-      if (decision.action === "legacy_origin") {
+        firstFrameP = Promise.resolve();
+      } else if (decision.action === "legacy_origin") {
         appState.overlayMode = "legacy_origin";
         render();
-        return;
-      }
-      if (decision.action === "preview_builtin") {
+        firstFrameP = Promise.resolve();
+      } else if (decision.action === "preview_builtin") {
         appState.overlayMode = "preview_builtin";
         render();
-        return;
-      }
-      if (decision.action === "picker") {
+        firstFrameP = Promise.resolve();
+      } else if (decision.action === "picker") {
         appState.overlayMode = "picker";
         render();
-        return;
+        firstFrameP = Promise.resolve();
+      } else {
+        // Fresh start -> zero-friction onboarding input screen!
+        startNewPlanFlow(true);
+        firstFrameP = Promise.resolve();
       }
-      // Fresh start -> zero-friction onboarding input screen!
-      startNewPlanFlow(true);
+      // Local first frame ALWAYS completes before passive background cloud resume!
+      return Promise.resolve(firstFrameP).then(function () {
+        return reloadProfileForCurrentScope({ syncIfAccount: false });
+      }).then(function () {
+        return initCloudRuntimeAsync(probe);
+      });
     });
   }
 

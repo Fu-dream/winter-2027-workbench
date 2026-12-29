@@ -3,52 +3,114 @@ plugins {
 }
 
 def webRootDir = rootProject.projectDir.parentFile
+def assetsManifestFile = new File(webRootDir, "tools/release/assets-manifest.json")
+def privacyRulesFile = new File(webRootDir, "tools/release/privacy-rules.json")
 def generatedWebAssetsDir = layout.buildDirectory.dir("generated/webAssets")
 def generatedIconResDir = layout.buildDirectory.dir("generated/iconRes")
 
-// Single-source-of-truth: sync ONLY allowlisted public web assets into APK (zero personal data/tokens!)
+// Single-source-of-truth: sync ONLY manifest-declared public web assets into APK (zero personal data/tokens!)
 tasks.register("syncWebAssets") {
+    inputs.file(assetsManifestFile)
+    inputs.file(privacyRulesFile)
     inputs.file(new File(webRootDir, "index.html"))
     inputs.dir(new File(webRootDir, "src"))
     outputs.dir(generatedWebAssetsDir)
     doLast {
+        if (!assetsManifestFile.exists()) {
+            throw new GradleException("Missing tools/release/assets-manifest.json")
+        }
+        if (!privacyRulesFile.exists()) {
+            throw new GradleException("Missing tools/release/privacy-rules.json")
+        }
+        def slurper = new groovy.json.JsonSlurper()
+        def manifest = slurper.parse(assetsManifestFile, "UTF-8")
+        def privacy = slurper.parse(privacyRulesFile, "UTF-8")
+        List<String> expectedApkFiles = manifest.targets.apk.collect { it.toString().replace('\\', '/') }
+
         def outWww = new File(generatedWebAssetsDir.get().asFile, "www")
         delete(outWww)
         outWww.mkdirs()
 
-        project.copy {
-            from(webRootDir)
-            into(outWww)
-            include(
-                "index.html",
-                "src/styles.css",
-                "src/data.js",
-                "src/store.js",
-                "src/app.js",
-                "src/manifest.json",
-                "src/favicon.ico",
-                "src/icon-192.png",
-                "src/icon-512.png",
-                "src/plans/route-b-140h.js",
-                "src/assets/bg/*.webp"
-            )
-            exclude("src/plans/custom.js")
+        expectedApkFiles.each { String relPath ->
+            File srcFile = new File(webRootDir, relPath)
+            if (!srcFile.exists() || !srcFile.isFile()) {
+                throw new GradleException("Manifest asset missing for APK: ${relPath}")
+            }
+            if (java.nio.file.Files.isSymbolicLink(srcFile.toPath())) {
+                throw new GradleException("Symlink asset rejected for APK: ${relPath}")
+            }
+            File dstFile = new File(outWww, relPath)
+            dstFile.parentFile.mkdirs()
+            java.nio.file.Files.copy(srcFile.toPath(), dstFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         }
 
-        // Mandatory pre-APK privacy gate
-        def leakRe = java.util.regex.Pattern.compile(
-            'https://[a-z0-9-]+\\.(feishu\\.cn|larksuite\\.com)/(base|app)/[A-Za-z0-9]+' +
-            '|https://open\\.(feishu\\.cn|larksuite\\.com)/open-apis/bot/v2/hook/[A-Za-z0-9-]+' +
-            '|\\b(tbl|bascn|reczz)[A-Za-z0-9]{8,}\\b' +
-            '|\\b(oc_|ou_|cli_)[A-Za-z0-9]{8,}\\b' +
-            '|[A-Z]:\\\\Users\\\\'
-        )
-        project.fileTree(outWww).matching {
-            include("**/*.html", "**/*.css", "**/*.js", "**/*.json")
+        // Exact set equality verification
+        Set<String> actualFiles = new HashSet<>()
+        def outPrefix = outWww.toPath().toAbsolutePath().normalize()
+        project.fileTree(outWww).each { File f ->
+            if (f.isFile()) {
+                actualFiles.add(outPrefix.relativize(f.toPath().toAbsolutePath().normalize()).toString().replace('\\', '/'))
+            }
+        }
+        Set<String> expectedSet = new HashSet<>(expectedApkFiles)
+        if (actualFiles != expectedSet) {
+            throw new GradleException("APK assets/www set mismatch: expected=${expectedSet.size()}, actual=${actualFiles.size()}")
+        }
+
+        // Unified privacy gate (paths, content regex with explicit flags, approved binary hashes)
+        Set<String> allowedExamples = new HashSet<>((privacy.allowedExamplePaths ?: []).collect { it.toString().replace('\\', '/') })
+        Map<String, String> approvedBinaries = (privacy.approvedBinaryHashes ?: [:]) as Map<String, String>
+        def binaryExts = ['.png', '.webp', '.ico', '.jpg', '.jpeg', '.gif'] as Set
+        def pathRules = (privacy.rules ?: []).findAll { it.kind == 'path' && (it.scope == 'all' || it.scope == 'package') }.collect { r ->
+            int flags = (r.flags?.toString()?.contains('i')) ? java.util.regex.Pattern.CASE_INSENSITIVE : 0
+            [id: r.id, pattern: java.util.regex.Pattern.compile(r.pattern.toString(), flags)]
+        }
+        def contentRules = (privacy.rules ?: []).findAll { it.kind == 'content' && (it.scope == 'all' || it.scope == 'package') }.collect { r ->
+            int flags = (r.flags?.toString()?.contains('i')) ? java.util.regex.Pattern.CASE_INSENSITIVE : 0
+            [id: r.id, pattern: java.util.regex.Pattern.compile(r.pattern.toString(), flags)]
+        }
+
+        def sha256Hex = { File f ->
+            def md = java.security.MessageDigest.getInstance("SHA-256")
+            md.update(f.bytes)
+            md.digest().collect { String.format("%02x", it) }.join("")
+        }
+
+        actualFiles.each { String rel ->
+            File f = new File(outWww, rel)
+            if (!allowedExamples.contains(rel)) {
+                pathRules.each { pr ->
+                    if (pr.pattern.matcher(rel).find()) {
+                        throw new GradleException("Privacy gate (${pr.id}) blocked APK path: ${rel}")
+                    }
+                }
+            }
+            int dot = rel.lastIndexOf('.')
+            String ext = dot >= 0 ? rel.substring(dot).toLowerCase(Locale.ROOT) : ""
+            if (binaryExts.contains(ext)) {
+                String expectedHash = approvedBinaries[rel]
+                if (!expectedHash || sha256Hex(f) != expectedHash) {
+                    throw new GradleException("Privacy gate (BINARY_HASH_MISMATCH) blocked APK asset: ${rel}")
+                }
+            } else {
+                String content = f.getText("UTF-8").replace("\r\n", "\n")
+                contentRules.each { cr ->
+                    if (cr.pattern.matcher(content).find()) {
+                        throw new GradleException("Privacy gate (${cr.id}) blocked APK file: ${rel}")
+                    }
+                }
+            }
+        }
+
+        // Also scan Android native source & manifest for accidental leaks
+        project.fileTree(new File(projectDir, "src/main")).matching {
+            include("**/*.java", "**/*.xml")
         }.each { File f ->
-            def content = f.getText("UTF-8")
-            if (leakRe.matcher(content).find()) {
-                throw new GradleException("Privacy gate blocked APK build: sensitive pattern found in ${f.name}")
+            String content = f.getText("UTF-8").replace("\r\n", "\n")
+            contentRules.each { cr ->
+                if (cr.pattern.matcher(content).find()) {
+                    throw new GradleException("Privacy gate (${cr.id}) blocked Android source: ${f.name}")
+                }
             }
         }
     }
@@ -94,16 +156,28 @@ android {
         }
     }
 
-    def ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
-    def hasReleaseKeystore = ksPath != null && !ksPath.trim().isEmpty() && new File(ksPath).exists()
+    def ksPath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim() ?: ""
+    def ksStorePass = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
+    def ksAlias = System.getenv("ANDROID_KEY_ALIAS")?.trim() ?: ""
+    def ksKeyPass = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+    def ksFile = ksPath ? new File(ksPath) : null
+    def hasCompleteReleaseSigning = (
+        ksFile != null &&
+        ksFile.exists() &&
+        ksFile.isFile() &&
+        !java.nio.file.Files.isSymbolicLink(ksFile.toPath()) &&
+        !ksStorePass.isEmpty() &&
+        !ksAlias.isEmpty() &&
+        !ksKeyPass.isEmpty()
+    )
 
     signingConfigs {
-        if (hasReleaseKeystore) {
+        if (hasCompleteReleaseSigning) {
             release {
-                storeFile file(ksPath)
-                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
-                keyAlias System.getenv("ANDROID_KEY_ALIAS")
-                keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+                storeFile ksFile
+                storePassword ksStorePass
+                keyAlias ksAlias
+                keyPassword ksKeyPass
             }
         }
     }
@@ -112,8 +186,38 @@ android {
         release {
             minifyEnabled false
             shrinkResources false
-            // Fallback to standard debug signing so forks without secrets still build installable APKs
-            signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
+            // R05: NEVER silently fall back to debug signing on Release builds!
+            if (hasCompleteReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    // R05 hard gate: block Release assembly if signing credentials, alias, cert SHA-256, or versionCode continuity fail
+    tasks.register("verifyReleaseSigningConfig") {
+        doLast {
+            if (!hasCompleteReleaseSigning) {
+                throw new GradleException("R05 BLOCKED: Release APK requires all 4 valid ANDROID_KEYSTORE_* variables (ANDROID_KEYSTORE_PATH/PASSWORD/ALIAS/KEY_PASSWORD); debug signing fallback is forbidden.")
+            }
+            int vc = (project.findProperty("versionCode")?.toString()?.toInteger() ?: 1)
+            int minReleaseVersionCode = 11 // Strictly higher than historical v2.0.0 versionCode=10
+            if (vc < minReleaseVersionCode) {
+                throw new GradleException("R05 BLOCKED: Release versionCode (${vc}) must be >= ${minReleaseVersionCode} (above historical v2.0.0 versionCode=10).")
+            }
+            def expectedCertSha = System.getenv("ANDROID_EXPECTED_CERT_SHA256")?.trim()?.toLowerCase(Locale.ROOT) ?: ""
+            if (!expectedCertSha.isEmpty()) {
+                def ks = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType())
+                ksFile.withInputStream { ins -> ks.load(ins, ksStorePass.toCharArray()) }
+                def cert = ks.getCertificate(ksAlias)
+                if (cert == null) {
+                    throw new GradleException("R05 BLOCKED: Key alias '${ksAlias}' not found in release keystore.")
+                }
+                def md = java.security.MessageDigest.getInstance("SHA-256")
+                def actualSha = md.digest(cert.encoded).collect { String.format("%02x", it) }.join("")
+                if (actualSha != expectedCertSha) {
+                    throw new GradleException("R05 BLOCKED: Release keystore certificate SHA-256 mismatch (expected=${expectedCertSha.take(12)}..., actual=${actualSha.take(12)}...).")
+                }
+            }
         }
     }
 
@@ -133,6 +237,11 @@ afterEvaluate {
         t.name ==~ '^(preBuild|merge.*Assets|merge.*Resources|map.*SourceSetPaths|generate.*Resources|package.*Resources|create.*CompatibleScreenManifests|extractDeepLinks.*|lint.*)$'
     }.configureEach {
         dependsOn("syncWebAssets", "syncAppIcons")
+    }
+    tasks.matching { t ->
+        t.name ==~ '^(assembleRelease|bundleRelease|packageRelease|validateSigningRelease)$'
+    }.configureEach {
+        dependsOn("verifyReleaseSigningConfig")
     }
 }
 

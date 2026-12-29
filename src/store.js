@@ -16,12 +16,54 @@
   var LS_PRERESET_PREFIX = "winter2027_plan_pre_reset_v1:";
   var IDB_NAME = "winter2027_plans_v1";
   var IDB_VERSION = 1;
+  var CLOUD_IDB_PREFIX = "winter2027_cloud_v1";
+  var CLOUD_BOOT_IDB_NAME = "winter2027_cloud_boot_v1";
+  var CLOUD_IDB_VERSION = 1;
+  var PROFILE_IDB_NAME = "winter2027_profile_v1";
+  var PROFILE_IDB_VERSION = 1;
+  var PROFILE_IDB_STORE = "users";
+  var PROFILE_LS_PREFIX = "winter2027_profile_v1:";
+  var PROFILE_MAX_JSON_BYTES = 40000;
+  var PROFILE_MAX_AVATAR_BLOB_BYTES = 29400;
+  var PROFILE_NAME_MAX_CP = 20;
+  var PROFILE_FORBIDDEN_RE = /[\x00-\x1f\x7f\r\n\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/;
+  var PROFILE_AVATAR_DATA_RE = /^data:image\/(webp|jpeg);base64,([A-Za-z0-9+/]+=*)$/;
   var SCHEMA_VERSION = 2;
   var MAX_INSTANCE_BYTES = 2 * 1024 * 1024; // 2 MiB
   var WARN_INSTANCE_BYTES = Math.floor(MAX_INSTANCE_BYTES * 0.8);
+  var KEEPALIVE_MAX_BYTES = 60 * 1024; // safe browser fetch keepalive ceiling
   var PLAN_ID_RE = /^p_[0-9a-f]{32}$/;
+  var OWNER_ID_RE = /^[0-9a-f]{64}$/;
+  var LIBRARY_ID_RE = /^[0-9a-f]{32}$/;
   var CANONICAL_SG_KEYS = ["sg1", "sg2", "sg3", "sg4", "sg5", "sg6"];
   var VALID_CAP_STATES = { todo: true, tool_only: true, prompted: true, independent: true };
+  var VALID_COMMIT_ORIGINS = { edit: true, create: true, import: true, reset: true, feishuPull: true, cloudApply: true, fork: true };
+  var storeEpochCounter = 0;
+  var commitListeners = [];
+
+  function onLocalCommit(listener) {
+    if (typeof listener !== "function") return function () {};
+    commitListeners.push(listener);
+    return function () {
+      commitListeners = commitListeners.filter(function (fn) { return fn !== listener; });
+    };
+  }
+
+  function emitLocalCommit(info) {
+    if (!info || !info.id) return;
+    var origin = VALID_COMMIT_ORIGINS[info.origin] ? info.origin : "edit";
+    var evt = {
+      ownerOrGuest: info.ownerOrGuest || "guest",
+      id: String(info.id),
+      localRev: info.localRev,
+      seq: Number(info.seq) || 0,
+      origin: origin,
+      storeEpoch: Number(info.storeEpoch) || 0
+    };
+    commitListeners.slice().forEach(function (fn) {
+      try { fn(evt); } catch (e) {}
+    });
+  }
 
   function hasOwn(obj, key) {
     return Object.prototype.hasOwnProperty.call(obj, key);
@@ -1568,13 +1610,24 @@
     };
   }
 
-  function createDiskRepo() {
+  function createDiskRepo(opts) {
+    var options = opts || {};
+    var isAccount = !!options.isAccount;
+    var owner = isAccount ? String(options.owner || "") : null;
+    if (isAccount && !OWNER_ID_RE.test(owner)) {
+      throw new Error("INVALID_OWNER_ID");
+    }
+    var basePath = isAccount ? ("./api/account-plans/" + owner) : "./api/plans";
+    var ownerOrGuest = isAccount ? owner : "guest";
     return {
       kind: "disk",
+      isAccount: isAccount,
+      owner: owner,
       label: "已存到电脑",
       supportsConcurrency: true,
+      writeUrl: function (id) { return basePath + "/" + id; },
       list: function () {
-        return fetch("./api/plans", { cache: "no-store" })
+        return fetch(basePath, { cache: "no-store" })
           .then(function (res) {
             if (!res.ok) throw new Error("HTTP_" + res.status);
             return res.json();
@@ -1586,7 +1639,7 @@
       },
       read: function (id) {
         if (!PLAN_ID_RE.test(id)) return Promise.reject({ code: "INVALID_ID", message: "计划编号无效" });
-        return fetch("./api/plans/" + id, { cache: "no-store" })
+        return fetch(basePath + "/" + id, { cache: "no-store" })
           .then(function (res) {
             return res.json().catch(function () { return null; }).then(function (d) {
               if (res.status === 404) throw { code: "NOT_FOUND", message: "未找到该计划" };
@@ -1596,19 +1649,20 @@
             });
           });
       },
-      create: function (instance) {
-        return this.save(instance, 0, {});
+      create: function (instance, createOpts) {
+        var co = Object.assign({ origin: "create" }, createOpts || {});
+        return this.save(instance, 0, co);
       },
-      save: function (instance, expectedRevision, opts) {
-        var options = opts || {};
+      save: function (instance, expectedRevision, saveOpts) {
+        var so = saveOpts || {};
         var payloadObj = { expectedRevision: expectedRevision, instance: instance };
-        if (options.savePreResetBackup) payloadObj.savePreResetBackup = true;
+        if (so.savePreResetBackup) payloadObj.savePreResetBackup = true;
         var bodyStr = JSON.stringify(payloadObj);
         var byteLen = P.utf8ByteLength(bodyStr);
         if (byteLen > MAX_INSTANCE_BYTES) {
           return Promise.reject({ code: "TOO_LARGE", message: "计划记录体积超过 2 MiB 上限，请先导出备份再新建记录。" });
         }
-        return fetch("./api/plans/" + instance.id, {
+        return fetch(basePath + "/" + instance.id, {
           method: "POST",
           headers: { "Content-Type": "application/json; charset=utf-8" },
           body: bodyStr
@@ -1622,15 +1676,26 @@
               if (!res.ok || !d || !d.ok) {
                 throw { code: "PERSIST_FAILED", message: (d && d.error) || ("保存失败（HTTP " + res.status + "）") };
               }
+              if (!so.suppressCommitEvent) {
+                emitLocalCommit({
+                  ownerOrGuest: ownerOrGuest,
+                  id: d.id,
+                  localRev: d.revision,
+                  seq: so.seq || 0,
+                  origin: so.origin || (expectedRevision === 0 ? "create" : "edit"),
+                  storeEpoch: so.storeEpoch || 0
+                });
+              }
               return { id: d.id, revision: d.revision, byteLen: byteLen };
             });
-          }, function () {
+          }, function (err) {
+            if (err && err.code) throw err;
             throw { code: "NETWORK_ERROR", message: "无法连接电脑本地服务，原计划未变" };
           });
       },
       readPreReset: function (id) {
         if (!PLAN_ID_RE.test(id)) return Promise.reject({ code: "INVALID_ID", message: "计划编号无效" });
-        return fetch("./api/plans/" + id + "/pre-reset", { cache: "no-store" })
+        return fetch(basePath + "/" + id + "/pre-reset", { cache: "no-store" })
           .then(function (res) {
             return res.json().catch(function () { return null; }).then(function (d) {
               if (!res.ok || !d || !d.ok) throw { code: "NOT_FOUND", message: "未找到重置前副本" };
@@ -1695,8 +1760,8 @@
           });
         });
       },
-      create: function (instance) {
-        return this.save(instance, 0, {});
+      create: function (instance, createOpts) {
+        return this.save(instance, 0, Object.assign({ origin: "create" }, createOpts || {}));
       },
       save: function (instance, expectedRevision, opts) {
         var options = opts || {};
@@ -1729,6 +1794,16 @@
               storeObj.put(instance);
             };
             tx.oncomplete = function () {
+              if (!options.suppressCommitEvent) {
+                emitLocalCommit({
+                  ownerOrGuest: "guest",
+                  id: instance.id,
+                  localRev: instance.revision,
+                  seq: options.seq || 0,
+                  origin: options.origin || (expectedRevision === 0 ? "create" : "edit"),
+                  storeEpoch: options.storeEpoch || 0
+                });
+              }
               resolve({ id: instance.id, revision: instance.revision, byteLen: byteLen });
             };
             tx.onabort = function () {
@@ -1818,8 +1893,8 @@
           return Promise.reject({ code: "DAMAGED", message: "计划数据无法解析" });
         }
       },
-      create: function (instance) {
-        return this.save(instance, 0, {});
+      create: function (instance, createOpts) {
+        return this.save(instance, 0, Object.assign({ origin: "create" }, createOpts || {}));
       },
       save: function (instance, expectedRevision, opts) {
         var options = opts || {};
@@ -1850,6 +1925,16 @@
             global.localStorage.setItem(key, JSON.stringify(instance));
           } catch (e) {
             throw { code: "QUOTA_EXCEEDED", message: "浏览器存储空间不足，请先导出备份" };
+          }
+          if (!options.suppressCommitEvent) {
+            emitLocalCommit({
+              ownerOrGuest: "guest",
+              id: instance.id,
+              localRev: instance.revision,
+              seq: options.seq || 0,
+              origin: options.origin || (expectedRevision === 0 ? "create" : "edit"),
+              storeEpoch: options.storeEpoch || 0
+            });
           }
           return { id: instance.id, revision: instance.revision, byteLen: byteLen };
         });
@@ -1883,6 +1968,500 @@
   }
 
   /* =========================================================================
+   * PART 3B: ISOLATED CLOUD AUXILIARY IDB, OWNER PARTITIONING & SCOPED REPOS
+   * ========================================================================= */
+
+  function bytesToHex(bytes) {
+    var out = "";
+    for (var i = 0; i < bytes.length; i++) {
+      var h = bytes[i].toString(16);
+      out += h.length === 1 ? "0" + h : h;
+    }
+    return out;
+  }
+
+  function sha256HexUtf8(text) {
+    if (!global.crypto || !global.crypto.subtle || typeof global.crypto.subtle.digest !== "function") {
+      return Promise.reject(new Error("WEB_CRYPTO_UNAVAILABLE"));
+    }
+    var bytes = new TextEncoder().encode(String(text));
+    return global.crypto.subtle.digest("SHA-256", bytes).then(function (buf) {
+      return bytesToHex(new Uint8Array(buf));
+    });
+  }
+
+  function computeOwnerId(projectOrigin, verifiedUserId) {
+    var origin = String(projectOrigin || "").trim();
+    var uid = String(verifiedUserId || "").trim().toLowerCase();
+    if (!origin || !uid) return Promise.reject(new Error("INVALID_OWNER_INPUT"));
+    return sha256HexUtf8("wb1\n" + origin + "\n" + uid);
+  }
+
+  function openCloudBootDb() {
+    return new Promise(function (resolve, reject) {
+      if (!global.indexedDB) {
+        reject(new Error("IDB_UNAVAILABLE"));
+        return;
+      }
+      try {
+        var req = global.indexedDB.open(CLOUD_BOOT_IDB_NAME, 1);
+        req.onupgradeneeded = function (e) {
+          var db = e.target.result;
+          if (!db.objectStoreNames.contains("boot")) {
+            db.createObjectStore("boot", { keyPath: "key" });
+          }
+        };
+        req.onsuccess = function () { resolve(req.result); };
+        req.onerror = function () { reject(req.error || new Error("CLOUD_BOOT_IDB_OPEN_FAILED")); };
+        req.onblocked = function () { reject(new Error("CLOUD_BOOT_IDB_BLOCKED")); };
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function readCloudBootRecord(key) {
+    return openCloudBootDb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction(["boot"], "readonly");
+        var req = tx.objectStore("boot").get(key);
+        req.onsuccess = function () { resolve(req.result || null); };
+        req.onerror = function () { reject(req.error || new Error("BOOT_READ_FAILED")); };
+        tx.oncomplete = function () { try { db.close(); } catch (e) {} };
+        tx.onabort = function () { try { db.close(); } catch (e) {} };
+      });
+    });
+  }
+
+  function writeCloudBootRecord(record) {
+    return openCloudBootDb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction(["boot"], "readwrite");
+        tx.objectStore("boot").put(record);
+        tx.oncomplete = function () { try { db.close(); } catch (e) {} resolve(true); };
+        tx.onerror = function () { try { db.close(); } catch (e) {} reject(tx.error || new Error("BOOT_WRITE_FAILED")); };
+        tx.onabort = function () { try { db.close(); } catch (e) {} reject(tx.error || new Error("BOOT_ABORT")); };
+      });
+    });
+  }
+
+  function openCloudDb(libraryId) {
+    return new Promise(function (resolve, reject) {
+      if (!global.indexedDB) {
+        reject(new Error("IDB_UNAVAILABLE"));
+        return;
+      }
+      var dbName = CLOUD_IDB_PREFIX;
+      if (libraryId) {
+        if (!LIBRARY_ID_RE.test(String(libraryId))) {
+          reject(new Error("INVALID_LIBRARY_ID"));
+          return;
+        }
+        dbName = CLOUD_IDB_PREFIX + "_" + String(libraryId);
+      }
+      try {
+        var req = global.indexedDB.open(dbName, CLOUD_IDB_VERSION);
+        req.onupgradeneeded = function (e) {
+          var db = e.target.result;
+          if (!db.objectStoreNames.contains("instances")) {
+            db.createObjectStore("instances", { keyPath: ["owner", "planId"] });
+          }
+          if (!db.objectStoreNames.contains("snapshots")) {
+            db.createObjectStore("snapshots", { keyPath: ["owner", "planId"] });
+          }
+          if (!db.objectStoreNames.contains("settings")) {
+            db.createObjectStore("settings", { keyPath: "key" });
+          }
+          if (!db.objectStoreNames.contains("profiles")) {
+            db.createObjectStore("profiles", { keyPath: "owner" });
+          }
+          if (!db.objectStoreNames.contains("vault")) {
+            db.createObjectStore("vault", { keyPath: ["owner", "kind"] });
+          }
+          if (!db.objectStoreNames.contains("ledger")) {
+            db.createObjectStore("ledger", { keyPath: ["owner", "planId"] });
+          }
+          if (!db.objectStoreNames.contains("outbox")) {
+            db.createObjectStore("outbox", { keyPath: ["owner", "planId"] });
+          }
+          if (!db.objectStoreNames.contains("decisions")) {
+            db.createObjectStore("decisions", { keyPath: ["owner", "decisionId"] });
+          }
+          if (!db.objectStoreNames.contains("recovery")) {
+            db.createObjectStore("recovery", { keyPath: ["owner", "planId", "snapshotId"] });
+          }
+          if (!db.objectStoreNames.contains("aliases")) {
+            var alStore = db.createObjectStore("aliases", { keyPath: ["owner", "planId", "kind", "localId"] });
+            alStore.createIndex("by_wire", ["owner", "planId", "kind", "wireId"], { unique: true });
+          }
+          if (!db.objectStoreNames.contains("leases")) {
+            db.createObjectStore("leases", { keyPath: "lockName" });
+          }
+        };
+        req.onsuccess = function () { resolve(req.result); };
+        req.onerror = function () { reject(req.error || new Error("CLOUD_IDB_OPEN_FAILED")); };
+        req.onblocked = function () { reject(new Error("CLOUD_IDB_BLOCKED")); };
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function createAccountIdbRepo(cloudDb, owner, libraryId) {
+    if (!OWNER_ID_RE.test(String(owner || ""))) {
+      throw new Error("INVALID_OWNER_ID");
+    }
+    var db = cloudDb;
+    var closed = false;
+    function getDb() {
+      if (!closed && db) return Promise.resolve(db);
+      return openCloudDb(libraryId).then(function (d) { db = d; closed = false; return d; });
+    }
+    return {
+      kind: "idb",
+      isAccount: true,
+      owner: owner,
+      label: hasAndroidNative() ? "已存到此应用" : "已存到此浏览器",
+      supportsConcurrency: true,
+      list: function () {
+        return getDb().then(function (conn) {
+          return new Promise(function (resolve, reject) {
+            var tx = conn.transaction(["instances", "snapshots"], "readonly");
+            var range = global.IDBKeyRange ? global.IDBKeyRange.bound([owner, ""], [owner, "\uffff"]) : null;
+            var reqAll = range ? tx.objectStore("instances").getAll(range) : tx.objectStore("instances").getAll();
+            var reqSnaps = range ? tx.objectStore("snapshots").getAllKeys(range) : tx.objectStore("snapshots").getAllKeys();
+            var items = [];
+            var snapSet = Object.create(null);
+            reqSnaps.onsuccess = function () {
+              (reqSnaps.result || []).forEach(function (k) {
+                if (Array.isArray(k) && k[0] === owner) snapSet[k[1]] = true;
+              });
+            };
+            reqAll.onsuccess = function () {
+              (reqAll.result || []).forEach(function (row) {
+                if (!row || row.owner !== owner) return;
+                var inst = row.instance;
+                if (inst && PLAN_ID_RE.test(inst.id) && inst.id === row.planId && inst.instanceVersion === 1 && inst.plan) {
+                  var meta = summarizeInstanceMeta(inst);
+                  meta.hasPreReset = !!snapSet[inst.id];
+                  items.push(meta);
+                } else if (row.planId) {
+                  items.push({ id: String(row.planId), title: "损坏的计划", start: "", end: "", mode: "unknown", revision: 0, createdAt: "", updatedAt: "", damaged: true });
+                }
+              });
+            };
+            tx.oncomplete = function () { resolve(items); };
+            tx.onerror = function () { reject({ code: "READ_FAILED", message: "读取账号本地数据库失败" }); };
+          });
+        });
+      },
+      read: function (id) {
+        if (!PLAN_ID_RE.test(id)) return Promise.reject({ code: "INVALID_ID", message: "计划编号无效" });
+        return getDb().then(function (conn) {
+          return new Promise(function (resolve, reject) {
+            var tx = conn.transaction(["instances"], "readonly");
+            var req = tx.objectStore("instances").get([owner, id]);
+            req.onsuccess = function () {
+              if (!req.result || !req.result.instance) reject({ code: "NOT_FOUND", message: "未找到该计划" });
+              else resolve(req.result.instance);
+            };
+            req.onerror = function () { reject({ code: "READ_FAILED", message: "读取账号计划失败" }); };
+          });
+        });
+      },
+      create: function (instance, createOpts) {
+        return this.save(instance, 0, Object.assign({ origin: "create" }, createOpts || {}));
+      },
+      save: function (instance, expectedRevision, opts) {
+        var options = opts || {};
+        var byteLen = computeInstancePayloadSize(expectedRevision, instance);
+        if (byteLen > MAX_INSTANCE_BYTES) {
+          return Promise.reject({ code: "TOO_LARGE", message: "计划记录体积超过 2 MiB 上限，请先导出备份再新建记录。" });
+        }
+        return getDb().then(function (conn) {
+          return new Promise(function (resolve, reject) {
+            var stores = options.savePreResetBackup ? ["instances", "snapshots", "ledger"] : ["instances", "ledger"];
+            var tx = conn.transaction(stores, "readwrite");
+            var instStore = tx.objectStore("instances");
+            var ledgerStore = tx.objectStore("ledger");
+            var getReq = instStore.get([owner, instance.id]);
+            var txErr = null;
+            getReq.onsuccess = function () {
+              var curRow = getReq.result;
+              var cur = curRow ? curRow.instance : null;
+              if (expectedRevision === 0) {
+                if (cur) { txErr = { code: "CONFLICT", message: "计划实例已存在" }; tx.abort(); return; }
+              } else {
+                if (!cur) { txErr = { code: "CONFLICT", message: "计划已被移除，无法保存" }; tx.abort(); return; }
+                if (cur.revision !== expectedRevision) {
+                  txErr = { code: "CONFLICT", message: "另一个窗口已保存更新", currentRevision: cur.revision };
+                  tx.abort();
+                  return;
+                }
+                if (options.savePreResetBackup) {
+                  tx.objectStore("snapshots").put({ owner: owner, planId: instance.id, savedAt: new Date().toISOString(), instance: cur });
+                }
+              }
+              instStore.put({ owner: owner, planId: instance.id, instance: instance });
+              // Atomically mark needsScan in the same IDB transaction for non-cloudApply local commits
+              if (options.origin !== "cloudApply") {
+                var lReq = ledgerStore.get([owner, instance.id]);
+                lReq.onsuccess = function () {
+                  var lr = lReq.result;
+                  if (lr) {
+                    lr.observedLocalRev = instance.revision;
+                    lr.needsScan = true;
+                    ledgerStore.put(lr);
+                  }
+                };
+              }
+            };
+            tx.oncomplete = function () {
+              if (!options.suppressCommitEvent) {
+                emitLocalCommit({
+                  ownerOrGuest: owner,
+                  id: instance.id,
+                  localRev: instance.revision,
+                  seq: options.seq || 0,
+                  origin: options.origin || (expectedRevision === 0 ? "create" : "edit"),
+                  storeEpoch: options.storeEpoch || 0
+                });
+              }
+              resolve({ id: instance.id, revision: instance.revision, byteLen: byteLen });
+            };
+            tx.onabort = function () {
+              reject(txErr || { code: "PERSIST_FAILED", message: "浏览器保存被中止（可能空间不足）" });
+            };
+            tx.onerror = function () {
+              var name = tx.error && tx.error.name;
+              reject(txErr || {
+                code: name === "QuotaExceededError" ? "QUOTA_EXCEEDED" : "PERSIST_FAILED",
+                message: name === "QuotaExceededError" ? "浏览器存储空间已满，请先导出备份" : "浏览器保存失败"
+              });
+            };
+          });
+        });
+      },
+      readPreReset: function (id) {
+        return getDb().then(function (conn) {
+          return new Promise(function (resolve, reject) {
+            var tx = conn.transaction(["snapshots"], "readonly");
+            var req = tx.objectStore("snapshots").get([owner, id]);
+            req.onsuccess = function () {
+              if (!req.result || !req.result.instance) reject({ code: "NOT_FOUND", message: "未找到重置前副本" });
+              else resolve(req.result.instance);
+            };
+            req.onerror = function () { reject({ code: "READ_FAILED", message: "读取重置前副本失败" }); };
+          });
+        });
+      },
+      dispose: function () {
+        // Shared cloudDb lifecycle is owned by caller
+        closed = false;
+      }
+    };
+  }
+
+  function openScopedRepo(scope, probe, cloudDb) {
+    var sc = scope || { workspace: "guest", owner: null };
+    if (sc.workspace !== "account") {
+      return (probe && probe.host && probe.host.repo) ? probe.host.repo : createMemoryOnlyRepo();
+    }
+    var owner = String(sc.owner || "");
+    if (!OWNER_ID_RE.test(owner)) {
+      throw new Error("INVALID_OWNER_ID");
+    }
+    if (probe && probe.host && probe.host.diskAvailable) {
+      if ((probe.host.accountPlansApi || 0) < 1) {
+        throw new Error("ACCOUNT_DISK_API_OUTDATED");
+      }
+      return createDiskRepo({ isAccount: true, owner: owner });
+    }
+    if (!cloudDb) {
+      throw new Error("CLOUD_IDB_UNAVAILABLE");
+    }
+    return createAccountIdbRepo(cloudDb, owner, sc.libraryId || "");
+  }
+
+  function initDiskAccountLibrary(acknowledgeRebuild) {
+    return fetch("./api/account-library/init", {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify(acknowledgeRebuild ? { acknowledgeRebuild: true } : {})
+    }).then(function (res) {
+      return res.json().catch(function () { return null; }).then(function (d) {
+        if (!res.ok || !d || !d.ok) {
+          throw {
+            code: (d && d.code) || ("HTTP_" + res.status),
+            status: res.status,
+            message: (d && d.error) || "初始化本机账号库失败"
+          };
+        }
+        return d;
+      });
+    });
+  }
+
+  function readDiskLegacyLink() {
+    return fetch("./api/account-legacy-link", { cache: "no-store" })
+      .then(function (res) {
+        return res.json().catch(function () { return null; }).then(function (d) {
+          if (!res.ok || !d || !d.ok) {
+            throw { code: (d && d.code) || ("HTTP_" + res.status), message: (d && d.error) || "读取原版关联状态失败" };
+          }
+          return d;
+        });
+      });
+  }
+
+  function writeDiskLegacyLink(payload) {
+    return fetch("./api/account-legacy-link", {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify(payload)
+    }).then(function (res) {
+      return res.json().catch(function () { return null; }).then(function (d) {
+        if (!res.ok || !d || !d.ok) {
+          throw {
+            code: (d && d.code) || ("HTTP_" + res.status),
+            status: res.status,
+            currentGeneration: d ? d.currentGeneration : undefined,
+            message: (d && d.error) || "更新原版关联状态失败"
+          };
+        }
+        return d;
+      });
+    });
+  }
+
+  function readFreshLegacy(probe) {
+    var diskAvail = !!(probe && probe.host && probe.host.diskAvailable);
+    if (diskAvail) {
+      return fetch("./api/state", { cache: "no-store" })
+        .then(function (sr) {
+          if (!sr.ok) throw new Error("HTTP_" + sr.status);
+          return sr.text();
+        })
+        .then(function (txt) {
+          var env = JSON.parse(txt);
+          var rev = (env && typeof env.diskRevision === "string") ? env.diskRevision : "";
+          if (env && env.exists && isPlainObject(env.state)) {
+            if (isPlainObject(env.state.tasks) && isPlainObject(env.state.exams)) {
+              return {
+                ok: true,
+                exists: true,
+                source: "disk",
+                diskRevision: rev,
+                rawObj: env.state,
+                rawText: JSON.stringify(env.state)
+              };
+            }
+            return { ok: false, exists: true, source: "disk", diskRevision: rev, error: "电脑磁盘上的旧存档结构损坏" };
+          }
+          return { ok: true, exists: false, source: "disk", diskRevision: rev, rawObj: null, rawText: null };
+        })
+        .catch(function (err) {
+          return { ok: false, exists: false, source: "disk", diskRevision: "", error: (err && err.message) || "无法读取电脑原版存档" };
+        });
+    }
+    var lsRead = readLocalStorageSafe(LEGACY_STORAGE_KEY);
+    if (!lsRead.ok) {
+      return Promise.resolve({ ok: false, exists: false, source: "local", diskRevision: "", error: "无法读取浏览器存储" });
+    }
+    if (!lsRead.value) {
+      return Promise.resolve({ ok: true, exists: false, source: "local", diskRevision: "", rawObj: null, rawText: null });
+    }
+    try {
+      var parsed = JSON.parse(lsRead.value);
+      if (isPlainObject(parsed) && isPlainObject(parsed.tasks) && isPlainObject(parsed.exams)) {
+        return Promise.resolve({ ok: true, exists: true, source: "local", diskRevision: "", rawObj: parsed, rawText: lsRead.value });
+      }
+      return Promise.resolve({ ok: false, exists: true, source: "local", diskRevision: "", error: "浏览器中的旧存档结构损坏" });
+    } catch (e) {
+      return Promise.resolve({ ok: false, exists: true, source: "local", diskRevision: "", error: "浏览器中的旧存档 JSON 无法解析" });
+    }
+  }
+
+  function readGrowthCommitMeta(storeObj) {
+    if (!storeObj) {
+      return {
+        available: false,
+        isLegacy: false,
+        id: "",
+        ownerOrGuest: "guest",
+        linkedCloudOwner: null,
+        linkedCloudPlanId: null,
+        storeEpoch: 0,
+        changeSeq: 0,
+        ackedSeq: 0,
+        dirty: false,
+        saveError: "",
+        hasConflict: false,
+        localRev: "",
+        writable: false
+      };
+    }
+    var isLegacy = !!storeObj.isLegacy;
+    var localRev = isLegacy
+      ? ((storeObj.syncMode === "disk" || storeObj.syncMode === "error") ? (storeObj.diskRevision || "") : ((storeObj.state && storeObj.state.updatedAt) || ""))
+      : ((storeObj.instance && storeObj.instance.revision) || 0);
+    var writable = isLegacy
+      ? (storeObj.syncMode === "disk" ? true : !!storeObj.localSaveOk)
+      : !!(storeObj.repo && !storeObj.repo.readOnlyUnavailable && storeObj.repo.kind !== "memory");
+    return {
+      available: !storeObj._disposed,
+      isLegacy: isLegacy,
+      id: String(storeObj.id || (isLegacy ? "legacy" : "")),
+      ownerOrGuest: isLegacy ? (storeObj.linkedCloudOwner || "guest") : (storeObj.ownerOrGuest || "guest"),
+      linkedCloudOwner: isLegacy ? (storeObj.linkedCloudOwner || null) : null,
+      linkedCloudPlanId: isLegacy ? (storeObj.linkedCloudPlanId || null) : null,
+      storeEpoch: Number(storeObj.storeEpoch) || 0,
+      changeSeq: Number(storeObj.changeSeq) || 0,
+      ackedSeq: Number(storeObj._ackedSeq) || 0,
+      dirty: !!storeObj.dirty,
+      saveError: String(storeObj.saveError || ""),
+      hasConflict: isLegacy ? !!storeObj._conflictDetected : !!storeObj.lastConflict,
+      localRev: localRev,
+      writable: writable
+    };
+  }
+
+  function flushAndConfirm(storeObj) {
+    if (!storeObj) return Promise.resolve({ ok: true });
+    var tries = 0;
+    function step() {
+      tries++;
+      if (tries > 8) {
+        return Promise.resolve({ ok: false, code: "STILL_DIRTY", message: "仍有持续修改未落盘，请稍候重试" });
+      }
+      var p = storeObj.flushNow();
+      return Promise.resolve(p).then(function (res) {
+        var stepOk = storeObj.isLegacy ? (res === true) : (res === true || !!(res && res.ok));
+        if (!stepOk) {
+          return {
+            ok: false,
+            code: (res && res.code) || (storeObj._conflictDetected ? "CONFLICT" : "PERSIST_FAILED"),
+            message: (res && res.message) || storeObj.saveError || "本机保存失败"
+          };
+        }
+        if (storeObj.dirty || (typeof storeObj.changeSeq === "number" && storeObj._ackedSeq < storeObj.changeSeq)) {
+          return step();
+        }
+        if (storeObj.saveError) {
+          return { ok: false, code: "PERSIST_FAILED", message: storeObj.saveError };
+        }
+        return {
+          ok: true,
+          id: storeObj.id,
+          localRev: storeObj.isLegacy ? (storeObj.diskRevision || storeObj.state.updatedAt) : storeObj.instance.revision,
+          seq: storeObj.changeSeq || 0
+        };
+      });
+    }
+    return step();
+  }
+
+  /* =========================================================================
    * PART 4: READ-ONLY STARTUP PROBE & RESOLUTION (Spec 3.4)
    * ========================================================================= */
 
@@ -1903,6 +2482,13 @@
         isAndroid: hasAndroidNative(),
         diskAvailable: false,
         plansApiVersion: 0,
+        accountPlansApi: 0,
+        port: 0,
+        preferredPort: 18427,
+        libraryId: "",
+        libraryIdCorrupt: false,
+        libraryIdMissingWithFiles: false,
+        growthRootTag: "",
         legacyBackendOutdated: false,
         storageUnavailable: false,
         repo: null
@@ -1962,6 +2548,13 @@
           if (h && h.ok === true && h.app === "winter-2027-workbench") {
             result.host.diskAvailable = true;
             result.host.plansApiVersion = Number(h.plansApi) || 0;
+            result.host.accountPlansApi = Number(h.accountPlansApi) || 0;
+            result.host.port = Number(h.port) || 0;
+            result.host.preferredPort = Number(h.preferredPort) || 18427;
+            result.host.libraryId = typeof h.libraryId === "string" ? h.libraryId : "";
+            result.host.libraryIdCorrupt = !!h.libraryIdCorrupt;
+            result.host.libraryIdMissingWithFiles = !!h.libraryIdMissingWithFiles;
+            result.host.growthRootTag = (typeof h.growthRootTag === "string" && /^[0-9a-f]{32}$/.test(h.growthRootTag)) ? h.growthRootTag : "";
             result.host.kind = "disk";
             if (result.host.plansApiVersion >= 1) {
               result.host.repo = createDiskRepo();
@@ -2158,6 +2751,12 @@
     var opts = options || {};
     this.id = "legacy";
     this.isLegacy = true;
+    this.storeEpoch = ++storeEpochCounter;
+    this.changeSeq = 0;
+    this._ackedSeq = 0;
+    this._lastOrigin = "edit";
+    this.linkedCloudOwner = opts.linkedCloudOwner || null;
+    this.linkedCloudPlanId = opts.linkedCloudPlanId || null;
     this.definition = getRouteBDef(opts.definition);
     this.state = opts.initialState
       ? normalizeRouteB(opts.initialState, this.definition)
@@ -2166,6 +2765,10 @@
     this.statusListeners = [];
     this.syncMode = opts.diskAvailable ? "disk" : "localStorage";
     this.diskRevision = opts.diskRevision || "";
+    this._diskExists = (typeof opts.diskExists === "boolean") ? opts.diskExists : !!this.diskRevision;
+    this._lastLocalRaw = (typeof opts.initialLocalRaw === "string" || opts.initialLocalRaw === null)
+      ? opts.initialLocalRaw
+      : (this.syncMode === "localStorage" ? readLocalStorageSafe(LEGACY_STORAGE_KEY).value : null);
     this.dirty = false;
     this.saveError = "";
     this.localSaveOk = true;
@@ -2175,6 +2778,7 @@
     this._saveQueue = Promise.resolve(true);
     this._disposed = false;
     this._conflictDetected = false;
+    this._applyingCloud = false;
 
     // Preserve local UI selection when loading from disk without triggering disk write
     if (opts.localUiState) {
@@ -2188,7 +2792,21 @@
   LegacyStore.prototype._saveLocal = function () {
     if (this._disposed) return false;
     try {
-      global.localStorage.setItem(LEGACY_STORAGE_KEY, JSON.stringify(this.state));
+      var serialized = JSON.stringify(this.state);
+      // F09: When localStorage is the authoritative store (non-disk), compare against loaded baseline before writing
+      if (this.syncMode === "localStorage") {
+        var curRaw = global.localStorage.getItem(LEGACY_STORAGE_KEY);
+        if (this._lastLocalRaw !== undefined && curRaw !== this._lastLocalRaw) {
+          this._conflictDetected = true;
+          this.localSaveOk = false;
+          this.dirty = true;
+          this.saveError = "另一个窗口已更新此浏览器中的原版存档，请先导出备份或刷新后再保存";
+          this._emitStatus();
+          return false;
+        }
+      }
+      global.localStorage.setItem(LEGACY_STORAGE_KEY, serialized);
+      this._lastLocalRaw = serialized;
       this.localSaveOk = true;
       return true;
     } catch (e) {
@@ -2237,16 +2855,32 @@
     }, 280);
   };
 
-  LegacyStore.prototype._pushDiskNow = function () {
+  LegacyStore.prototype._pushDiskNow = function (explicitOrigin) {
     var self = this;
     if (this._syncTimer) { clearTimeout(this._syncTimer); this._syncTimer = null; }
     if (!isLoopbackHost() || hasAndroidNative()) return Promise.resolve(false);
     if (this.syncMode !== "disk" && this.syncMode !== "error") return Promise.resolve(false);
 
-    var snapshotStr = JSON.stringify(this.state);
+    var reqOrigin = explicitOrigin || this._lastOrigin || "edit";
     this._saveQueue = this._saveQueue.then(function () {
+      if (self._disposed) return false;
+      var frozenSeq = self.changeSeq;
+      var frozenOrigin = reqOrigin;
+      var snapshotStr = JSON.stringify(self.state);
       var headers = { "Content-Type": "application/json; charset=utf-8" };
-      if (self.diskRevision) headers["X-Expected-State-Rev"] = self.diskRevision;
+      if (self.diskRevision) {
+        headers["X-Expected-State-Rev"] = self.diskRevision;
+      } else if (!self._diskExists) {
+        headers["X-Expected-State-Rev"] = "__absent__";
+      } else {
+        // F08: Existing disk file with unknown revision must NEVER be overwritten blindly
+        self._conflictDetected = true;
+        self.syncMode = "error";
+        self.dirty = true;
+        self.saveError = "原版磁盘版本未知，已阻止覆盖，请先导出备份或重新加载";
+        self._emitStatus();
+        return false;
+      }
       return fetch("./api/state", {
         method: "POST",
         headers: headers,
@@ -2258,18 +2892,38 @@
               self._conflictDetected = true;
               self.syncMode = "error";
               self.dirty = true;
-              self.saveError = "另一个窗口已更新原版存档，请先导出备份或重新加载";
+              self.saveError = (d && d.error) || "另一个窗口已更新原版存档，请先导出备份或重新加载";
               self._emitStatus();
               return false;
             }
             if (!res.ok) throw new Error("HTTP " + res.status);
-            if (d && typeof d.diskRevision === "string") self.diskRevision = d.diskRevision;
+            var confirmedRev = (d && typeof d.diskRevision === "string") ? d.diskRevision : self.diskRevision;
+            self.diskRevision = confirmedRev;
+            self._diskExists = true;
+            self._ackedSeq = Math.max(self._ackedSeq, frozenSeq);
             self._conflictDetected = false;
             self.syncMode = "disk";
-            self.dirty = false;
-            self.saveError = "";
-            self.lastSavedDiskAt = new Date().toISOString();
+            if (self.changeSeq === frozenSeq) {
+              self.dirty = false;
+              self.saveError = "";
+              self.lastSavedDiskAt = new Date().toISOString();
+            } else {
+              // Newer edit arrived while request was in flight: keep dirty & queue follow-up!
+              self.dirty = true;
+              self.saveError = "";
+              if (!self._syncTimer && !self._disposed) {
+                self._scheduleDiskSync();
+              }
+            }
             self._emitStatus();
+            emitLocalCommit({
+              ownerOrGuest: self.linkedCloudOwner || "guest",
+              id: self.linkedCloudPlanId || "legacy",
+              localRev: confirmedRev,
+              seq: frozenSeq,
+              origin: frozenOrigin,
+              storeEpoch: self.storeEpoch
+            });
             return true;
           });
         })
@@ -2285,8 +2939,31 @@
   };
 
   LegacyStore.prototype.flushNow = function () {
-    if (!this.dirty) return this._saveQueue;
-    if (this.syncMode === "disk" || this.syncMode === "error") return this._pushDiskNow();
+    if (this.syncMode === "disk" || this.syncMode === "error") {
+      if (!this.dirty && !this._syncTimer && this._ackedSeq >= this.changeSeq) return this._saveQueue;
+      return this._pushDiskNow();
+    }
+    if (this.dirty || this._ackedSeq < this.changeSeq) {
+      var seq = this.changeSeq;
+      var ok = this._saveLocal();
+      if (ok) {
+        this._ackedSeq = Math.max(this._ackedSeq, seq);
+        if (this.changeSeq === seq) {
+          this.dirty = false;
+          this.saveError = "";
+        }
+        this._emitStatus();
+        emitLocalCommit({
+          ownerOrGuest: this.linkedCloudOwner || "guest",
+          id: this.linkedCloudPlanId || "legacy",
+          localRev: this.state.updatedAt || "",
+          seq: seq,
+          origin: this._lastOrigin || "edit",
+          storeEpoch: this.storeEpoch
+        });
+      }
+      return Promise.resolve(ok);
+    }
     return Promise.resolve(this.localSaveOk);
   };
 
@@ -2303,23 +2980,149 @@
     if (this._syncTimer) { clearTimeout(this._syncTimer); this._syncTimer = null; }
     try {
       var body = JSON.stringify(this.state);
-      if (typeof navigator !== "undefined" && navigator.sendBeacon) {
-        navigator.sendBeacon("./api/state", new Blob([body], { type: "application/json; charset=utf-8" }));
+      var bytes = P.utf8ByteLength(body);
+      // F08/S04: Only send versioned keepalive (never headerless sendBeacon that bypasses CAS!)
+      if (bytes <= KEEPALIVE_MAX_BYTES && (this.diskRevision || !this._diskExists)) {
+        var headers = { "Content-Type": "application/json; charset=utf-8" };
+        headers["X-Expected-State-Rev"] = this.diskRevision || "__absent__";
+        fetch("./api/state", { method: "POST", headers: headers, body: body, keepalive: true }).catch(function () {});
       } else {
-        fetch("./api/state", { method: "POST", headers: { "Content-Type": "application/json; charset=utf-8" }, body: body, keepalive: true }).catch(function () {});
+        this._pushDiskNow();
       }
     } catch (e) {}
   };
 
-  LegacyStore.prototype.mutate = function (mutator) {
-    if (this._disposed) return;
+  LegacyStore.prototype.applyFromCloud = function (candidateState, expectedDiskRev, opts) {
+    var self = this;
+    var options = opts || {};
+    if (this._disposed) return Promise.reject({ code: "DISPOSED", message: "计划实例已关闭" });
+    var normalized = normalizeRouteB(candidateState, this.definition);
+    normalized.updatedAt = new Date().toISOString();
+
+    var p = this._saveQueue.then(function () {
+      if (self._disposed) throw { code: "DISPOSED", message: "计划实例已关闭" };
+      if (options.requireClean && (self.dirty || self._ackedSeq < self.changeSeq)) {
+        throw { code: "LOCAL_CHANGED", message: "本机已有新改动，取消云端应用" };
+      }
+      var entrySeq = self.changeSeq;
+      self._applyingCloud = true;
+      var finishUnlock = function () { self._applyingCloud = false; };
+      if (self.syncMode === "disk" || self.syncMode === "error") {
+        if (expectedDiskRev && self.diskRevision && expectedDiskRev !== self.diskRevision) {
+          finishUnlock();
+          throw { code: "CONFLICT", message: "电脑原版文件已变更，需重新核对" };
+        }
+        var headers = { "Content-Type": "application/json; charset=utf-8" };
+        var expRevHdr = expectedDiskRev || self.diskRevision || (!self._diskExists ? "__absent__" : "");
+        if (!expRevHdr) {
+          finishUnlock();
+          throw { code: "CONFLICT", message: "原版磁盘版本未知，无法应用云端更新" };
+        }
+        headers["X-Expected-State-Rev"] = expRevHdr;
+        var body = JSON.stringify(normalized);
+        return fetch("./api/state", { method: "POST", headers: headers, body: body })
+          .then(function (res) {
+            return res.json().catch(function () { return null; }).then(function (d) {
+              if (res.status === 409) {
+                self._conflictDetected = true;
+                self.syncMode = "error";
+                self.saveError = (d && d.error) || "另一个窗口已更新原版存档，请重新核对";
+                self._emitStatus();
+                throw { code: "CONFLICT", message: self.saveError, diskRevision: d && d.diskRevision };
+              }
+              if (!res.ok) throw { code: "PERSIST_FAILED", message: "应用云端更新到电脑失败（HTTP " + res.status + "）" };
+              var confirmedRev = (d && typeof d.diskRevision === "string") ? d.diskRevision : self.diskRevision;
+              if (self.changeSeq !== entrySeq) {
+                // Defensive: local edits somehow raced -> do not mark clean
+                self.diskRevision = confirmedRev;
+                self._diskExists = true;
+                self.dirty = true;
+                self._emitStatus();
+                throw { code: "LOCAL_CHANGED", message: "写入期间检测到本机改动，请重新核对" };
+              }
+              self.state = normalized;
+              self.diskRevision = confirmedRev;
+              self._diskExists = true;
+              self.changeSeq++;
+              self._ackedSeq = self.changeSeq;
+              self.dirty = false;
+              self.saveError = "";
+              self._conflictDetected = false;
+              self.syncMode = "disk";
+              self.lastSavedDiskAt = new Date().toISOString();
+              self._saveLocal();
+              self.emit();
+              self._emitStatus();
+              emitLocalCommit({
+                ownerOrGuest: self.linkedCloudOwner || "guest",
+                id: self.linkedCloudPlanId || "legacy",
+                localRev: confirmedRev,
+                seq: self.changeSeq,
+                origin: "cloudApply",
+                storeEpoch: self.storeEpoch
+              });
+              return { ok: true, localRev: confirmedRev };
+            });
+          }).then(function (r) { finishUnlock(); return r; }, function (err) { finishUnlock(); throw err; });
+      }
+      try {
+        self.state = normalized;
+        var localOk = self._saveLocal();
+        if (!localOk) throw { code: "PERSIST_FAILED", message: "浏览器保存失败" };
+        self.changeSeq++;
+        self._ackedSeq = self.changeSeq;
+        self.dirty = false;
+        self.saveError = "";
+        self.emit();
+        self._emitStatus();
+        emitLocalCommit({
+          ownerOrGuest: self.linkedCloudOwner || "guest",
+          id: self.linkedCloudPlanId || "legacy",
+          localRev: normalized.updatedAt,
+          seq: self.changeSeq,
+          origin: "cloudApply",
+          storeEpoch: self.storeEpoch
+        });
+        return { ok: true, localRev: normalized.updatedAt };
+      } finally {
+        finishUnlock();
+      }
+    });
+    this._saveQueue = p.then(function () { return true; }, function () { return false; });
+    return p;
+  };
+
+  LegacyStore.prototype.mutate = function (mutator, origin) {
+    if (this._disposed) return false;
+    if (this._applyingCloud) {
+      this._cloudApplyBlockedAt = Date.now();
+      this._emitStatus();
+      return false;
+    }
     mutator(this.state);
     this.state.updatedAt = new Date().toISOString();
+    this.changeSeq++;
+    this._lastOrigin = VALID_COMMIT_ORIGINS[origin] ? origin : "edit";
     this.dirty = true;
-    this._saveLocal();
-    this._scheduleDiskSync();
+    var localOk = this._saveLocal();
+    if (this.syncMode === "disk" || this.syncMode === "error") {
+      this._scheduleDiskSync();
+    } else if (localOk) {
+      this._ackedSeq = this.changeSeq;
+      this.dirty = false;
+      this.saveError = "";
+      emitLocalCommit({
+        ownerOrGuest: this.linkedCloudOwner || "guest",
+        id: this.linkedCloudPlanId || "legacy",
+        localRev: this.state.updatedAt,
+        seq: this.changeSeq,
+        origin: this._lastOrigin,
+        storeEpoch: this.storeEpoch
+      });
+    }
     this.emit();
     this._emitStatus();
+    return true;
   };
 
   LegacyStore.prototype.uiMutate = function (mutator) {
@@ -2373,10 +3176,26 @@
     try { global.localStorage.setItem(LEGACY_STORAGE_KEY + "_pre_import_bak", prevBackup); this.lastPreOpBackupOk = true; } catch (e) {}
     this.state = normalizeRouteB(normalizedState, this.definition);
     this.state.updatedAt = new Date().toISOString();
+    this.changeSeq++;
+    this._lastOrigin = "import";
     this.dirty = true;
-    this._saveLocal();
+    var ok = this._saveLocal();
     this.emit();
-    return this.syncMode === "disk" || this.syncMode === "error" ? this._pushDiskNow() : Promise.resolve(this.localSaveOk);
+    if (this.syncMode === "disk" || this.syncMode === "error") return this._pushDiskNow("import");
+    if (ok) {
+      this._ackedSeq = this.changeSeq;
+      this.dirty = false;
+      this._emitStatus();
+      emitLocalCommit({
+        ownerOrGuest: this.linkedCloudOwner || "guest",
+        id: this.linkedCloudPlanId || "legacy",
+        localRev: this.state.updatedAt,
+        seq: this.changeSeq,
+        origin: "import",
+        storeEpoch: this.storeEpoch
+      });
+    }
+    return Promise.resolve(ok);
   };
 
   LegacyStore.prototype.resetAll = function () {
@@ -2390,10 +3209,26 @@
       this.state.feishuSync.lastPullAt = prevSync.lastPullAt || "";
       this.state.feishuSync.lastPushAt = prevSync.lastPushAt || "";
     }
+    this.changeSeq++;
+    this._lastOrigin = "reset";
     this.dirty = true;
-    this._saveLocal();
+    var ok = this._saveLocal();
     this.emit();
-    return this.syncMode === "disk" || this.syncMode === "error" ? this._pushDiskNow() : Promise.resolve(this.localSaveOk);
+    if (this.syncMode === "disk" || this.syncMode === "error") return this._pushDiskNow("reset");
+    if (ok) {
+      this._ackedSeq = this.changeSeq;
+      this.dirty = false;
+      this._emitStatus();
+      emitLocalCommit({
+        ownerOrGuest: this.linkedCloudOwner || "guest",
+        id: this.linkedCloudPlanId || "legacy",
+        localRev: this.state.updatedAt,
+        seq: this.changeSeq,
+        origin: "reset",
+        storeEpoch: this.storeEpoch
+      });
+    }
+    return Promise.resolve(ok);
   };
 
   LegacyStore.prototype.dispose = function () {
@@ -2409,6 +3244,12 @@
     var opts = options || {};
     this.id = opts.instance.id;
     this.isLegacy = false;
+    this.storeEpoch = ++storeEpochCounter;
+    this.changeSeq = 0;
+    this._ackedSeq = 0;
+    this._lastOrigin = "edit";
+    this.scope = opts.scope || (opts.repo && opts.repo.isAccount ? { workspace: "account", owner: opts.repo.owner } : { workspace: "guest", owner: null });
+    this.ownerOrGuest = (this.scope.workspace === "account" && this.scope.owner) ? this.scope.owner : "guest";
     this.repo = opts.repo;
     this.compiled = opts.compiled;
     this.instance = opts.instance;
@@ -2423,7 +3264,7 @@
     this.sizeWarning = false;
     this.lastSavedAt = opts.instance.updatedAt || null;
     this._syncTimer = null;
-    this._saveQueue = Promise.resolve(true);
+    this._saveQueue = Promise.resolve({ ok: true });
     this._disposed = false;
   }
 
@@ -2475,30 +3316,70 @@
       return Promise.resolve({ ok: false, code: "UNAVAILABLE", message: this.saveError });
     }
 
+    var reqOrigin = options.origin || this._lastOrigin || "edit";
     this._saveQueue = this._saveQueue.then(function () {
+      if (self._disposed) return { ok: false, code: "DISPOSED", message: "计划已关闭" };
       var expectedRev = self.instance.revision;
+      var frozenSeq = self.changeSeq;
+      var frozenUpdatedAt = self.instance.updatedAt;
       var nextInstance = {
         instanceVersion: 1,
         id: self.instance.id,
         revision: expectedRev + 1,
         createdAt: self.instance.createdAt,
-        updatedAt: self.instance.updatedAt,
-        plan: self.instance.plan,
+        updatedAt: frozenUpdatedAt,
+        plan: JSON.parse(JSON.stringify(self.instance.plan)),
         progress: JSON.parse(JSON.stringify(self.state))
       };
 
-      return self.repo.save(nextInstance, expectedRev, options)
+      var saveOpts = Object.assign({}, options, {
+        suppressCommitEvent: true,
+        origin: reqOrigin,
+        seq: frozenSeq,
+        storeEpoch: self.storeEpoch
+      });
+
+      return self.repo.save(nextInstance, expectedRev, saveOpts)
         .then(function (res) {
           self.instance.revision = res.revision;
-          self.instance.updatedAt = nextInstance.updatedAt;
-          self.dirty = false;
-          self.saveError = "";
-          self.lastConflict = null;
+          self._ackedSeq = Math.max(self._ackedSeq, frozenSeq);
           self.sizeWarning = (res.byteLen || 0) >= WARN_INSTANCE_BYTES;
-          self.lastSavedAt = new Date().toISOString();
+          if (self.changeSeq === frozenSeq) {
+            self.instance.updatedAt = frozenUpdatedAt;
+            self.dirty = false;
+            self.saveError = "";
+            self.lastConflict = null;
+            self.lastSavedAt = new Date().toISOString();
+          } else {
+            // Newer edit arrived while previous save was in flight: keep dirty & schedule follow-up!
+            self.dirty = true;
+            self.saveError = "";
+            self.lastConflict = null;
+            if (!self._syncTimer && !self._disposed) {
+              self._scheduleSave();
+            }
+          }
           self._emitStatus();
-          broadcastPlanChanged(self.id, res.revision);
-          return { ok: true, id: res.id, revision: res.revision };
+          emitLocalCommit({
+            ownerOrGuest: self.ownerOrGuest,
+            id: self.id,
+            localRev: res.revision,
+            seq: frozenSeq,
+            origin: reqOrigin,
+            storeEpoch: self.storeEpoch
+          });
+          if (self.scope.workspace === "account" && self.scope.owner) {
+            broadcastAccountChange({
+              kind: "plan_saved",
+              owner: self.scope.owner,
+              planId: self.id,
+              localRev: res.revision,
+              generation: self.storeEpoch
+            });
+          } else {
+            broadcastPlanChanged(self.id, res.revision);
+          }
+          return { ok: true, id: res.id, revision: res.revision, seq: frozenSeq };
         })
         .catch(function (err) {
           var code = (err && err.code) || "PERSIST_FAILED";
@@ -2514,7 +3395,7 @@
   };
 
   InstanceStore.prototype.flushNow = function () {
-    if (!this.dirty) return this._saveQueue;
+    if (!this.dirty && !this._syncTimer && this._ackedSeq >= this.changeSeq) return this._saveQueue;
     return this._persistNow();
   };
 
@@ -2523,8 +3404,8 @@
   };
 
   InstanceStore.prototype.flushOnUnload = function () {
-    // Spec 3.4: Never sendBeacon generic progress to /api/state!
-    if (this._disposed || !this.dirty) return;
+    // Spec 1.4 #5: Never cancel IDB debounce and silently drop writes!
+    if (this._disposed || (!this.dirty && !this._syncTimer)) return;
     if (this._syncTimer) { clearTimeout(this._syncTimer); this._syncTimer = null; }
     if (this.repo.kind === "disk") {
       try {
@@ -2537,27 +3418,124 @@
           plan: this.instance.plan,
           progress: this.state
         };
-        fetch("./api/plans/" + this.instance.id, {
-          method: "POST",
-          headers: { "Content-Type": "application/json; charset=utf-8" },
-          body: JSON.stringify({ expectedRevision: this.instance.revision, instance: nextInstance }),
-          keepalive: true
-        }).catch(function () {});
+        var body = JSON.stringify({ expectedRevision: this.instance.revision, instance: nextInstance });
+        var targetUrl = typeof this.repo.writeUrl === "function" ? this.repo.writeUrl(this.instance.id) : ("./api/plans/" + this.instance.id);
+        if (P.utf8ByteLength(body) <= KEEPALIVE_MAX_BYTES) {
+          fetch(targetUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+            body: body,
+            keepalive: true
+          }).catch(function () {});
+        } else {
+          this._persistNow();
+        }
       } catch (e) {}
-    } else if (this.repo.kind === "localStorage") {
+    } else if (this.repo.kind === "idb" || this.repo.kind === "localStorage") {
       this._persistNow();
     }
   };
 
-  InstanceStore.prototype.mutate = function (mutator) {
-    if (this._disposed) return;
+  InstanceStore.prototype.applyFromCloud = function (nextPlan, nextCompiled, nextProgress, expectedLocalRev, opts) {
+    var self = this;
+    var options = opts || {};
+    if (this._disposed) return Promise.reject({ code: "DISPOSED", message: "计划实例已关闭" });
+    if (this._syncTimer) { clearTimeout(this._syncTimer); this._syncTimer = null; }
+
+    var p = this._saveQueue.then(function () {
+      if (self._disposed) throw { code: "DISPOSED", message: "计划实例已关闭" };
+      if (options.requireClean && (self.dirty || self._ackedSeq < self.changeSeq)) {
+        throw { code: "LOCAL_CHANGED", message: "本机已有新改动，取消云端应用" };
+      }
+      if (expectedLocalRev !== self.instance.revision) {
+        throw { code: "CONFLICT", message: "本机计划版本已变化，需重新核对", currentRevision: self.instance.revision };
+      }
+      var entrySeq = self.changeSeq;
+      self._applyingCloud = true;
+      var finishUnlock = function () { self._applyingCloud = false; };
+      var now = new Date().toISOString();
+      var nextInstance = {
+        instanceVersion: 1,
+        id: self.instance.id,
+        revision: expectedLocalRev + 1,
+        createdAt: self.instance.createdAt,
+        updatedAt: now,
+        plan: JSON.parse(JSON.stringify(nextPlan)),
+        progress: JSON.parse(JSON.stringify(nextProgress))
+      };
+      return self.repo.save(nextInstance, expectedLocalRev, {
+        origin: "cloudApply",
+        suppressCommitEvent: true,
+        storeEpoch: self.storeEpoch
+      }).then(function (res) {
+        if (self.changeSeq !== entrySeq) {
+          self.dirty = true;
+          self._emitStatus();
+          throw { code: "LOCAL_CHANGED", message: "写入期间检测到本机改动，请重新核对" };
+        }
+        self.instance = nextInstance;
+        self.instance.revision = res.revision;
+        self.compiled = nextCompiled;
+        self.state = nextInstance.progress;
+        self.orphans = options.orphans || [];
+        self.changeSeq++;
+        self._ackedSeq = self.changeSeq;
+        self.dirty = false;
+        self.saveError = "";
+        self.lastConflict = null;
+        self.sizeWarning = (res.byteLen || 0) >= WARN_INSTANCE_BYTES;
+        self.lastSavedAt = now;
+        finishUnlock();
+        self.emit();
+        self._emitStatus();
+        emitLocalCommit({
+          ownerOrGuest: self.ownerOrGuest,
+          id: self.id,
+          localRev: res.revision,
+          seq: self.changeSeq,
+          origin: "cloudApply",
+          storeEpoch: self.storeEpoch
+        });
+        if (self.scope.workspace === "account" && self.scope.owner) {
+          broadcastAccountChange({
+            kind: "plan_saved",
+            owner: self.scope.owner,
+            planId: self.id,
+            localRev: res.revision,
+            generation: self.storeEpoch
+          });
+        } else {
+          broadcastPlanChanged(self.id, res.revision);
+        }
+        return { ok: true, id: self.id, revision: res.revision };
+      }, function (err) {
+        finishUnlock();
+        throw err;
+      });
+    });
+    this._saveQueue = p.then(function (r) { return r; }, function (err) {
+      return { ok: false, code: (err && err.code) || "PERSIST_FAILED", message: (err && err.message) || "应用云端更新失败" };
+    });
+    return p;
+  };
+
+  InstanceStore.prototype.mutate = function (mutator, origin) {
+    if (this._disposed) return false;
+    if (this._applyingCloud) {
+      this._cloudApplyBlockedAt = Date.now();
+      this._emitStatus();
+      return false;
+    }
     mutator(this.state);
     this.instance.updatedAt = new Date().toISOString();
     if (this.compiled.mode === "builtin") this.state.updatedAt = this.instance.updatedAt;
+    this.changeSeq++;
+    this._lastOrigin = VALID_COMMIT_ORIGINS[origin] ? origin : "edit";
     this.dirty = true;
     this._scheduleSave();
     this.emit();
     this._emitStatus();
+    return true;
   };
 
   InstanceStore.prototype.uiMutate = function (mutator) {
@@ -2566,13 +3544,78 @@
     this.emit();
   };
 
+  // F02 #3: Save candidate plan definition through serialized version queue BEFORE mutating in-memory instance/compiled!
   InstanceStore.prototype.updatePlanDefinition = function (newValidatedPlan, newCompiled) {
-    this.instance.plan = newValidatedPlan;
-    this.compiled = newCompiled;
-    this.instance.updatedAt = new Date().toISOString();
-    this.dirty = true;
-    this.emit();
-    return this._persistNow();
+    var self = this;
+    if (this._disposed) return Promise.resolve({ ok: false, code: "DISPOSED", message: "计划已关闭" });
+    if (this._syncTimer) { clearTimeout(this._syncTimer); this._syncTimer = null; }
+    var candidatePlan = JSON.parse(JSON.stringify(newValidatedPlan));
+
+    var p = this._saveQueue.then(function () {
+      if (self._disposed) return { ok: false, code: "DISPOSED", message: "计划已关闭" };
+      var expectedRev = self.instance.revision;
+      var now = new Date().toISOString();
+      var nextSeq = self.changeSeq + 1;
+      var nextInstance = {
+        instanceVersion: 1,
+        id: self.instance.id,
+        revision: expectedRev + 1,
+        createdAt: self.instance.createdAt,
+        updatedAt: now,
+        plan: candidatePlan,
+        progress: JSON.parse(JSON.stringify(self.state))
+      };
+      return self.repo.save(nextInstance, expectedRev, {
+        suppressCommitEvent: true,
+        origin: "edit",
+        seq: nextSeq,
+        storeEpoch: self.storeEpoch
+      }).then(function (res) {
+        self.instance = nextInstance;
+        self.instance.revision = res.revision;
+        self.compiled = newCompiled;
+        self.state = nextInstance.progress;
+        self.changeSeq = nextSeq;
+        self._ackedSeq = Math.max(self._ackedSeq, nextSeq);
+        self._lastOrigin = "edit";
+        self.dirty = false;
+        self.saveError = "";
+        self.lastConflict = null;
+        self.sizeWarning = (res.byteLen || 0) >= WARN_INSTANCE_BYTES;
+        self.lastSavedAt = now;
+        self.emit();
+        self._emitStatus();
+        emitLocalCommit({
+          ownerOrGuest: self.ownerOrGuest,
+          id: self.id,
+          localRev: res.revision,
+          seq: nextSeq,
+          origin: "edit",
+          storeEpoch: self.storeEpoch
+        });
+        if (self.scope.workspace === "account" && self.scope.owner) {
+          broadcastAccountChange({
+            kind: "plan_saved",
+            owner: self.scope.owner,
+            planId: self.id,
+            localRev: res.revision,
+            generation: self.storeEpoch
+          });
+        } else {
+          broadcastPlanChanged(self.id, res.revision);
+        }
+        return { ok: true, id: res.id, revision: res.revision, seq: nextSeq };
+      }).catch(function (err) {
+        var code = (err && err.code) || "PERSIST_FAILED";
+        var msg = (err && err.message) || "保存失败，原计划保持不变";
+        if (code === "CONFLICT") self.lastConflict = err;
+        self._emitStatus();
+        return { ok: false, code: code, message: msg, currentRevision: err && err.currentRevision };
+      });
+    });
+
+    this._saveQueue = p.then(function (r) { return r; }, function () { return { ok: false }; });
+    return p;
   };
 
   InstanceStore.prototype.exportBackupJson = function () {
@@ -2601,9 +3644,11 @@
     this.instance.progress = fresh;
     this.instance.updatedAt = new Date().toISOString();
     this.orphans = [];
+    this.changeSeq++;
+    this._lastOrigin = "reset";
     this.dirty = true;
     this.emit();
-    return this._persistNow({ savePreResetBackup: true });
+    return this._persistNow({ savePreResetBackup: true, origin: "reset" });
   };
 
   InstanceStore.prototype.dispose = function () {
@@ -2616,9 +3661,11 @@
   /* ---------- Cross-Tab BroadcastChannel Hint (Spec 3.4 #6) ---------- */
 
   var planChannel = null;
+  var accountChannel = null;
   try {
     if (typeof global.BroadcastChannel === "function") {
       planChannel = new global.BroadcastChannel("winter2027_plans_sync_v1");
+      accountChannel = new global.BroadcastChannel("winter2027_account_changes_v1");
     }
   } catch (e) {}
 
@@ -2634,6 +3681,29 @@
     };
     planChannel.addEventListener("message", handler);
     return function () { planChannel.removeEventListener("message", handler); };
+  }
+
+  function broadcastAccountChange(msg) {
+    if (!accountChannel || !msg) return;
+    // Strictly send minimal metadata only — never tokens, emails, or plan content!
+    try {
+      accountChannel.postMessage({
+        kind: String(msg.kind || ""),
+        owner: msg.owner ? String(msg.owner) : "",
+        planId: msg.planId ? String(msg.planId) : "",
+        localRev: msg.localRev != null ? msg.localRev : null,
+        generation: Number(msg.generation) || 0
+      });
+    } catch (e) {}
+  }
+
+  function onAccountChange(cb) {
+    if (!accountChannel || typeof cb !== "function") return function () {};
+    var handler = function (ev) {
+      if (ev && ev.data && typeof ev.data.kind === "string") cb(ev.data);
+    };
+    accountChannel.addEventListener("message", handler);
+    return function () { accountChannel.removeEventListener("message", handler); };
   }
 
   /* ---------- File Classifier & New Instance Builder (Spec 3.5) ---------- */
@@ -2781,6 +3851,501 @@
     return new LegacyStore(opts || {});
   }
 
+  /* =========================================================================
+   * User Profile Independent Storage & Strict Validation (CODEX_PROFILE_SPEC)
+   * ========================================================================= */
+
+  var profileStorageState = {
+    mode: "unknown", // "unknown" | "idb" | "ls"
+    db: null,
+    openPromise: null
+  };
+
+  function readU16BE(b, o) { return (b[o] << 8) | b[o + 1]; }
+  function readU16LE(b, o) { return b[o] | (b[o + 1] << 8); }
+  function readU32BE(b, o) { return (((b[o] << 24) >>> 0) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0; }
+  function ascii4(b, o) { return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]); }
+
+  function detectImageMagic(bytes) {
+    if (!bytes || bytes.length < 12) return "";
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+    if (
+      bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+      bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+    ) return "image/png";
+    if (ascii4(bytes, 0) === "RIFF" && ascii4(bytes, 8) === "WEBP") return "image/webp";
+    if (bytes.length >= 6) {
+      var g6 = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]);
+      if (g6 === "GIF87a" || g6 === "GIF89a") return "image/gif";
+    }
+    // Detect text-based SVG / XML disguised as image
+    var headStr = "";
+    var lim = Math.min(bytes.length, 256);
+    for (var i = 0; i < lim; i++) headStr += String.fromCharCode(bytes[i]);
+    if (/^\s*(?:<\?xml|<!doctype\s+svg|<svg[\s>])/i.test(headStr)) return "image/svg+xml";
+    return "";
+  }
+
+  function inspectImageBinaryHeader(bytes, declaredMime) {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 12) {
+      return { ok: false, code: "UNREADABLE", error: "读不到图片，请重选。" };
+    }
+    var detected = detectImageMagic(bytes);
+    if (detected === "image/gif") {
+      return { ok: false, code: "GIF_FORBIDDEN", error: "不支持 GIF 动图，请选择静态 JPG、PNG 或 WebP 图片。" };
+    }
+    if (detected === "image/svg+xml") {
+      return { ok: false, code: "SVG_FORBIDDEN", error: "不支持 SVG 矢量图，请选择 JPG、PNG 或 WebP 图片。" };
+    }
+    if (detected !== "image/jpeg" && detected !== "image/png" && detected !== "image/webp") {
+      return { ok: false, code: "UNSUPPORTED_FORMAT", error: "仅支持 JPG、PNG 或静态 WebP 图片。" };
+    }
+    var decl = String(declaredMime || "").trim().toLowerCase();
+    if (decl === "image/jpg") decl = "image/jpeg";
+    if (decl && decl !== detected) {
+      return { ok: false, code: "MIME_MISMATCH", error: "图片内容与文件格式不一致，请换一张正常导出的图片。" };
+    }
+
+    var w = 0, h = 0, animated = false;
+    if (detected === "image/png") {
+      if (bytes.length < 24 || ascii4(bytes, 12) !== "IHDR") {
+        return { ok: false, code: "BAD_HEADER", error: "读不到图片尺寸，请换一张图片。" };
+      }
+      w = readU32BE(bytes, 16);
+      h = readU32BE(bytes, 20);
+      // Scan chunks in header buffer for APNG acTL chunk before IDAT
+      var offP = 8;
+      while (offP + 12 <= bytes.length) {
+        var cLen = readU32BE(bytes, offP);
+        var cType = ascii4(bytes, offP + 4);
+        if (cType === "acTL") { animated = true; break; }
+        if (cType === "IDAT" || cType === "IEND") break;
+        if (cLen > bytes.length || offP + 12 + cLen > bytes.length) break;
+        offP += 12 + cLen;
+      }
+    } else if (detected === "image/webp") {
+      if (bytes.length < 30) {
+        return { ok: false, code: "BAD_HEADER", error: "读不到图片尺寸，请换一张图片。" };
+      }
+      var chunk = ascii4(bytes, 12);
+      if (chunk === "VP8X") {
+        var flags = bytes[20];
+        if (flags & 0x02) animated = true;
+        w = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+        h = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      } else if (chunk === "VP8 " && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+        w = readU16LE(bytes, 26) & 0x3fff;
+        h = readU16LE(bytes, 28) & 0x3fff;
+      } else if (chunk === "VP8L" && bytes.length >= 25 && bytes[20] === 0x2f) {
+        var b0 = bytes[21], b1 = bytes[22], b2 = bytes[23], b3 = bytes[24];
+        w = 1 + (((b1 & 0x3f) << 8) | b0);
+        h = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+      }
+    } else if (detected === "image/jpeg") {
+      var off = 2;
+      while (off + 4 <= bytes.length) {
+        while (off < bytes.length && bytes[off] === 0xff) off++;
+        if (off >= bytes.length) break;
+        var marker = bytes[off++];
+        if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+        if (marker === 0xd9 || marker === 0xda) break;
+        if (off + 2 > bytes.length) break;
+        var segLen = readU16BE(bytes, off);
+        if (segLen < 2 || off + segLen > bytes.length) break;
+        var isSof = (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf);
+        if (isSof && segLen >= 7) {
+          h = readU16BE(bytes, off + 3);
+          w = readU16BE(bytes, off + 5);
+          break;
+        }
+        off += segLen;
+      }
+    }
+
+    if (animated) {
+      return { ok: false, code: "ANIMATED_FORBIDDEN", error: "不支持动态图片，请选择静态 JPG、PNG 或 WebP 图片。" };
+    }
+    if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) {
+      return { ok: false, code: "BAD_DIMENSIONS", error: "无法读取可靠的图片尺寸，请换一张图片。" };
+    }
+    return { ok: true, mime: detected, width: w, height: h };
+  }
+
+  function decodeBase64ToBytes(b64) {
+    try {
+      var bin = global.atob(b64);
+      var out = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function validateAvatarDataUrl(rawUrl) {
+    if (rawUrl === "") return { ok: true, avatarDataUrl: "" };
+    if (typeof rawUrl !== "string") return { ok: false, code: "INVALID_AVATAR", error: "头像格式无效。" };
+    if (rawUrl.length > 39300) return { ok: false, code: "AVATAR_TOO_LARGE", error: "头像体积超出限制。" };
+    var m = rawUrl.match(PROFILE_AVATAR_DATA_RE);
+    if (!m) return { ok: false, code: "INVALID_AVATAR_PREFIX", error: "头像必须是压缩后的 WebP 或 JPEG 小图。" };
+    var expectedMime = m[1] === "webp" ? "image/webp" : "image/jpeg";
+    var bytes = decodeBase64ToBytes(m[2]);
+    if (!bytes || bytes.length === 0 || bytes.length > PROFILE_MAX_AVATAR_BLOB_BYTES) {
+      return { ok: false, code: "AVATAR_BLOB_TOO_LARGE", error: "头像体积超过 29,400 字节上限。" };
+    }
+    var hdr = inspectImageBinaryHeader(bytes, expectedMime);
+    if (!hdr.ok) return { ok: false, code: hdr.code, error: "头像图像校验未通过。" };
+    if (hdr.width !== hdr.height || (hdr.width !== 192 && hdr.width !== 160)) {
+      return { ok: false, code: "AVATAR_BAD_DIM", error: "头像尺寸必须为 192×192 或 160×160 方图。" };
+    }
+    return { ok: true, avatarDataUrl: rawUrl, width: hdr.width, bytes: bytes.length, mime: expectedMime };
+  }
+
+  function normalizeProfileDisplayName(rawName, opts) {
+    var o = opts || {};
+    if (typeof rawName !== "string") {
+      return { ok: false, code: "INVALID_NAME", error: "用户名格式无效。" };
+    }
+    var nfc = typeof rawName.normalize === "function" ? rawName.normalize("NFC") : rawName;
+    if (PROFILE_FORBIDDEN_RE.test(nfc)) {
+      return { ok: false, code: "FORBIDDEN_CHARS", error: "用户名不能包含换行、控制字符或隐藏方向符。" };
+    }
+    var trimmed = nfc.trim();
+    if (rawName.length > 0 && trimmed.length === 0) {
+      return { ok: false, code: "WHITESPACE_ONLY", error: "用户名不能全是空格。" };
+    }
+    var cpLen = Array.from(trimmed).length;
+    if (cpLen > PROFILE_NAME_MAX_CP) {
+      return { ok: false, code: "NAME_TOO_LONG", error: "用户名最多 " + PROFILE_NAME_MAX_CP + " 个字。" };
+    }
+    if (o.hadName && trimmed === "") {
+      return { ok: false, code: "EMPTY_NAME", error: "已有用户名不能为空，请输入 1–20 个字。" };
+    }
+    if (o.requireNonEmptyName && trimmed === "") {
+      return { ok: false, code: "EMPTY_NAME", error: "请输入 1–20 个字的用户名。" };
+    }
+    return { ok: true, displayName: trimmed, codePoints: cpLen };
+  }
+
+  function validateUserProfile(rawProfile, opts) {
+    var o = opts || {};
+    if (!isPlainObject(rawProfile)) {
+      return { ok: false, code: "INVALID_PROFILE", error: "个人资料格式无效。" };
+    }
+    if (o.strictKeys) {
+      var ks = Object.keys(rawProfile);
+      for (var i = 0; i < ks.length; i++) {
+        if (ks[i] !== "displayName" && ks[i] !== "avatarDataUrl" && ks[i] !== "updatedAt") {
+          return { ok: false, code: "UNEXPECTED_KEY", error: "个人资料包含不支持的字段：" + ks[i] };
+        }
+      }
+    }
+    var nameChk = normalizeProfileDisplayName(typeof rawProfile.displayName === "string" ? rawProfile.displayName : "", o);
+    if (!nameChk.ok) return nameChk;
+
+    var rawAv = typeof rawProfile.avatarDataUrl === "string" ? rawProfile.avatarDataUrl : "";
+    var avChk = validateAvatarDataUrl(rawAv);
+    var avatarCorrupt = false;
+    var finalAvatar = "";
+    if (!avChk.ok) {
+      if (o.lenientAvatarFallback) {
+        avatarCorrupt = true;
+        finalAvatar = "";
+      } else {
+        return avChk;
+      }
+    } else {
+      finalAvatar = avChk.avatarDataUrl;
+    }
+
+    var rawTs = typeof rawProfile.updatedAt === "string" ? rawProfile.updatedAt.trim() : "";
+    var updatedAt = (rawTs && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(rawTs) && Number.isFinite(Date.parse(rawTs)))
+      ? rawTs
+      : new Date().toISOString();
+
+    var clean = {
+      displayName: nameChk.displayName,
+      avatarDataUrl: finalAvatar,
+      updatedAt: updatedAt
+    };
+    var jsonBytes = P.utf8ByteLength(JSON.stringify(clean));
+    if (jsonBytes > PROFILE_MAX_JSON_BYTES) {
+      return { ok: false, code: "PROFILE_TOO_LARGE", error: "个人资料体积超过 40,000 字节上限，请换一张更简单的头像。" };
+    }
+    return { ok: true, profile: clean, jsonBytes: jsonBytes, avatarCorrupt: avatarCorrupt };
+  }
+
+  function normalizeProfileKeyTuple(keyTuple) {
+    if (!Array.isArray(keyTuple) || keyTuple.length !== 3) return null;
+    var a = String(keyTuple[0] || "").trim();
+    var b = String(keyTuple[1] || "").trim();
+    var c = String(keyTuple[2] || "").trim();
+    if (!a || (b !== "guest" && b !== "account") || !c) return null;
+    return JSON.stringify([a, b, c]);
+  }
+
+  function ensureProfileStorageMode() {
+    if (profileStorageState.mode === "idb" && profileStorageState.db) {
+      return Promise.resolve("idb");
+    }
+    if (profileStorageState.mode === "ls") {
+      return Promise.resolve("ls");
+    }
+    if (profileStorageState.openPromise) {
+      return profileStorageState.openPromise;
+    }
+    if (typeof global.indexedDB === "undefined" || !global.indexedDB || typeof global.indexedDB.open !== "function") {
+      profileStorageState.mode = "ls";
+      return Promise.resolve("ls");
+    }
+    profileStorageState.openPromise = new Promise(function (resolve, reject) {
+      var req;
+      try {
+        req = global.indexedDB.open(PROFILE_IDB_NAME, PROFILE_IDB_VERSION);
+      } catch (e) {
+        profileStorageState.openPromise = null;
+        profileStorageState.mode = "ls";
+        resolve("ls");
+        return;
+      }
+      req.onupgradeneeded = function () {
+        var db = req.result;
+        if (!db.objectStoreNames.contains(PROFILE_IDB_STORE)) {
+          db.createObjectStore(PROFILE_IDB_STORE, { keyPath: "k" });
+        }
+      };
+      req.onsuccess = function () {
+        profileStorageState.db = req.result;
+        profileStorageState.mode = "idb";
+        profileStorageState.openPromise = null;
+        profileStorageState.db.onclose = function () { profileStorageState.db = null; };
+        resolve("idb");
+      };
+      req.onerror = function () {
+        var err = req.error;
+        profileStorageState.openPromise = null;
+        var name = err && err.name ? String(err.name) : "";
+        if (name === "SecurityError" || name === "NotSupportedError" || name === "InvalidStateError") {
+          profileStorageState.mode = "ls";
+          resolve("ls");
+          return;
+        }
+        reject(err || new Error("PROFILE_IDB_OPEN_FAILED"));
+      };
+    });
+    return profileStorageState.openPromise;
+  }
+
+  function readUserProfile(keyTuple) {
+    var kStr = normalizeProfileKeyTuple(keyTuple);
+    if (!kStr) return Promise.resolve({ ok: false, code: "INVALID_KEY", error: "资料作用域键无效。" });
+    return ensureProfileStorageMode().then(function (mode) {
+      if (mode === "ls") {
+        try {
+          var raw = global.localStorage ? global.localStorage.getItem(PROFILE_LS_PREFIX + kStr) : null;
+          if (!raw) return { ok: true, exists: false, row: null };
+          var parsed = JSON.parse(raw);
+          if (!isPlainObject(parsed) || !isPlainObject(parsed.profile)) {
+            return { ok: true, exists: false, row: null, corrupt: true };
+          }
+          var vLs = validateUserProfile(parsed.profile, { lenientAvatarFallback: true });
+          if (!vLs.ok) return { ok: true, exists: false, row: null, corrupt: true };
+          return {
+            ok: true,
+            exists: true,
+            avatarCorrupt: vLs.avatarCorrupt,
+            row: {
+              profile: vLs.profile,
+              localRev: Number.isInteger(parsed.localRev) && parsed.localRev >= 0 ? parsed.localRev : 0,
+              baseRev: Number.isInteger(parsed.baseRev) && parsed.baseRev >= 0 ? parsed.baseRev : 0,
+              dirty: !!parsed.dirty
+            }
+          };
+        } catch (e) {
+          return { ok: false, code: "LS_READ_FAILED", error: "读取本机个人资料失败。" };
+        }
+      }
+      return new Promise(function (resolve) {
+        try {
+          var tx = profileStorageState.db.transaction([PROFILE_IDB_STORE], "readonly");
+          var st = tx.objectStore(PROFILE_IDB_STORE);
+          var req = st.get(kStr);
+          req.onsuccess = function () {
+            var rec = req.result;
+            if (!rec || !isPlainObject(rec.profile)) {
+              resolve({ ok: true, exists: false, row: null });
+              return;
+            }
+            var vIdb = validateUserProfile(rec.profile, { lenientAvatarFallback: true });
+            if (!vIdb.ok) {
+              resolve({ ok: true, exists: false, row: null, corrupt: true });
+              return;
+            }
+            resolve({
+              ok: true,
+              exists: true,
+              avatarCorrupt: vIdb.avatarCorrupt,
+              row: {
+                profile: vIdb.profile,
+                localRev: Number.isInteger(rec.localRev) && rec.localRev >= 0 ? rec.localRev : 0,
+                baseRev: Number.isInteger(rec.baseRev) && rec.baseRev >= 0 ? rec.baseRev : 0,
+                dirty: !!rec.dirty
+              }
+            });
+          };
+          req.onerror = function () {
+            resolve({ ok: false, code: "IDB_READ_FAILED", error: "读取本机个人资料失败。" });
+          };
+        } catch (e) {
+          resolve({ ok: false, code: "IDB_READ_FAILED", error: "读取本机个人资料失败。" });
+        }
+      });
+    }).catch(function () {
+      return { ok: false, code: "STORAGE_UNAVAILABLE", error: "本机资料存储暂不可用。" };
+    });
+  }
+
+  function saveUserProfile(keyTuple, row, opts) {
+    var options = opts || {};
+    var kStr = normalizeProfileKeyTuple(keyTuple);
+    if (!kStr) return Promise.resolve({ ok: false, code: "INVALID_KEY", error: "资料作用域键无效。" });
+    if (!isPlainObject(row) || !isPlainObject(row.profile)) {
+      return Promise.resolve({ ok: false, code: "INVALID_ROW", error: "资料记录格式无效。" });
+    }
+    var v = validateUserProfile(row.profile, Object.assign({ strictKeys: true }, options));
+    if (!v.ok) return Promise.resolve(v);
+
+    var targetRecord = {
+      k: kStr,
+      profile: v.profile,
+      localRev: Number.isInteger(row.localRev) && row.localRev >= 0 ? row.localRev : 1,
+      baseRev: Number.isInteger(row.baseRev) && row.baseRev >= 0 ? row.baseRev : 0,
+      dirty: !!row.dirty
+    };
+
+    function computeNextWithCas(existingRec) {
+      var curRow = (existingRec && isPlainObject(existingRec.profile)) ? {
+        profile: existingRec.profile,
+        localRev: Number.isInteger(existingRec.localRev) && existingRec.localRev >= 0 ? existingRec.localRev : 0,
+        baseRev: Number.isInteger(existingRec.baseRev) && existingRec.baseRev >= 0 ? existingRec.baseRev : 0,
+        dirty: !!existingRec.dirty
+      } : null;
+      var curLocalRev = curRow ? curRow.localRev : 0;
+
+      // F05: Remote ack advancing baseRev must NEVER clobber newer local edits!
+      if (options.remoteAckAdvanceOnly && isPlainObject(options.remoteAckAdvanceOnly)) {
+        var ackExpRev = options.remoteAckAdvanceOnly.expectedLocalRev;
+        var ackNewBase = Number(options.remoteAckAdvanceOnly.newBaseRev) || 0;
+        if (curRow && curLocalRev > ackExpRev) {
+          return {
+            ok: true,
+            advancedOnly: true,
+            record: {
+              k: kStr,
+              profile: curRow.profile,
+              localRev: curRow.localRev,
+              baseRev: Math.max(curRow.baseRev || 0, ackNewBase),
+              dirty: true
+            }
+          };
+        }
+        if (curLocalRev !== ackExpRev) {
+          return { ok: false, code: "REV_MISMATCH", error: "本机资料版本已变化，请重读。", currentRow: curRow };
+        }
+      } else if (typeof options.expectedLocalRev === "number") {
+        if (curLocalRev !== options.expectedLocalRev) {
+          return { ok: false, code: "REV_MISMATCH", error: "另一个窗口或同步任务已更新本机资料，请重新打开确认。", currentRow: curRow };
+        }
+      }
+      if (typeof options.expectedBaseRev === "number" && (curRow ? curRow.baseRev : 0) !== options.expectedBaseRev) {
+        return { ok: false, code: "BASE_REV_MISMATCH", error: "云端基线版本已变化，请重新核对。", currentRow: curRow };
+      }
+      if (typeof options.expectedDirty === "boolean" && !!(curRow && curRow.dirty) !== options.expectedDirty) {
+        return { ok: false, code: "DIRTY_MISMATCH", error: "本机资料待同步状态已变化，请重新核对。", currentRow: curRow };
+      }
+      return { ok: true, advancedOnly: false, record: targetRecord };
+    }
+
+    return ensureProfileStorageMode().then(function (mode) {
+      if (mode === "ls") {
+        var lsWork = function () {
+          try {
+            if (!global.localStorage) return { ok: false, code: "STORAGE_UNAVAILABLE", error: "浏览器存储不可用，资料未保存。" };
+            var rawOld = global.localStorage.getItem(PROFILE_LS_PREFIX + kStr);
+            var parsedOld = null;
+            if (rawOld) {
+              try { parsedOld = JSON.parse(rawOld); } catch (e) { parsedOld = null; }
+            }
+            var decision = computeNextWithCas(parsedOld);
+            if (!decision.ok) return decision;
+            var rec = decision.record;
+            global.localStorage.setItem(PROFILE_LS_PREFIX + kStr, JSON.stringify({
+              profile: rec.profile,
+              localRev: rec.localRev,
+              baseRev: rec.baseRev,
+              dirty: rec.dirty
+            }));
+            return {
+              ok: true,
+              advancedOnly: !!decision.advancedOnly,
+              row: { profile: rec.profile, localRev: rec.localRev, baseRev: rec.baseRev, dirty: rec.dirty }
+            };
+          } catch (e) {
+            return { ok: false, code: "QUOTA_OR_WRITE_FAILED", error: "存储空间不足或写入受限，个人资料未保存。" };
+          }
+        };
+        if (global.navigator && global.navigator.locks && typeof global.navigator.locks.request === "function") {
+          return global.navigator.locks.request("winter2027_profile_ls_" + kStr, lsWork);
+        }
+        return Promise.resolve().then(lsWork);
+      }
+      // Once IDB is active, NEVER open a fallback localStorage copy on write error!
+      // F05: Re-read current key inside the SAME readwrite transaction and verify expected versions.
+      return new Promise(function (resolve) {
+        try {
+          var tx = profileStorageState.db.transaction([PROFILE_IDB_STORE], "readwrite");
+          var st = tx.objectStore(PROFILE_IDB_STORE);
+          var casFail = null;
+          var writtenRec = null;
+          var advancedOnly = false;
+          var getReq = st.get(kStr);
+          getReq.onsuccess = function () {
+            var decision = computeNextWithCas(getReq.result || null);
+            if (!decision.ok) {
+              casFail = decision;
+              try { tx.abort(); } catch (e) {}
+              return;
+            }
+            writtenRec = decision.record;
+            advancedOnly = !!decision.advancedOnly;
+            st.put(writtenRec);
+          };
+          tx.oncomplete = function () {
+            if (!writtenRec) {
+              resolve(casFail || { ok: false, code: "IDB_WRITE_FAILED", error: "写入本机资料失败，原资料已保留。" });
+              return;
+            }
+            resolve({
+              ok: true,
+              advancedOnly: advancedOnly,
+              row: { profile: writtenRec.profile, localRev: writtenRec.localRev, baseRev: writtenRec.baseRev, dirty: writtenRec.dirty }
+            });
+          };
+          tx.onerror = function () {
+            resolve(casFail || { ok: false, code: "IDB_WRITE_FAILED", error: "写入本机资料失败（可能空间不足），原资料已保留。" });
+          };
+          tx.onabort = function () {
+            resolve(casFail || { ok: false, code: "IDB_ABORTED", error: "写入本机资料已中止（可能空间不足），原资料已保留。" });
+          };
+        } catch (e) {
+          resolve({ ok: false, code: "IDB_WRITE_FAILED", error: "写入本机资料失败，原资料已保留。" });
+        }
+      });
+    }).catch(function () {
+      return { ok: false, code: "STORAGE_UNAVAILABLE", error: "本机资料存储暂不可用，资料未保存。" };
+    });
+  }
+
   global.WorkbenchStore = {
     LEGACY_STORAGE_KEY: LEGACY_STORAGE_KEY,
     ACTIVE_PLAN_KEY: ACTIVE_PLAN_KEY,
@@ -2819,6 +4384,8 @@
     getCarryoverTasks: getCarryoverTasks,
     assessPlanEditImpact: assessPlanEditImpact,
     // Multi-plan repo, startup probe & backup classifier
+    OWNER_ID_RE: OWNER_ID_RE,
+    LIBRARY_ID_RE: LIBRARY_ID_RE,
     probeStorage: probeStorage,
     resolveActive: resolveActive,
     buildNewInstance: buildNewInstance,
@@ -2826,6 +4393,34 @@
     setActivePointer: setActivePointer,
     saveLegacyOriginChoice: saveLegacyOriginChoice,
     createLegacyConflictBackup: createLegacyConflictBackup,
-    onExternalPlanChanged: onExternalPlanChanged
+    onExternalPlanChanged: onExternalPlanChanged,
+    // P0-02 & P0-03 Cloud-isolated storage, commit hooks & helpers
+    onLocalCommit: onLocalCommit,
+    emitLocalCommit: emitLocalCommit,
+    readGrowthCommitMeta: readGrowthCommitMeta,
+    flushAndConfirm: flushAndConfirm,
+    readFreshLegacy: readFreshLegacy,
+    computeOwnerId: computeOwnerId,
+    sha256HexUtf8: sha256HexUtf8,
+    openCloudBootDb: openCloudBootDb,
+    readCloudBootRecord: readCloudBootRecord,
+    writeCloudBootRecord: writeCloudBootRecord,
+    openCloudDb: openCloudDb,
+    openScopedRepo: openScopedRepo,
+    createAccountIdbRepo: createAccountIdbRepo,
+    createDiskRepo: createDiskRepo,
+    initDiskAccountLibrary: initDiskAccountLibrary,
+    readDiskLegacyLink: readDiskLegacyLink,
+    writeDiskLegacyLink: writeDiskLegacyLink,
+    broadcastAccountChange: broadcastAccountChange,
+    onAccountChange: onAccountChange,
+    // User profile isolated storage & strict image/profile validation
+    PROFILE_MAX_JSON_BYTES: PROFILE_MAX_JSON_BYTES,
+    PROFILE_MAX_AVATAR_BLOB_BYTES: PROFILE_MAX_AVATAR_BLOB_BYTES,
+    PROFILE_NAME_MAX_CP: PROFILE_NAME_MAX_CP,
+    inspectImageBinaryHeader: inspectImageBinaryHeader,
+    validateUserProfile: validateUserProfile,
+    readUserProfile: readUserProfile,
+    saveUserProfile: saveUserProfile
   };
 })(window);

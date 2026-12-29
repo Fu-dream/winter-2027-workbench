@@ -13,7 +13,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <link rel="manifest" href="./src/manifest.json">
   <meta name="theme-color" content="#0b161c">
-  <script>try{var a=JSON.parse(localStorage.getItem("winter2027_appearance_v1")||"{}");var t=a.theme==="moye"||a.theme==="xuanzhi"?a.theme:"qinglv";var r=document.documentElement;r.dataset.theme=t;if(a.customBg){r.dataset.tone=a.customTone==="light"?"light":"dark";r.style.setProperty("--bg-image",'url("'+a.customBg+'")');}if(typeof a.blur==="number")r.style.setProperty("--glass-blur",a.blur+"px");if(typeof a.scrim==="number")r.style.setProperty("--scrim-alpha",String(a.scrim));var m=document.querySelector('meta[name="theme-color"]');if(m)m.content=(t==="xuanzhi"&&!a.customBg)||a.customTone==="light"?"#f4efe3":(t==="moye"?"#120f14":"#0b161c");}catch(e){}</script>
+  <script>try{var a=JSON.parse(localStorage.getItem("winter2027_appearance_v1")||"{}");var t=a.theme==="moye"||a.theme==="xuanzhi"?a.theme:"qinglv";var r=document.documentElement;r.dataset.theme=t;if(typeof a.blur==="number"&&isFinite(a.blur)){var b=Math.max(4,Math.min(24,Math.round(a.blur)));r.style.setProperty("--glass-blur",b+"px");}if(typeof a.scrim==="number"&&isFinite(a.scrim)){var sc=Math.max(0.10,Math.min(0.75,Math.round(a.scrim*100)/100));r.style.setProperty("--scrim-alpha",String(sc));}var m=document.querySelector('meta[name="theme-color"]');if(m)m.content=t==="xuanzhi"?"#f4efe3":(t==="moye"?"#120f14":"#0b161c");}catch(e){}</script>
   <link rel="stylesheet" href="./src/styles.css">
 </head>
 <body>
@@ -39,8 +39,12 @@
     <aside id="sidebar" class="sidebar" aria-label="主导航">
       <div class="sidebar-top">
         <div class="brand">
-          <img class="brand-mark" src="./src/icon-192.png" alt="学习工作台" width="34" height="34">
+          <button id="btn-profile-avatar" class="brand-avatar-btn" type="button" title="编辑头像与用户名" aria-label="编辑头像与用户名" aria-haspopup="dialog" aria-controls="modal-root">
+            <img id="profile-avatar-img" class="brand-mark" src="./src/icon-192.png" alt="学习工作台" width="34" height="34">
+            <span id="profile-avatar-seal" class="brand-avatar-seal" aria-hidden="true" hidden></span>
+          </button>
           <div class="brand-text">
+            <button id="btn-profile-name" class="brand-profile-name" type="button" title="编辑用户名与头像" aria-haspopup="dialog" aria-controls="modal-root">设置用户名</button>
             <button id="btn-plans" class="brand-plan-btn" type="button" title="切换或管理学习计划" aria-label="我的计划，点击切换或新建学习计划">
               <span class="brand-name"><span id="active-plan-title">学习工作台</span> <span id="brand-seal" class="song-seal song-seal-xs" aria-hidden="true" hidden>丙午</span><span class="brand-caret" aria-hidden="true">▾</span></span>
               <span id="active-plan-summary" class="brand-sub">正在读取计划…</span>
@@ -54,8 +58,30 @@
           <button id="btn-manage-plans" class="btn btn-ghost btn-xs" type="button" title="查看所有计划、导出模板或切换">我的计划</button>
         </div>
 
+        <button id="btn-account" type="button" class="account-chip"
+                aria-haspopup="dialog" aria-controls="modal-root">
+          <span id="account-label" class="account-label">登录同步</span>
+          <span id="cloud-pill" class="cloud-pill" data-state="guest">仅本机</span>
+        </button>
+        <span id="cloud-announcer" class="account-sr-only"
+              role="status" aria-live="polite" aria-atomic="true"></span>
+
         <div id="sidebar-countdown" class="countdown-box"></div>
         <button id="sidebar-focus-pill" class="sidebar-focus-pill" type="button" hidden></button>
+
+        <div id="growth-strip" class="growth-strip" hidden>
+          <button id="btn-growth" class="growth-strip-main" type="button" aria-haspopup="dialog" aria-controls="modal-root">
+            <span class="growth-strip-row">
+              <span id="growth-strip-level" class="growth-strip-level">第 1 级</span>
+              <span id="growth-strip-tier" class="growth-strip-tier">起步</span>
+              <span id="growth-strip-left" class="growth-strip-left">还差 12 XP</span>
+            </span>
+            <span class="growth-strip-track" aria-hidden="true"><span id="growth-strip-fill" class="growth-strip-fill" style="width:0%"></span></span>
+          </button>
+          <button id="btn-growth-toggle" class="growth-strip-pure" type="button" aria-pressed="false" aria-label="切换纯粹模式，隐藏学习进阶" title="切换纯粹模式">纯粹</button>
+        </div>
+        <button id="btn-growth-restore" class="growth-restore-btn" type="button" aria-pressed="true" aria-label="恢复显示学习进阶" hidden>显示进阶</button>
+        <span id="growth-announcer" class="growth-sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
 
         <div class="phone-only drawer-group">功能页面</div>
         <nav class="nav-list" id="nav-list">
@@ -135,6 +161,7 @@
         <input id="file-import" type="file" accept=".json,application/json" hidden>
         <input id="file-plan-import" type="file" accept=".txt,.md,.json,text/plain,application/json" hidden>
         <input id="file-wallpaper" type="file" accept="image/*" hidden>
+        <input id="file-avatar" type="file" accept="image/jpeg,image/png,image/webp" hidden>
       </div>
     </aside>
 
@@ -171,6 +198,7 @@
 
   <!-- Toast notification -->
   <div id="toast-container" class="toast-container" role="status" aria-live="polite" aria-relevant="additions"></div>
+  <div id="growth-float-layer" class="growth-float-layer" aria-hidden="true"></div>
 
   <!-- Modal dialog -->
   <div id="modal-root" class="modal-root" hidden>
@@ -189,11 +217,55 @@
   <script defer src="./src/plans/route-b-140h.js"></script>
   <script defer src="./src/data.js"></script>
   <script defer src="./src/store.js"></script>
+  <script defer src="./src/account.js"></script>
+  <script defer src="./src/cloud-sync.js"></script>
+  <script defer src="./src/gamification.js"></script>
   <script defer src="./src/app.js"></script>
   <script id="sw-register">
-    if ("serviceWorker" in navigator && !window.WinterNative && location.hostname !== "appassets.androidplatform.net" && (location.protocol === "https:" || location.hostname === "127.0.0.1" || location.hostname === "localhost")) {
-      window.addEventListener("load", function () { navigator.serviceWorker.register("./sw.js").catch(function () {}); });
-    }
+    (function () {
+      var bridge = window.__wbSwUpdateBridge = {
+        state: "idle",
+        registration: null,
+        hasController: false,
+        listeners: [],
+        onState: function (fn) {
+          if (typeof fn === "function") {
+            bridge.listeners.push(fn);
+            try { fn(bridge.state, bridge.registration); } catch (e) {}
+          }
+        },
+        emit: function (nextState) {
+          bridge.state = nextState;
+          bridge.listeners.forEach(function (fn) { try { fn(nextState, bridge.registration); } catch (e) {} });
+        }
+      };
+      if (!("serviceWorker" in navigator) || window.WinterNative || location.hostname === "appassets.androidplatform.net") return;
+      if (location.protocol !== "https:" && location.hostname !== "127.0.0.1" && location.hostname !== "localhost") return;
+      var hadInitialController = !!navigator.serviceWorker.controller;
+      bridge.hasController = hadInitialController;
+      window.addEventListener("load", function () {
+        navigator.serviceWorker.register("./sw.js").then(function (reg) {
+          bridge.registration = reg;
+          if (hadInitialController && reg.waiting) {
+            bridge.emit("waiting");
+          }
+          reg.addEventListener("updatefound", function () {
+            var sw = reg.installing;
+            if (!sw) return;
+            sw.addEventListener("statechange", function () {
+              if (sw.state === "installed" && hadInitialController && navigator.serviceWorker.controller) {
+                bridge.emit("waiting");
+              }
+            });
+          });
+        }).catch(function () {
+          bridge.emit("register_failed");
+        });
+        navigator.serviceWorker.addEventListener("controllerchange", function () {
+          bridge.emit("controller_changed");
+        });
+      });
+    })();
   </script>
 </body>
 </html>

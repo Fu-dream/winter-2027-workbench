@@ -18,7 +18,7 @@ function New-AppShortcut([string]$LnkPath) {
     $sc.WorkingDirectory = $RootDir
     if (Test-Path $IcoPath) { $sc.IconLocation = "$IcoPath,0" }
     $sc.WindowStyle = 7 # Minimized host; standalone frameless app window opens directly
-    $sc.Description = "2027 寒假 50 天与年度竞赛执行工作台（可连飞书）"
+    $sc.Description = "学习工作台（本地离线优先，可选跨设备同步与飞书分享）"
     $sc.Save()
 }
 

@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title 安装 2027 寒假执行台桌面应用图标
+title 安装学习工作台桌面应用入口
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-shortcut.ps1" -AlsoDesktop -LaunchNow
 if errorlevel 1 (
   echo.
