@@ -478,6 +478,46 @@ function walkDirRelative(dirPath, base = "") {
   return files;
 }
 
+export function validateBundledPublicCloudJson(rawText) {
+  const errors = [];
+  if (typeof rawText !== "string" || !rawText.trim()) {
+    return { ok: false, errors: ["public-cloud.json is empty"] };
+  }
+  if (Buffer.byteLength(rawText, "utf8") > 4096) {
+    return { ok: false, errors: ["public-cloud.json exceeds 4 KiB limit"] };
+  }
+  if (/sb_secret_|JWT_SECRET|INVITE_CODE|PRIVATE KEY|open\.(feishu\.cn|larksuite\.com)/i.test(rawText)) {
+    return { ok: false, errors: ["public-cloud.json contains forbidden secret material"] };
+  }
+  let obj;
+  try { obj = JSON.parse(rawText); } catch {
+    return { ok: false, errors: ["public-cloud.json is not valid JSON"] };
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return { ok: false, errors: ["public-cloud.json root must be an object"] };
+  }
+  const allowedKeys = new Set(["configVersion", "projectUrl", "publishableKey", "provider", "inviteRequired"]);
+  for (const k of Object.keys(obj)) {
+    if (!allowedKeys.has(k)) errors.push(`public-cloud.json contains disallowed key: ${k}`);
+  }
+  if (obj.configVersion !== 1) errors.push("public-cloud.json configVersion must be 1");
+  let parsedUrl = null;
+  try { parsedUrl = new URL(String(obj.projectUrl || "")); } catch {}
+  if (!parsedUrl || parsedUrl.protocol !== "https:" || parsedUrl.username || parsedUrl.password || parsedUrl.port || (parsedUrl.pathname !== "/" && parsedUrl.pathname !== "") || parsedUrl.search || parsedUrl.hash) {
+    errors.push("public-cloud.json projectUrl must be a clean https:// origin");
+  }
+  if (!/^sb_publishable_[A-Za-z0-9_-]{16,}$/.test(String(obj.publishableKey || ""))) {
+    errors.push("public-cloud.json publishableKey format invalid");
+  }
+  if (obj.provider !== undefined && obj.provider !== "selfhosted" && obj.provider !== "supabase") {
+    errors.push("public-cloud.json provider invalid");
+  }
+  if (obj.inviteRequired !== undefined && typeof obj.inviteRequired !== "boolean") {
+    errors.push("public-cloud.json inviteRequired must be boolean");
+  }
+  return { ok: errors.length === 0, errors };
+}
+
 export function scanDirectoryTarget(targetDir, channel, rootDir = DEFAULT_ROOT, opts = {}) {
   const { manifest, privacy } = loadReleaseConfigs(rootDir);
   const compiledPrivacy = compilePrivacyRules(privacy);
@@ -486,10 +526,12 @@ export function scanDirectoryTarget(targetDir, channel, rootDir = DEFAULT_ROOT, 
     throw new Error(`Unknown directory target channel: ${channel}`);
   }
   const allowNojekyll = Boolean(opts.allowNojekyll || channel === "web");
+  const allowBundledPublicCloud = Boolean(opts.allowBundledPublicCloud);
   const expectedSet = new Set(expectedList.map(normalizeRelPath));
   const walked = walkDirRelative(targetDir);
   const errors = [];
   const relList = [];
+  const privacyScanList = [];
 
   for (const item of walked) {
     const norm = normalizeRelPath(item.rel);
@@ -499,9 +541,15 @@ export function scanDirectoryTarget(targetDir, channel, rootDir = DEFAULT_ROOT, 
     }
     relList.push(norm);
     if (allowNojekyll && norm === ".nojekyll") continue;
+    if (allowBundledPublicCloud && norm === "public-cloud.json") {
+      const val = validateBundledPublicCloudJson(fs.readFileSync(item.full, "utf8"));
+      if (!val.ok) errors.push(...val.errors);
+      continue;
+    }
     if (!expectedSet.has(norm)) {
       errors.push(`Unexpected extra file in ${channel} target: ${norm}`);
     }
+    privacyScanList.push(norm);
   }
   const actualSet = new Set(relList);
   for (const exp of expectedSet) {
@@ -509,7 +557,7 @@ export function scanDirectoryTarget(targetDir, channel, rootDir = DEFAULT_ROOT, 
       errors.push(`Missing required file in ${channel} target: ${exp}`);
     }
   }
-  const findings = scanFileList(targetDir, relList, compiledPrivacy, "package");
+  const findings = scanFileList(targetDir, privacyScanList, compiledPrivacy, "package");
   return { ok: errors.length === 0 && findings.length === 0, errors, findings, fileCount: relList.length };
 }
 
@@ -828,9 +876,10 @@ export function inspectApkMetadata(apkPath) {
   };
 }
 
-export function scanApkTarget(apkPath, rootDir = DEFAULT_ROOT) {
+export function scanApkTarget(apkPath, rootDir = DEFAULT_ROOT, opts = {}) {
   const { manifest, privacy } = loadReleaseConfigs(rootDir);
   const compiledPrivacy = compilePrivacyRules(privacy);
+  const allowBundledPublicCloud = Boolean(opts.allowBundledPublicCloud);
   const entries = readZipEntriesSafe(apkPath);
   const errors = [];
   const findings = [];
@@ -841,6 +890,11 @@ export function scanApkTarget(apkPath, rootDir = DEFAULT_ROOT) {
     const norm = normalizeRelPath(entry.name);
     if (norm.startsWith("assets/www/")) {
       const inner = norm.slice("assets/www/".length);
+      if (allowBundledPublicCloud && inner === "public-cloud.json") {
+        const val = validateBundledPublicCloudJson(entry.data.toString("utf8"));
+        if (!val.ok) errors.push(...val.errors);
+        continue;
+      }
       actualWww.add(inner);
       if (!expectedWww.has(inner)) errors.push(`Unexpected extra file in APK assets/www/: ${inner}`);
       findings.push(...checkForbiddenPath(inner, compiledPrivacy, "package"));
@@ -873,11 +927,12 @@ function printFindingsRedacted(findings) {
 }
 
 function parseCliArgs(argv) {
-  const args = { mode: "check", root: DEFAULT_ROOT, target: "", channel: "", inspectApk: "" };
+  const args = { mode: "check", root: DEFAULT_ROOT, target: "", channel: "", inspectApk: "", allowBundledPublicCloud: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--sync-manifest") args.mode = "sync-manifest";
     else if (a === "--check") args.mode = "check";
+    else if (a === "--allow-bundled-public-cloud") args.allowBundledPublicCloud = true;
     else if (a === "--mode") args.mode = argv[++i] || "check";
     else if (a === "--root") args.root = path.resolve(argv[++i] || DEFAULT_ROOT);
     else if (a === "--target") args.target = path.resolve(argv[++i] || "");
@@ -900,7 +955,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
       process.exit(0);
     }
     if (args.mode === "dir") {
-      const res = scanDirectoryTarget(args.target, args.channel, args.root);
+      const res = scanDirectoryTarget(args.target, args.channel, args.root, { allowBundledPublicCloud: args.allowBundledPublicCloud });
       if (!res.ok) {
         for (const e of res.errors) console.error(`  [MANIFEST] ${e}`);
         printFindingsRedacted(res.findings);
@@ -930,7 +985,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
       process.exit(0);
     }
     if (args.mode === "apk") {
-      const res = scanApkTarget(args.target, args.root);
+      const res = scanApkTarget(args.target, args.root, { allowBundledPublicCloud: args.allowBundledPublicCloud });
       if (!res.ok) {
         for (const e of res.errors) console.error(`  [APK] ${e}`);
         printFindingsRedacted(res.findings);

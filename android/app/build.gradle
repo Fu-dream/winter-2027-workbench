@@ -113,6 +113,35 @@ tasks.register("syncWebAssets") {
                 }
             }
         }
+
+        // Optional CI-injected public cloud connection config (strictly validated 5-field public JSON, zero secrets!)
+        String pubCloudPath = System.getenv("ANDROID_PUBLIC_CLOUD_CONFIG_PATH")?.trim() ?: ""
+        if (!pubCloudPath.isEmpty()) {
+            File pubFile = new File(pubCloudPath)
+            if (!pubFile.exists() || !pubFile.isFile() || java.nio.file.Files.isSymbolicLink(pubFile.toPath())) {
+                throw new GradleException("Invalid ANDROID_PUBLIC_CLOUD_CONFIG_PATH file")
+            }
+            if (pubFile.length() == 0 || pubFile.length() > 4096) {
+                throw new GradleException("ANDROID_PUBLIC_CLOUD_CONFIG_PATH exceeds 4 KiB")
+            }
+            String rawPub = pubFile.getText("UTF-8")
+            if (rawPub ==~ /(?is).*(sb_secret_|JWT_SECRET|INVITE_CODE|PRIVATE KEY|open\.(feishu\.cn|larksuite\.com)).*/) {
+                throw new GradleException("Privacy gate blocked secret material in public-cloud.json")
+            }
+            def pubObj = slurper.parseText(rawPub)
+            if (!(pubObj instanceof Map)) {
+                throw new GradleException("public-cloud.json must be a JSON object")
+            }
+            Set<String> allowedPubKeys = ['configVersion', 'projectUrl', 'publishableKey', 'provider', 'inviteRequired'] as Set
+            if (!allowedPubKeys.containsAll(pubObj.keySet())) {
+                throw new GradleException("public-cloud.json contains disallowed keys")
+            }
+            if (pubObj.configVersion != 1 || !(pubObj.projectUrl?.toString()?.startsWith("https://")) || !(pubObj.publishableKey?.toString() ==~ /^sb_publishable_[A-Za-z0-9_-]{16,}$/)) {
+                throw new GradleException("public-cloud.json schema validation failed")
+            }
+            File dstPub = new File(outWww, "public-cloud.json")
+            java.nio.file.Files.copy(pubFile.toPath(), dstPub.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
     }
 }
 

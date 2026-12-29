@@ -100,6 +100,18 @@ jobs:
           set -euo pipefail
           node tools/release/check-release.mjs --mode dir --target _site --channel web
 
+      - name: Inject optional validated public-cloud.json for zero-setup login/signup
+        shell: bash
+        env:
+          PUB_CLOUD_JSON: ${{ secrets.WORKBENCH_PUBLIC_CLOUD_CONFIG_JSON }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${PUB_CLOUD_JSON:-}" ]]; then
+            printf '%s\n' "$PUB_CLOUD_JSON" > _site/public-cloud.json
+            node tools/release/check-release.mjs --mode dir --target _site --channel web --allow-bundled-public-cloud
+            echo "Injected and validated _site/public-cloud.json."
+          fi
+
       - name: Upload Pages artifact (only when Pages deployment is enabled)
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || inputs.deploy_pages == true
         uses: actions/upload-pages-artifact@v3
@@ -228,6 +240,25 @@ jobs:
           echo "path=${KS_FILE}" >> "$GITHUB_OUTPUT"
           echo "Release keystore verified (alias present)."
 
+      - name: Stage optional validated public-cloud.json for zero-setup APK login/signup
+        id: pubcloud
+        shell: bash
+        env:
+          PUB_CLOUD_JSON: ${{ secrets.WORKBENCH_PUBLIC_CLOUD_CONFIG_JSON }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${PUB_CLOUD_JSON:-}" ]]; then
+            PUB_FILE="$RUNNER_TEMP/public-cloud.json"
+            printf '%s\n' "$PUB_CLOUD_JSON" > "$PUB_FILE"
+            chmod 600 "$PUB_FILE"
+            echo "path=${PUB_FILE}" >> "$GITHUB_OUTPUT"
+            echo "flag=--allow-bundled-public-cloud" >> "$GITHUB_OUTPUT"
+            echo "Public cloud config staged for APK build."
+          else
+            echo "path=" >> "$GITHUB_OUTPUT"
+            echo "flag=" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Assemble signed Release APK
         working-directory: android
         env:
@@ -236,6 +267,7 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ANDROID_EXPECTED_CERT_SHA256: ${{ secrets.ANDROID_EXPECTED_CERT_SHA256 }}
+          ANDROID_PUBLIC_CLOUD_CONFIG_PATH: ${{ steps.pubcloud.outputs.path }}
           VER_CODE: ${{ steps.ver.outputs.code }}
           VER_NAME: ${{ steps.ver.outputs.name }}
         run: |
@@ -251,6 +283,7 @@ jobs:
           VER_NAME: ${{ steps.ver.outputs.name }}
           VER_CODE: ${{ steps.ver.outputs.code }}
           EXPECTED_CERT: ${{ secrets.ANDROID_EXPECTED_CERT_SHA256 }}
+          PUB_FLAG: ${{ steps.pubcloud.outputs.flag }}
         run: |
           set -euo pipefail
           REL_DIR="android/app/build/outputs/apk/release"
@@ -271,7 +304,11 @@ jobs:
           cp "$SRC_APK" "$OUT_FILE"
 
           # 1. R02 full APK content + DEX + assets/www manifest & privacy gate
-          node tools/release/check-release.mjs --mode apk --target "$OUT_FILE"
+          if [[ -n "${PUB_FLAG:-}" ]]; then
+            node tools/release/check-release.mjs --mode apk --target "$OUT_FILE" --allow-bundled-public-cloud
+          else
+            node tools/release/check-release.mjs --mode apk --target "$OUT_FILE"
+          fi
 
           # 2. R05 certificate, packageId & versionCode verification
           META_JSON="$(node tools/release/check-release.mjs --inspect-apk "$OUT_FILE")"

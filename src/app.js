@@ -13354,10 +13354,12 @@
         var proto = global.location.protocol;
         var hname = global.location.hostname;
         var isLocalLoopback = proto === "http:" && (hname === "127.0.0.1" || hname === "localhost");
-        var canProbeOrigin = (proto === "https:" && hname !== "appassets.androidplatform.net") || isLocalLoopback;
+        var isAndroidAssetHost = proto === "https:" && hname === "appassets.androidplatform.net";
+        var canProbeOrigin = proto === "https:" || isLocalLoopback;
         if (!canProbeOrigin) return Promise.resolve(false);
-        return cloudRuntime.account.loadStoredConfig().then(function (existing) {
-          return global.fetch("./api/public-config", {
+
+        function fetchValidatedPublicConfig(relUrl, allowWindowsOk) {
+          return global.fetch(relUrl, {
             method: "GET",
             cache: "no-store",
             credentials: "omit",
@@ -13367,20 +13369,31 @@
             if (!resp || !resp.ok) return null;
             return resp.text().catch(function () { return null; });
           }).then(function (rawText) {
-            if (typeof rawText !== "string" || !rawText.trim()) return false;
+            if (typeof rawText !== "string" || !rawText.trim()) return null;
             // S03: Enforce 4 KiB cap + duplicate-key JSON safety BEFORE parsing; never discard unknown fields!
-            if (P.utf8ByteLength(rawText) > 4096) return false;
+            if (P.utf8ByteLength(rawText) > 4096) return null;
             var safe = P.scanJsonSafety(rawText, 8);
-            if (!safe.ok) return false;
+            if (!safe.ok) return null;
             var rawObj;
-            try { rawObj = JSON.parse(rawText); } catch (e) { return false; }
-            if (!rawObj || typeof rawObj !== "object" || Array.isArray(rawObj)) return false;
+            try { rawObj = JSON.parse(rawText); } catch (e) { return null; }
+            if (!rawObj || typeof rawObj !== "object" || Array.isArray(rawObj)) return null;
             if (Object.prototype.hasOwnProperty.call(rawObj, "ok")) {
-              if (!isLocalLoopback || rawObj.ok !== true) return false;
+              if (!allowWindowsOk || rawObj.ok !== true) return null;
               delete rawObj.ok;
             }
             var checked = A.parsePublicConfigFile(JSON.stringify(rawObj));
-            if (!checked.ok) return false;
+            return (checked && checked.ok) ? checked : null;
+          }).catch(function () { return null; });
+        }
+
+        return cloudRuntime.account.loadStoredConfig().then(function (existing) {
+          var probeP = isAndroidAssetHost
+            ? fetchValidatedPublicConfig("./public-cloud.json", false)
+            : fetchValidatedPublicConfig("./api/public-config", isLocalLoopback).then(function (found) {
+                return found || fetchValidatedPublicConfig("./public-cloud.json", false);
+              });
+          return probeP.then(function (checked) {
+            if (!checked || !checked.ok) return false;
             // Never silently switch existing projectUrl or provider; only auto-apply when unconfigured or refreshing inviteRequired on exact same project+provider
             var canApply = !existing || (
               existing.projectUrl === checked.config.projectUrl &&

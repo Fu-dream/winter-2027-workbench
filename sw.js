@@ -4,7 +4,7 @@
  * Never forces skipWaiting()/clients.claim(); coordinates safe reload via R04.
  */
 const SHELL_VERSION = "v16";
-const SHELL_FINGERPRINT = "e6869d05722acbca";
+const SHELL_FINGERPRINT = "9d4bedd73767dc78";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -40,7 +40,7 @@ const SHELL_DIGESTS = {
   "./src/account.js": "6a69184ca53542e21a6a2ffafb93fc52af7d72053fe503c107cc0c0b82b9f84a",
   "./src/cloud-sync.js": "0d4ba16c6f82ce14a84ca88ac92b597284bd4bd3160f85c58debd247d2ca6593",
   "./src/gamification.js": "4480bff710d8c2313af2dfd6c507923d88e53e640f2a53722825678721324e7b",
-  "./src/app.js": "30d35f4c6b0884e8ed58dab6ab1ab1b5021370db41377e0e74c37b3dfc198aac"
+  "./src/app.js": "79bc38c34e18bfc79e75f41f94da4b4b8791d35e67bb184674f0aabd50e24a97"
 };
 
 const TEXT_ASSET_RE = /\.(html|css|js|json)$/i;
@@ -114,7 +114,7 @@ function isExpectedMime(relPath, contentType) {
 
 function isExcludedPath(pathname) {
   if (pathname.includes("/api/") || pathname.includes("/auth/") || pathname.includes("/rest/") || pathname.includes("/data/") || pathname.includes("/cloud/")) return true;
-  if (/\.(plan|study-backup|cloud-public)\.json$/i.test(pathname) || /workbench-cloud\.public\.json$/i.test(pathname)) return true;
+  if (/\.(plan|study-backup|cloud-public)\.json$/i.test(pathname) || /(?:workbench-cloud\.public|public-cloud)\.json$/i.test(pathname)) return true;
   if (/\/sw\.js$/i.test(pathname)) return true;
   return false;
 }
