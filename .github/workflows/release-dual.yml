@@ -304,13 +304,14 @@ jobs:
           ' "$META_JSON" "$VER_CODE" "${EXPECTED_CERT:-}")"
 
           APK_SHA="$(sha256sum "$OUT_FILE" | awk '{print $1}')"
+          CERT_COLON="$(printf '%s' "$CERT_SHA" | tr 'a-f' 'A-F' | sed 's/../&:/g; s/:$//')"
           ls -lh "$OUT_FILE"
           echo "APK SHA-256: ${APK_SHA}"
-          echo "Cert SHA-256: ${CERT_SHA}"
+          echo "Cert SHA-256 (colon): ${CERT_COLON}"
           echo "file=${OUT_FILE}" >> "$GITHUB_OUTPUT"
           echo "name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
           echo "sha256=${APK_SHA}" >> "$GITHUB_OUTPUT"
-          echo "cert_sha256=${CERT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "cert_sha256=${CERT_COLON}" >> "$GITHUB_OUTPUT"
 
       - name: Upload verified Release APK artifact
         uses: actions/upload-artifact@v4
